@@ -18,6 +18,11 @@ import {
 } from "../src/components/InternalPages";
 import { beginMcpOAuth } from "../electron/main/mcp/oauthDiscovery";
 import { McpManager } from "../electron/main/mcp/mcpManager";
+import {
+  extractOAuthUrlsFromStdioOutput,
+  launchSystemBrowserOAuth,
+  validateExternalOAuthUrl,
+} from "../electron/main/mcp/systemBrowserOAuth";
 import type { StoredMcpConnection, VaultPort } from "../electron/main/ports/vault";
 
 function makeMemoryVault(): VaultPort {
@@ -296,6 +301,116 @@ describe("External Apps Catalog & Streamlined OAuth MCP Workflow", () => {
     } finally {
       await mgr.close();
       await new Promise<void>((resolve) => n8nMock.close(() => resolve()));
+    }
+  });
+
+  it("validates and launches system-browser OAuth cleanly and extracts stdio Google OAuth links", async () => {
+    const opened: string[] = [];
+    await launchSystemBrowserOAuth("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=xyz", {
+      openExternal: async (url) => {
+        opened.push(url);
+      },
+    });
+    expect(opened).toEqual([
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&state=xyz",
+    ]);
+
+    expect(() => validateExternalOAuthUrl("http://accounts.google.com/o/oauth2/v2/auth")).toThrow(/HTTPS/);
+    expect(() => validateExternalOAuthUrl("https://user:pass@accounts.google.com/auth")).toThrow(/credentials/);
+    expect(() => validateExternalOAuthUrl("javascript:alert(1)")).toThrow(/HTTPS/);
+    expect(validateExternalOAuthUrl("http://127.0.0.1:43124/authorize").hostname).toBe("127.0.0.1");
+
+    const aborted = new AbortController();
+    aborted.abort(new Error("User cancelled"));
+    await expect(
+      launchSystemBrowserOAuth("https://accounts.google.com/o/oauth2/v2/auth", {
+        openExternal: async () => {},
+        signal: aborted.signal,
+      }),
+    ).rejects.toThrow(/cancelled/i);
+
+    const stdioStderr = [
+      "Checking local credentials...",
+      "Authorize this app by visiting this url: https://accounts.google.com/o/oauth2/v2/auth?client_id=123&redirect_uri=http%3A%2F%2F127.0.0.1%3A3000%2Foauth2callback,",
+      "Docs at https://github.com/modelcontextprotocol/servers (ignore non-OAuth links).",
+    ].join("\n");
+    expect(extractOAuthUrlsFromStdioOutput(stdioStderr)).toEqual([
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=123&redirect_uri=http%3A%2F%2F127.0.0.1%3A3000%2Foauth2callback",
+    ]);
+  });
+
+  it("handles browser favicon probes, Connection: close, error_description, and focus callback on loopback OAuth", async () => {
+    let port = 0;
+    const srv = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            issuer: `http://127.0.0.1:${port}`,
+            authorization_endpoint: `http://127.0.0.1:${port}/authorize`,
+            token_endpoint: `http://127.0.0.1:${port}/token`,
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          }),
+        );
+        return;
+      }
+      if (url.pathname === "/token" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: "ok-tok", token_type: "Bearer", expires_in: 3600 }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const addr = srv.address();
+    if (!addr || typeof addr === "string") throw new Error("Bind failed");
+    port = addr.port;
+
+    try {
+      const callbackEvents: Array<{ ok: boolean }> = [];
+      const resState = await beginMcpOAuth(`http://127.0.0.1:${port}/mcp`, {
+        clientId: "static-client",
+        fetchFn: (input, init) => fetch(input, init),
+        onCallbackCompleted: (outcome) => callbackEvents.push(outcome),
+        openAuthorizationUrl: async (authUrl) => {
+          const parsed = new URL(authUrl);
+          const cbBase = new URL(parsed.searchParams.get("redirect_uri")!);
+          // Real browsers always fetch /favicon.ico when hitting the callback URL
+          const fav = await fetch(`${cbBase.origin}/favicon.ico`);
+          expect(fav.status).toBe(404);
+          cbBase.searchParams.set("code", "sys-browser-code");
+          cbBase.searchParams.set("state", parsed.searchParams.get("state")!);
+          const cb = await fetch(cbBase.href);
+          expect(cb.status).toBe(200);
+          expect(cb.headers.get("connection")?.toLowerCase()).toBe("close");
+        },
+      });
+      expect(resState.tokens?.access_token).toBe("ok-tok");
+      expect(callbackEvents).toEqual([{ ok: true }]);
+
+      const declinedEvents: Array<{ ok: boolean }> = [];
+      await expect(
+        beginMcpOAuth(`http://127.0.0.1:${port}/mcp`, {
+          clientId: "static-client",
+          fetchFn: (input, init) => fetch(input, init),
+          onCallbackCompleted: (outcome) => declinedEvents.push(outcome),
+          openAuthorizationUrl: async (authUrl) => {
+            const parsed = new URL(authUrl);
+            const cbBase = new URL(parsed.searchParams.get("redirect_uri")!);
+            cbBase.searchParams.set("error", "access_denied");
+            cbBase.searchParams.set("error_description", "User declined Google access");
+            cbBase.searchParams.set("state", parsed.searchParams.get("state")!);
+            const cb = await fetch(cbBase.href);
+            expect(cb.status).toBe(400);
+          },
+        }),
+      ).rejects.toThrow(/User declined Google access/);
+      expect(declinedEvents).toEqual([{ ok: false }]);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
   });
 });

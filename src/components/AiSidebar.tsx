@@ -48,6 +48,7 @@ import {
 import { CompanionProfileModal } from "./CompanionProfileModal";
 import { CompanionSlot } from "./CompanionSlot";
 import { EffortSelectPill, ModelPresetSelect } from "./AiModelControls";
+import { useVoiceConversation, VoiceMicButton, VoiceReplyToggle } from "./VoiceControls";
 import { COMPANION_PRESETS, type CompanionVariant } from "../three/companionModels";
 import {
   deriveCompanionActivity,
@@ -128,6 +129,14 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
   const connectedApps = useConnectedMcpApps();
   const { skills, refreshSkills } = useAgentSkills(activeTab?.url);
   const sidebarTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const onFocusChat = () => {
+      requestAnimationFrame(() => sidebarTextareaRef.current?.focus());
+    };
+    window.addEventListener("vizzard:focus-chat-input", onFocusChat);
+    return () => window.removeEventListener("vizzard:focus-chat-input", onFocusChat);
+  }, []);
   const threadRef = useRef<HTMLDivElement>(null);
   const threadEndRef = useRef<HTMLDivElement>(null);
 
@@ -145,6 +154,33 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
 
   const isRunning = chat.status === "running" || chat.status === "waiting_user";
   const companionActivity = deriveCompanionActivity(chat);
+
+  const handleVoiceTranscript = useCallback(
+    (text: string, shouldAutoSend: boolean) => {
+      const clean = text.trim();
+      if (!clean) return;
+      if (shouldAutoSend) {
+        if (isRunning) {
+          onSteer(clean);
+        } else {
+          const attached = attachments.length > 0 ? [...attachments] : undefined;
+          onSend(clean, attached);
+          if (attached) clearAttachments();
+        }
+        return;
+      }
+      setInput((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean));
+      requestAnimationFrame(() => sidebarTextareaRef.current?.focus());
+    },
+    [attachments, clearAttachments, isRunning, onSend, onSteer],
+  );
+
+  const voice = useVoiceConversation({
+    chat,
+    settings,
+    onUpdateSettings,
+    onTranscribedText: handleVoiceTranscript,
+  });
   const sessions = chat.sessions ?? [];
   const activeSessionTitle =
     sessions.find((s) => s.id === chat.sessionId)?.title || "Companion chat";
@@ -256,6 +292,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
     const val = input.trim();
     const attached = attachments.length > 0 ? [...attachments] : undefined;
     if (!val && !attached) return;
+    voice.notifyTextSubmit();
     setInput("");
     setMentionMatch(null);
     setSlashMatch(null);
@@ -568,6 +605,14 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
             />
           )}
           <AttachmentBadgeList attachments={attachments} onRemove={removeAttachment} />
+          {voice.error && (
+            <div className="voice-error-banner" role="alert">
+              <span>{voice.error}</span>
+              <button type="button" onClick={voice.clearError} title="Dismiss">
+                ×
+              </button>
+            </div>
+          )}
           <textarea
             ref={sidebarTextareaRef}
             className="ai-textarea"
@@ -682,6 +727,8 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
                   })
                 }
               />
+              <VoiceMicButton voice={voice} compact />
+              <VoiceReplyToggle voice={voice} compact />
             </div>
             <div className="ai-composer-submit">
               {isRunning ? (

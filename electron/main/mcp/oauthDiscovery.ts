@@ -128,6 +128,7 @@ async function bindCallbackListener(
   expectedState: string,
   allowEphemeralFallback: boolean,
   signal: AbortSignal,
+  onCallbackCompleted?: (outcome: { ok: boolean }) => void,
 ): Promise<CallbackListener> {
   let server: Server | undefined;
   let timeout: NodeJS.Timeout | undefined;
@@ -163,6 +164,7 @@ async function bindCallbackListener(
       reject(err);
     };
   });
+  resultPromise.catch(() => {});
 
   const tryBind = (portToBind: number): Promise<number> =>
     new Promise<number>((resolvePort, rejectPort) => {
@@ -170,13 +172,15 @@ async function bindCallbackListener(
       const listener = createServer((req, res) => {
         const host = req.headers.host;
         const peer = req.socket.remoteAddress?.replace(/^::ffff:/, "").toLowerCase();
+        const validHost =
+          host === `${CALLBACK_HOST}:${actualPort}` || host === `localhost:${actualPort}`;
         if (
           req.method !== "GET" ||
           req.url?.split("?", 1)[0] !== CALLBACK_PATH ||
-          host !== `${CALLBACK_HOST}:${actualPort}` ||
+          !validHost ||
           (peer !== "127.0.0.1" && peer !== "::1")
         ) {
-          res.writeHead(404, { "Cache-Control": "no-store" });
+          res.writeHead(404, { "Cache-Control": "no-store", Connection: "close" });
           res.end("Not found.");
           return;
         }
@@ -184,36 +188,74 @@ async function bindCallbackListener(
         const receivedState = url.searchParams.get("state") ?? "";
         const code = url.searchParams.get("code") ?? "";
         const providerError = url.searchParams.get("error");
+        const providerDesc = (url.searchParams.get("error_description") ?? "")
+          .replace(/[\u0000-\u001f\u007f]/g, " ")
+          .trim()
+          .slice(0, 160);
         const stateMatches =
           /^[A-Za-z0-9_-]{43}$/.test(receivedState) &&
           crypto.timingSafeEqual(Buffer.from(expectedState), Buffer.from(receivedState));
         if (!stateMatches) {
-          res.writeHead(400, { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" });
+          res.writeHead(400, {
+            "Cache-Control": "no-store",
+            Connection: "close",
+            "Content-Type": "text/plain; charset=utf-8",
+          });
           res.end("Authorization state did not match. Return to Vizzard and try again.");
           return;
         }
         if (providerError) {
-          res.writeHead(400, { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" });
-          res.end("The MCP service did not authorize this connection. Return to Vizzard.");
-          settleReject?.(new Error(`MCP authorization was declined (${providerError.slice(0, 120)}).`));
+          res.writeHead(400, {
+            "Cache-Control": "no-store",
+            Connection: "close",
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+          });
+          res.end(
+            `<!doctype html><html><head><meta charset="utf-8"><title>Authorization Declined — Vizzard</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111216;color:#f3f4f6;font-family:system-ui,-apple-system,sans-serif}.card{padding:28px 32px;border:1px solid #3f2830;border-radius:14px;background:#17191f;max-width:420px;text-align:center}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#9ca3af;margin:0}</style></head><body><div class="card"><h1>Sign-in not completed</h1><p>You can close this tab and return to Vizzard.</p></div></body></html>`,
+          );
+          try {
+            onCallbackCompleted?.({ ok: false });
+          } catch {
+            // Ignore focus-restore errors
+          }
+          const detail = providerDesc ? `: ${providerDesc}` : "";
+          settleReject?.(new Error(`MCP authorization was declined (${providerError.slice(0, 80)}${detail}).`));
           return;
         }
         if (!code || code.length > 4096 || /[\u0000-\u001f\u007f]/.test(code)) {
-          res.writeHead(400, { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" });
+          res.writeHead(400, {
+            "Cache-Control": "no-store",
+            Connection: "close",
+            "Content-Type": "text/plain; charset=utf-8",
+          });
           res.end("The MCP service returned an invalid authorization code.");
+          try {
+            onCallbackCompleted?.({ ok: false });
+          } catch {
+            // Ignore focus-restore errors
+          }
           settleReject?.(new Error("The MCP service returned an invalid authorization code."));
           return;
         }
         res.writeHead(200, {
           "Cache-Control": "no-store",
+          Connection: "close",
           "Content-Type": "text/html; charset=utf-8",
           "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
           "X-Content-Type-Options": "nosniff",
           "Referrer-Policy": "no-referrer",
         });
         res.end(
-          `<!doctype html><html><head><meta charset="utf-8"><title>Connected to Vizzard</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111216;color:#f3f4f6;font-family:system-ui,-apple-system,sans-serif}.card{padding:28px 32px;border:1px solid #262932;border-radius:14px;background:#17191f;max-width:420px;text-align:center}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#9ca3af;margin:0}</style></head><body><div class="card"><h1>Connected to Vizzard</h1><p>Sign-in succeeded. You can close this window and return to Vizzard.</p></div><script>try{window.close()}catch{}</script></body></html>`,
+          `<!doctype html><html><head><meta charset="utf-8"><title>Connected to Vizzard</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111216;color:#f3f4f6;font-family:system-ui,-apple-system,sans-serif}.card{padding:28px 32px;border:1px solid #262932;border-radius:14px;background:#17191f;max-width:420px;text-align:center}h1{font-size:18px;margin:0 0 8px}p{font-size:13px;color:#9ca3af;margin:0}</style></head><body><div class="card"><h1>Connected to Vizzard</h1><p>Sign-in succeeded. You can close this tab and return to Vizzard.</p></div><script>try{window.close()}catch{}</script></body></html>`,
         );
+        try {
+          onCallbackCompleted?.({ ok: true });
+        } catch {
+          // Ignore focus-restore errors
+        }
         settleResolve?.({ code, state: receivedState });
       });
       listener.requestTimeout = 10_000;
@@ -301,6 +343,7 @@ export async function beginMcpOAuth(
     clientSecret?: string;
     signal?: AbortSignal;
     openAuthorizationUrl: (url: string, signal?: AbortSignal) => Promise<void>;
+    onCallbackCompleted?: (outcome: { ok: boolean }) => void;
     fetchFn?: FetchLike;
   },
 ): Promise<PersistedOAuthState> {
@@ -322,6 +365,7 @@ export async function beginMcpOAuth(
     csrfState,
     !options.clientId?.trim(),
     callbackController.signal,
+    options.onCallbackCompleted,
   );
 
   try {
@@ -357,6 +401,7 @@ export async function beginMcpOAuth(
       throw new Error("The MCP service did not start an interactive OAuth sign-in.");
     }
     const pendingCode = listener.waitForCode();
+    pendingCode.catch(() => {});
     try {
       await options.openAuthorizationUrl(authorizationUrl.href, callbackController.signal);
     } catch (openErr) {

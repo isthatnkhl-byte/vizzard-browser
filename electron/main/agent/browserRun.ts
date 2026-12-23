@@ -63,8 +63,10 @@ export interface BrowserRunAction {
     | "uncheck"
     | "hover"
     | "drag"
+    | "interact"
     | "upload"
     | "scroll"
+    | "scrollUntil"
     | "back"
     | "forward"
     | "reload"
@@ -86,6 +88,19 @@ export interface BrowserRunAction {
   y?: number;
   deltaX?: number;
   deltaY?: number;
+  dragByX?: number;
+  dragByY?: number;
+  toX?: number;
+  toY?: number;
+  toPercent?: number;
+  gesture?: string;
+  targetKind?: "element" | "scrollbar" | "slider";
+  axis?: "vertical" | "horizontal";
+  holdMs?: number;
+  matchText?: string;
+  extractUntilText?: string;
+  maxScrolls?: number;
+  useScrollbarDrag?: boolean;
   offset?: number;
   full?: boolean;
   waitMs?: number;
@@ -180,6 +195,7 @@ export function stepCommitsState(step: Pick<BrowserRunAction, "action"> & Partia
     case "check":
     case "uncheck":
     case "drag":
+    case "interact":
     case "upload":
     case "accept_dialog":
       return true;
@@ -521,6 +537,58 @@ function buildAction(
       const selector = asString(args[0], "selector");
       const targetSelector = asString(args[1], "targetSelector");
       return { step: { action: "drag", selector, targetSelector }, observe: false };
+    }
+    case "interact": {
+      const opts = optObj(args[0]);
+      const gesture = asString(opts.gesture, "gesture");
+      const selector = asOptionalString(opts.selector) ?? asOptionalString(opts.elementId);
+      const targetSelector = asOptionalString(opts.targetSelector) ?? asOptionalString(opts.targetElementId);
+      const text = asOptionalString(opts.text);
+      const targetKind =
+        opts.targetKind === "scrollbar" || opts.targetKind === "slider" || opts.targetKind === "element"
+          ? opts.targetKind
+          : undefined;
+      const axis = opts.axis === "horizontal" || opts.axis === "vertical" ? opts.axis : undefined;
+      return {
+        step: {
+          action: "interact",
+          gesture,
+          ...(targetKind ? { targetKind } : {}),
+          ...(axis ? { axis } : {}),
+          ...(selector ? { selector } : {}),
+          ...(targetSelector ? { targetSelector } : {}),
+          ...(text ? { text } : {}),
+          ...(asOptionalNumber(opts.x) !== undefined ? { x: asOptionalNumber(opts.x) } : {}),
+          ...(asOptionalNumber(opts.y) !== undefined ? { y: asOptionalNumber(opts.y) } : {}),
+          ...(asOptionalNumber(opts.toX) !== undefined ? { toX: asOptionalNumber(opts.toX) } : {}),
+          ...(asOptionalNumber(opts.toY) !== undefined ? { toY: asOptionalNumber(opts.toY) } : {}),
+          ...(asOptionalNumber(opts.dragByX) !== undefined ? { dragByX: asOptionalNumber(opts.dragByX) } : {}),
+          ...(asOptionalNumber(opts.dragByY) !== undefined ? { dragByY: asOptionalNumber(opts.dragByY) } : {}),
+          ...(asOptionalNumber(opts.toPercent) !== undefined ? { toPercent: asOptionalNumber(opts.toPercent) } : {}),
+          ...(asOptionalNumber(opts.holdMs) !== undefined ? { holdMs: asOptionalNumber(opts.holdMs) } : {}),
+        },
+        observe: false,
+      };
+    }
+    case "scrollUntil": {
+      const opts = optObj(args[0]);
+      const matchText = asOptionalString(opts.matchText);
+      const extractUntilText = asOptionalString(opts.extractUntilText);
+      const selector = asOptionalString(opts.selector);
+      const maxScrolls = asOptionalNumber(opts.maxScrolls);
+      const toPercent = asOptionalNumber(opts.startPercent);
+      return {
+        step: {
+          action: "scrollUntil",
+          ...(matchText ? { matchText } : {}),
+          ...(extractUntilText ? { extractUntilText } : {}),
+          ...(selector ? { selector } : {}),
+          ...(maxScrolls !== undefined ? { maxScrolls } : {}),
+          ...(toPercent !== undefined ? { toPercent } : {}),
+          ...(opts.useScrollbarDrag === true ? { useScrollbarDrag: true } : {}),
+        },
+        observe: false,
+      };
     }
     case "scroll": {
       let deltaX = 0;

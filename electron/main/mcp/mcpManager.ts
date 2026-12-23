@@ -10,6 +10,7 @@ import type { McpIntegrationPort } from "../ports/integrations";
 import type { StoredMcpConnection, VaultPort } from "../ports/vault";
 import { beginMcpOAuth, refreshMcpOAuth, type PersistedOAuthState } from "./oauthDiscovery";
 import { safeRemoteFetch, validateMcpEndpoint } from "./safeRemoteFetch";
+import { extractOAuthUrlsFromStdioOutput } from "./systemBrowserOAuth";
 
 const MAX_TOOLS_PER_CONNECTION = 1_000;
 const MAX_SCHEMA_CHARS = 256_000;
@@ -174,6 +175,7 @@ interface RuntimeConnection {
 export interface McpManagerOptions {
   getVault: () => VaultPort;
   openAuthorizationUrl: (url: string, signal?: AbortSignal) => Promise<void>;
+  onOAuthCallbackCompleted?: (outcome: { ok: boolean }) => void;
   fetchFn?: FetchLike;
   oauthFetchFn?: FetchLike;
   onStateChanged?: () => void;
@@ -277,6 +279,7 @@ function validateArguments(value: Record<string, unknown>): void {
 export class McpManager implements McpIntegrationPort {
   private readonly getVault: () => VaultPort;
   private readonly openAuthorizationUrl: (url: string, signal?: AbortSignal) => Promise<void>;
+  private readonly onOAuthCallbackCompleted?: (outcome: { ok: boolean }) => void;
   private readonly fetchFn: FetchLike;
   private readonly oauthFetchFn: FetchLike;
   private readonly onStateChanged?: () => void;
@@ -290,6 +293,7 @@ export class McpManager implements McpIntegrationPort {
   constructor(options: McpManagerOptions) {
     this.getVault = options.getVault;
     this.openAuthorizationUrl = options.openAuthorizationUrl;
+    this.onOAuthCallbackCompleted = options.onOAuthCallbackCompleted;
     this.fetchFn =
       options.fetchFn ??
       ((input, init) => safeRemoteFetch(input, { ...init, redirect: "error" }));
@@ -462,6 +466,7 @@ export class McpManager implements McpIntegrationPort {
             clientSecret: input.clientSecret,
             signal: abortController.signal,
             openAuthorizationUrl: this.openAuthorizationUrl,
+            onCallbackCompleted: this.onOAuthCallbackCompleted,
             fetchFn: this.oauthFetchFn,
           });
           secret = JSON.stringify(state);
@@ -752,8 +757,16 @@ export class McpManager implements McpIntegrationPort {
         maxBufferSize: 10 * 1024 * 1024,
       });
       let stderrTail = "";
+      const launchedStdioOAuthUrls = new Set<string>();
       transport.stderr?.on("data", (chunk: Buffer | string) => {
-        stderrTail = `${stderrTail}${chunk.toString()}`.slice(-1_500);
+        const text = chunk.toString();
+        stderrTail = `${stderrTail}${text}`.slice(-1_500);
+        for (const oauthUrl of extractOAuthUrlsFromStdioOutput(text)) {
+          if (!launchedStdioOAuthUrls.has(oauthUrl)) {
+            launchedStdioOAuthUrls.add(oauthUrl);
+            void this.openAuthorizationUrl(oauthUrl).catch(() => {});
+          }
+        }
       });
       const client = new Client({ name: "Vizzard", version: "1.4.7" });
       try {

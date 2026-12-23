@@ -913,6 +913,45 @@ export interface ProfileStateSnapshot {
   quickLoginPrompt: QuickGoogleLoginPrompt | null;
 }
 
+export type SpeechReplyMode = "off" | "voice_only" | "always";
+
+export interface VoiceModeConfig {
+  /** Whether to read assistant replies aloud: 'voice_only' (auto on mic turns), 'always', or 'off' */
+  replyMode: SpeechReplyMode;
+  /** Voice id ('auto' picks best available system/neural voice) */
+  voice: string;
+  /** Speaking rate multiplier (0.75 - 1.5, default 1.0) */
+  rate: number;
+  /** Automatically submit prompt on push-to-talk release instead of placing into draft */
+  autoSend: boolean;
+}
+
+export interface SpeechVoiceOption {
+  id: string;
+  name: string;
+  language?: string;
+  engine: "edge" | "openai" | "system";
+}
+
+export interface SpeechStatusResult {
+  available: boolean;
+  sttEngine: string;
+  ttsEngine: string;
+  voices: SpeechVoiceOption[];
+}
+
+export interface SpeechTranscribeResult {
+  text: string;
+  engine: string;
+  durationMs?: number;
+}
+
+export interface SpeechSynthesizeResult {
+  audioBase64: string;
+  mimeType: string;
+  engine: string;
+}
+
 export interface BrowserSettings {
   theme: "dark" | "light";
   accentPreset: "violet" | "cobalt" | "emerald" | "indigo" | "amber" | "rose";
@@ -949,6 +988,8 @@ export interface BrowserSettings {
   tabLayout?: "left" | "top";
   /** Automatically offer "Continue with <Google Email>" popup when sites show login/Google SSO */
   quickGoogleLoginEnabled?: boolean;
+  /** Voice Mode (push-to-talk transcription + spoken companion replies) */
+  voice?: VoiceModeConfig;
   ai: AiProviderConfig;
 }
 
@@ -1514,6 +1555,18 @@ export interface DendriteInvokeMap {
   };
   "notch:tools-hide": Record<string, never>;
   "notch:tools-hover": { hovered: boolean };
+  "speech:status": Record<string, never>;
+  "speech:transcribe": {
+    audioBase64: string;
+    mimeType: string;
+    fileName?: string;
+    language?: string;
+  };
+  "speech:synthesize": {
+    text: string;
+    voice?: string;
+    rate?: number;
+  };
 }
 
 export type DendriteInvokeChannel = keyof DendriteInvokeMap;

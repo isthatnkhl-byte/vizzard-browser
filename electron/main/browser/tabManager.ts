@@ -84,6 +84,7 @@ import {
   parseOnionLocationHeader,
   shouldAttemptHttpsUpgrade,
 } from "../network/httpsOnlyGuard";
+import { GOOGLE_AUTH_USER_AGENT, isGoogleAuthSignInUrl } from "./sessionManager";
 
 function sanitizeDesktopChromeUserAgent(rawUA: string): string {
   return rawUA
@@ -335,6 +336,8 @@ export class TabRuntime {
   private viewportBounds: LayoutViewportRect = { x: 0, y: 0, width: 1280, height: 800 };
   private lastAppliedVisible: boolean | null = null;
   private lastAppliedBounds: LayoutViewportRect | null = null;
+  private lastAppliedRadius: number | null = null;
+  private htmlFullscreen = false;
   private cachedPreviewDataUrl: string | undefined;
   private cachedPreviewAt = 0;
   private previewCaptureInFlight: Promise<string | undefined> | null = null;
@@ -679,7 +682,24 @@ export class TabRuntime {
     } else if (mode === "ios") {
       wc.setUserAgent(TabRuntime.IOS_UA);
     } else {
-      wc.setUserAgent(this.chromeUserAgent);
+      const currentOrTargetUrl = (!wc.isDestroyed() ? wc.getURL() : "") || this.url;
+      wc.setUserAgent(
+        isGoogleAuthSignInUrl(currentOrTargetUrl) ? GOOGLE_AUTH_USER_AGENT : this.chromeUserAgent,
+      );
+    }
+  }
+
+  private syncNavigationUserAgent(targetUrl: string): void {
+    if (!this.view) return;
+    const wc = this.view.webContents;
+    if (wc.isDestroyed()) return;
+    const mode = this.getSettings().mobileEmulation ?? "none";
+    if (mode !== "none") return;
+    const desired = isGoogleAuthSignInUrl(targetUrl)
+      ? GOOGLE_AUTH_USER_AGENT
+      : this.chromeUserAgent;
+    if (desired && wc.getUserAgent() !== desired) {
+      wc.setUserAgent(desired);
     }
   }
 
@@ -752,6 +772,15 @@ export class TabRuntime {
       ) {
         this.view?.setBounds(nextRect);
         this.lastAppliedBounds = nextRect;
+      }
+      const nextRadius = this.htmlFullscreen ? 0 : 14;
+      if (
+        this.view &&
+        typeof this.view.setBorderRadius === "function" &&
+        (force || this.lastAppliedRadius !== nextRadius)
+      ) {
+        this.view.setBorderRadius(nextRadius);
+        this.lastAppliedRadius = nextRadius;
       }
       if (force || this.lastAppliedVisible !== true) {
         this.view?.setVisible(true);
@@ -962,6 +991,7 @@ export class TabRuntime {
       return;
     }
     this.isLoading = true;
+    this.syncNavigationUserAgent(targetUrl);
     this.adblock.resetTabCounter(wc.id, targetUrl);
     this.applySavedSiteZoom(targetUrl);
     this.onSnapshotChanged();
@@ -1725,7 +1755,9 @@ export class TabRuntime {
       ) {
         event.preventDefault();
         this.navigate(navUrl, navUrl);
+        return;
       }
+      this.syncNavigationUserAgent(navUrl);
     });
 
     wc.on("will-redirect", (event, navUrl, _isInPlace, isMainFrame) => {
@@ -1743,7 +1775,9 @@ export class TabRuntime {
       ) {
         event.preventDefault();
         this.navigate(navUrl, navUrl);
+        return;
       }
+      this.syncNavigationUserAgent(navUrl);
     });
   }
 
@@ -1800,6 +1834,7 @@ export class TabRuntime {
 
     wc.on("did-start-navigation", (_ev, navUrl, isInPlace, isMainFrame) => {
       if (!isMainFrame || isInPlace || this.isInternalPage()) return;
+      this.syncNavigationUserAgent(navUrl);
       this.onionLocationUrl = undefined;
       this.lastHttpStatus = null;
       try {
@@ -2035,9 +2070,11 @@ export class TabRuntime {
     wc.on("did-stop-loading", syncAudibleState);
 
     wc.on("enter-html-full-screen", () => {
+      this.htmlFullscreen = true;
       this.onHtmlFullscreenChanged(this.id, true);
     });
     wc.on("leave-html-full-screen", () => {
+      this.htmlFullscreen = false;
       this.onHtmlFullscreenChanged(this.id, false);
     });
 
@@ -2404,12 +2441,13 @@ export class TabPoolManager {
           return { action: "deny" };
         });
 
-        view.webContents.on("did-create-window", (childWindow) => {
+        view.webContents.on("did-create-window", (childWindow, details) => {
           const strict = shouldUseStrictWebRtc(
             rt.workspaceId,
             this.getSettings(rt.workspaceId).networkConfig,
           );
           attachPopupWindowHandlers(childWindow, {
+            initialUrl: details?.url,
             userAgent: rt.userAgent,
             session: rt.view?.webContents.session,
             webrtcStrict: strict,
@@ -3697,6 +3735,9 @@ export class TabPoolManager {
       sourceTabId,
     };
     this.window.contentView.addChildView(view);
+    if (typeof view.setBorderRadius === "function") {
+      view.setBorderRadius(14);
+    }
     if (this.peekBounds) {
       view.setBounds(this.peekBounds);
       view.setVisible(true);

@@ -8,6 +8,7 @@ import {
   triggerCompanionHop,
   updateCompanionAnimation,
 } from './companionModels';
+import { onPaintedCompanionLoaded, preloadPaintedCompanion, type PaintedVariant } from './paintedMiraRig';
 
 export type CompanionPose = 'full' | 'bust';
 
@@ -83,6 +84,19 @@ class SharedCompanionRendererPool {
   private winW = 1280;
   private winH = 800;
   private rectRefreshTimer: number | null = null;
+  private paintedMiraUnsub: (() => void) | null = null;
+  private speechLevel = 0;
+  private isSpeaking = false;
+
+  public setSpeechLevel(level: number, speaking: boolean): void {
+    const clamped = Math.max(0, Math.min(1, level));
+    const wasSpeaking = this.isSpeaking;
+    this.speechLevel = speaking ? clamped : 0;
+    this.isSpeaking = speaking;
+    if (speaking || (wasSpeaking && !speaking)) {
+      this.wakeLoop();
+    }
+  }
 
   public isWebGLSupported(): boolean {
     if (!this.webglSupported) return false;
@@ -135,6 +149,10 @@ class SharedCompanionRendererPool {
       });
 
       this.attachGlobalListeners();
+      void preloadPaintedCompanion('koda');
+      if (!this.paintedMiraUnsub) {
+        this.paintedMiraUnsub = onPaintedCompanionLoaded((variant) => this.handlePaintedCompanionReady(variant));
+      }
       return true;
     } catch {
       this.webglSupported = false;
@@ -259,6 +277,32 @@ class SharedCompanionRendererPool {
     }
   }
 
+  private handlePaintedCompanionReady(variant: PaintedVariant): void {
+    this.bakedVariantFrames.delete(variant);
+    let rebuiltAny = false;
+    this.viewports.forEach((vp) => {
+      if (vp.variant !== variant) return;
+      if (vp.built) {
+        vp.built.dispose();
+        vp.built = null;
+      }
+      vp.scene = null;
+      vp.camera = null;
+      vp.keyLight = null;
+      vp.ambientLight = null;
+      if (vp.visible && vp.cssWidth >= 4 && vp.cssHeight >= 4) {
+        this.ensureViewportScene(vp);
+        rebuiltAny = true;
+      }
+    });
+    if (rebuiltAny) {
+      this.wakeLoop();
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('vizzard:painted-companion-ready', { detail: { variant } }));
+    }
+  }
+
   private ensureViewportScene(vp: RegisteredViewport): void {
     if (vp.built && vp.scene && vp.camera && vp.keyLight && vp.ambientLight) return;
 
@@ -329,6 +373,10 @@ class SharedCompanionRendererPool {
     camera.lookAt(0, 0.27, 0);
 
     const built = buildCompanionRig(variant, 'idle', 'bust');
+    if (built.isPending) {
+      built.dispose();
+      return {};
+    }
     scene.add(built.group);
 
     const activities: CompanionActivity[] = [
@@ -339,15 +387,27 @@ class SharedCompanionRendererPool {
       'typing',
       'celebrate',
     ];
-    const sampleTimes = [0.15, 0.45, 0.75, 1.05, 1.35, 1.65];
+    const loopPeriods: Record<CompanionActivity, number> = {
+      idle: (2 * Math.PI) / 1.4,
+      waiting: (2 * Math.PI) / 2.0,
+      greet: (2 * Math.PI) / 2.2,
+      thinking: 3.6,
+      searching: (2 * Math.PI) / 1.65,
+      reading: 3.2,
+      typing: 2.8,
+      celebrate: (2 * Math.PI) / 5.2,
+    };
+    const frameCount = 10;
     const result: Partial<Record<CompanionActivity, string[]>> = {};
 
     try {
       for (const act of activities) {
         applyRigActivityProps(built.rig, act);
+        const period = loopPeriods[act] ?? 2.4;
         const frames: string[] = [];
-        for (const t of sampleTimes) {
-          updateCompanionAnimation(built.rig, t, 0.04, 0, 0, 0, 0, true, false);
+        for (let i = 0; i < frameCount; i++) {
+          const t = (i / frameCount) * period;
+          updateCompanionAnimation(built.rig, t, 0, 0, 0, 0, 0, true, false);
           this.renderer.setViewport(0, 0, SIZE, SIZE);
           this.renderer.setScissor(0, 0, SIZE, SIZE);
           this.renderer.clear();
@@ -514,14 +574,18 @@ class SharedCompanionRendererPool {
   }
 
   private needsHighFrameRate(now: number): boolean {
+    if (this.isSpeaking || this.speechLevel > 0.02) {
+      return true;
+    }
     if (now - this.lastPointerMoveAt < POINTER_ACTIVE_WINDOW_MS) {
       return true;
     }
     for (const vp of this.viewports.values()) {
       if (!vp.visible) continue;
       if (vp.activity !== 'idle' || vp.isHovered || vp.isDragging) return true;
-      if (vp.built && (vp.built.rig.bounceOffset > 0 || vp.built.rig.bounceVelocity !== 0)) {
-        return true;
+      if (vp.built) {
+        if (vp.built.rig.bounceOffset > 0 || vp.built.rig.bounceVelocity !== 0) return true;
+        if ('smoothSpeech' in vp.built.rig && vp.built.rig.smoothSpeech > 0.02) return true;
       }
     }
     return false;
@@ -612,7 +676,7 @@ class SharedCompanionRendererPool {
       if (vp.cssWidth < 4 || vp.cssHeight < 4) return;
       try {
         this.ensureViewportScene(vp);
-        if (!vp.built || !vp.scene || !vp.camera || !vp.ambientLight || !vp.keyLight) return;
+        if (!vp.built || vp.built.isPending || !vp.scene || !vp.camera || !vp.ambientLight || !vp.keyLight) return;
 
         renderedAny = true;
 
@@ -636,6 +700,9 @@ class SharedCompanionRendererPool {
 
         const localX = THREE.MathUtils.clamp((mousePxX - vp.centerX) / Math.max(w * 0.35, 220), -1, 1);
         const localY = THREE.MathUtils.clamp(-(mousePxY - vp.centerY) / Math.max(h * 0.35, 220), -1, 1);
+
+        vp.built.rig.isSpeaking = this.isSpeaking;
+        vp.built.rig.speechLevel = this.isSpeaking ? this.speechLevel : 0;
 
         updateCompanionAnimation(
           vp.built.rig,

@@ -464,6 +464,178 @@ function extractPermissionOrigin(webContents: WebContents | null, requestingUrl?
   return candidate || "unknown";
 }
 
+export function getGoogleAuthUserAgent(platform: NodeJS.Platform = process.platform): string {
+  if (platform === "darwin") {
+    return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0";
+  }
+  if (platform === "linux") {
+    return "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+  }
+  return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+}
+
+export const GOOGLE_AUTH_USER_AGENT = getGoogleAuthUserAgent();
+
+export function isGoogleAuthSignInUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "accounts.google.com" ||
+      host.endsWith(".accounts.google.com") ||
+      host === "accounts.youtube.com"
+    );
+  } catch {
+    return false;
+  }
+}
+
+const PROTECTED_IDENTITY_HOST_SUFFIXES = [
+  "accounts.google.com",
+  "accounts.youtube.com",
+  "myaccount.google.com",
+  "login.microsoftonline.com",
+  "login.live.com",
+  "appleid.apple.com",
+  "challenges.cloudflare.com",
+] as const;
+
+export function isProtectedIdentityHost(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return PROTECTED_IDENTITY_HOST_SUFFIXES.some(
+      (candidate) => host === candidate || host.endsWith(`.${candidate}`),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function splitQuotedBrandList(raw: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "\"" && raw[i - 1] !== "\\") {
+      inQuotes = !inQuotes;
+    }
+    if (ch === "," && !inQuotes) {
+      const trimmed = current.trim();
+      if (trimmed) out.push(trimmed);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const tail = current.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+/**
+ * Rewrites Chromium Client Hints (`sec-ch-ua` and `sec-ch-ua-full-version-list`) so
+ * unbranded Electron/Vizzard signatures do not diverge from the desktop Chrome User-Agent.
+ */
+export function normalizeClientHintsHeader(
+  headerName: string,
+  rawValue: string,
+  chromeFullVersion = "136.0.0.0",
+): string {
+  const lower = headerName.toLowerCase();
+  if (lower !== "sec-ch-ua" && lower !== "sec-ch-ua-full-version-list") {
+    return rawValue;
+  }
+  const chromiumFullMatch = rawValue.match(/"Chromium";v="([^"]+)"/i);
+  const fullVer = chromiumFullMatch ? chromiumFullMatch[1] : chromeFullVersion;
+  const majorVer = (fullVer.split(".")[0] || chromeFullVersion.split(".")[0] || "136").replace(/\D/g, "") || "136";
+  const chromeBrandToken =
+    lower === "sec-ch-ua-full-version-list"
+      ? `"Google Chrome";v="${fullVer}"`
+      : `"Google Chrome";v="${majorVer}"`;
+
+  const brands = splitQuotedBrandList(rawValue)
+    .filter((item) => !/^"(?:Electron|Vizzard)";/i.test(item))
+    .map((item) => (/^"Electron";/i.test(item) ? chromeBrandToken : item));
+
+  if (!brands.some((item) => /^"Google Chrome";/i.test(item))) {
+    brands.push(chromeBrandToken);
+  }
+  return brands.join(", ");
+}
+
+/**
+ * Builds an idempotent Main-World script that appends the matching "Google Chrome"
+ * brand to `navigator.userAgentData` whenever desktop Chromium UA is active.
+ */
+export function buildChromeUserAgentDataShimScript(chromeFullVersion: string): string {
+  const cleanFull = /^\d+(?:\.\d+){0,3}$/.test(chromeFullVersion)
+    ? chromeFullVersion
+    : "136.0.0.0";
+  const cfg = JSON.stringify({
+    fullVer: cleanFull,
+    majorVer: cleanFull.split(".")[0] || "136",
+  });
+  return `(() => {
+  try {
+    if (window.__vzUaDataPatched) return;
+    Object.defineProperty(window, "__vzUaDataPatched", { value: true, enumerable: false, configurable: false });
+    if (/\\b(?:Android|iPhone|iPad|Mobile|Firefox)\\b/i.test(navigator.userAgent || "")) return;
+    const uad = navigator.userAgentData;
+    if (!uad || typeof NavigatorUAData === "undefined") return;
+    const C = ${cfg};
+    const proto = NavigatorUAData.prototype;
+    const patchList = (list, ver) => {
+      if (!Array.isArray(list)) return list;
+      const filtered = list.filter((b) => b && !/electron|vizzard/i.test(String(b.brand || "")));
+      if (!filtered.some((b) => b && b.brand === "Google Chrome")) {
+        filtered.push({ brand: "Google Chrome", version: ver });
+      }
+      return filtered;
+    };
+    const brandsDesc = Object.getOwnPropertyDescriptor(proto, "brands");
+    if (brandsDesc && typeof brandsDesc.get === "function") {
+      const origBrands = brandsDesc.get;
+      Object.defineProperty(proto, "brands", {
+        configurable: true,
+        enumerable: true,
+        get: function () { return patchList(origBrands.call(this), C.majorVer); },
+      });
+    }
+    if (typeof proto.toJSON === "function") {
+      const origToJson = proto.toJSON;
+      proto.toJSON = function () {
+        const obj = origToJson.call(this);
+        return obj && typeof obj === "object"
+          ? { ...obj, brands: patchList(obj.brands, C.majorVer) }
+          : obj;
+      };
+    }
+    if (typeof proto.getHighEntropyValues === "function") {
+      const origHi = proto.getHighEntropyValues;
+      proto.getHighEntropyValues = async function () {
+        const res = await origHi.apply(this, arguments);
+        if (res && typeof res === "object") {
+          const next = { ...res };
+          if (Array.isArray(next.brands)) next.brands = patchList(next.brands, C.majorVer);
+          if (Array.isArray(next.fullVersionList)) {
+            next.fullVersionList = patchList(next.fullVersionList, C.fullVer);
+          }
+          if ("uaFullVersion" in next && C.fullVer) {
+            next.uaFullVersion = C.fullVer;
+          }
+          return next;
+        }
+        return res;
+      };
+    }
+  } catch {}
+})();`;
+}
+
 export function ensureSessionHooks(
   targetSession: Session,
   opts: SessionHookOptions,
@@ -474,6 +646,22 @@ export function ensureSessionHooks(
 
   initializedSessions.add(targetSession);
   if (partitionKey) initializedPartitions.add(partitionKey);
+
+  // Strip Electron/Vizzard tokens at session level so popups, frames, and workers inherit clean Chrome UA
+  try {
+    const sessWithUa = targetSession as unknown as {
+      getUserAgent?: () => string;
+      setUserAgent?: (ua: string, acceptLanguages?: string) => void;
+    };
+    if (typeof sessWithUa.getUserAgent === "function" && typeof sessWithUa.setUserAgent === "function") {
+      const cleanSessionUa = opts.normalizeUserAgent(sessWithUa.getUserAgent());
+      if (cleanSessionUa) {
+        sessWithUa.setUserAgent(cleanSessionUa);
+      }
+    }
+  } catch {
+    // Ignore mocked session without UA accessors
+  }
 
   // Register WebMCP frame-level preload across main frames & nested iframes on HTTP(S) pages
   try {
@@ -502,6 +690,15 @@ export function ensureSessionHooks(
     const mapped = mapSitePermissionKind(permission);
     if (!mapped) {
       callback(false);
+      return;
+    }
+    if (
+      webContents &&
+      opts.uiShellWcId > 0 &&
+      webContents.id === opts.uiShellWcId &&
+      mapped === "media"
+    ) {
+      callback(true);
       return;
     }
     const detailObj = details as { requestingUrl?: string; securityOrigin?: string } | undefined;
@@ -535,6 +732,14 @@ export function ensureSessionHooks(
     if (AUTO_ALLOWED_PERMISSIONS.has(permission)) return true;
     const mapped = mapSitePermissionKind(permission);
     if (!mapped) return false;
+    if (
+      webContents &&
+      opts.uiShellWcId > 0 &&
+      webContents.id === opts.uiShellWcId &&
+      mapped === "media"
+    ) {
+      return true;
+    }
     const origin = extractPermissionOrigin(webContents, requestingOrigin);
     if (origin === "unknown") {
       // Allow interactive display-capture picker / call popout windows that open via about:blank.
@@ -568,20 +773,44 @@ export function ensureSessionHooks(
   });
 
   // User-Agent and sec-ch-ua normalization
+  const chromeFullVer = process.versions.chrome || "136.0.0.0";
   targetSession.webRequest.onBeforeSendHeaders((details, callback) => {
     const reqHeaders = details.requestHeaders;
     let mutated: Record<string, string | string[]> | null = null;
+    const rawUaKey = Object.keys(reqHeaders).find((k) => k.toLowerCase() === "user-agent");
+    const rawUaVal = rawUaKey && typeof reqHeaders[rawUaKey] === "string" ? String(reqHeaders[rawUaKey]) : "";
+    const isMobileUa = /\b(?:Android|iPhone|iPad|Mobile)\b/i.test(rawUaVal);
+    const isGoogleAuthRequest =
+      !isMobileUa &&
+      (isGoogleAuthSignInUrl(details.url) || isGoogleAuthSignInUrl(details.referrer || ""));
+    const isFirefoxUa = isGoogleAuthRequest || /\bFirefox\/\d+/i.test(rawUaVal);
+
+    if (isGoogleAuthRequest) {
+      mutated ??= { ...reqHeaders };
+      mutated[rawUaKey || "User-Agent"] = GOOGLE_AUTH_USER_AGENT;
+    }
+
     for (const headerKey of Object.keys(reqHeaders)) {
       const lower = headerKey.toLowerCase();
       const val = reqHeaders[headerKey];
-      if (lower === "user-agent" && typeof val === "string" && /Electron|Vizzard/i.test(val)) {
+      if (lower === "user-agent" && !isGoogleAuthRequest && typeof val === "string" && /Electron|Vizzard/i.test(val)) {
         mutated ??= { ...reqHeaders };
         mutated[headerKey] = opts.normalizeUserAgent(val);
-      } else if (lower === "sec-ch-ua" && typeof val === "string") {
-        const match = val.match(/"Chromium";v="(\d+)"/);
-        const chromeMajor = match ? match[1] : "134";
-        mutated ??= { ...reqHeaders };
-        mutated[headerKey] = val.replace(/"Electron";v="[^"]*"/gi, `"Google Chrome";v="${chromeMajor}"`);
+      } else if (lower.startsWith("sec-ch-ua")) {
+        if (isFirefoxUa) {
+          mutated ??= { ...reqHeaders };
+          delete mutated[headerKey];
+        } else if (
+          (lower === "sec-ch-ua" || lower === "sec-ch-ua-full-version-list") &&
+          typeof val === "string" &&
+          !isMobileUa
+        ) {
+          const normalized = normalizeClientHintsHeader(lower, val, chromeFullVer);
+          if (normalized !== val) {
+            mutated ??= { ...reqHeaders };
+            mutated[headerKey] = normalized;
+          }
+        }
       }
     }
     const vpnMode = opts.getVpnMode ? opts.getVpnMode(targetSession) : "off";

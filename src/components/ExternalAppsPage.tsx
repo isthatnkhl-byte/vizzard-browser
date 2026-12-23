@@ -928,8 +928,9 @@ export const ExternalAppsPage: React.FC<ExternalAppsPageProps> = ({
                 <div className="extapps-spinner" aria-hidden="true" />
                 <div className="extapps-auth-waiting-title">Waiting for sign-in...</div>
                 <p className="extapps-auth-waiting-desc">
-                  Finish signing in inside the Vizzard authorization popup. As soon as you approve
-                  access, your {connectApp.name} MCP tools will connect automatically.
+                  Finish signing in inside your default system browser (Chrome, Edge, etc.). As
+                  soon as you approve access, your {connectApp.name} MCP tools will connect
+                  automatically.
                 </p>
                 <div className="extapps-modal-footer">
                   <button

@@ -110,6 +110,154 @@ export interface ElementBox {
   centerY: number;
 }
 
+const SPECIAL_KEY_MAP: Record<
+  string,
+  { key: string; code: string; vk: number; text?: string }
+> = {
+  enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
+  return: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
+  tab: { key: "Tab", code: "Tab", vk: 9 },
+  backspace: { key: "Backspace", code: "Backspace", vk: 8 },
+  delete: { key: "Delete", code: "Delete", vk: 46 },
+  del: { key: "Delete", code: "Delete", vk: 46 },
+  escape: { key: "Escape", code: "Escape", vk: 27 },
+  esc: { key: "Escape", code: "Escape", vk: 27 },
+  space: { key: " ", code: "Space", vk: 32, text: " " },
+  " ": { key: " ", code: "Space", vk: 32, text: " " },
+  arrowup: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+  up: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+  arrowdown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+  down: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+  arrowleft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+  left: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+  arrowright: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+  right: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+  home: { key: "Home", code: "Home", vk: 36 },
+  end: { key: "End", code: "End", vk: 35 },
+  pageup: { key: "PageUp", code: "PageUp", vk: 33 },
+  pagedown: { key: "PageDown", code: "PageDown", vk: 34 },
+  insert: { key: "Insert", code: "Insert", vk: 45 },
+  shift: { key: "Shift", code: "ShiftLeft", vk: 16 },
+  control: { key: "Control", code: "ControlLeft", vk: 17 },
+  ctrl: { key: "Control", code: "ControlLeft", vk: 17 },
+  alt: { key: "Alt", code: "AltLeft", vk: 18 },
+  meta: { key: "Meta", code: "MetaLeft", vk: 91 },
+};
+
+const PUNCTUATION_KEY_MAP: Record<string, { code: string; vk: number }> = {
+  "-": { code: "Minus", vk: 189 },
+  _: { code: "Minus", vk: 189 },
+  "=": { code: "Equal", vk: 187 },
+  "+": { code: "Equal", vk: 187 },
+  "[": { code: "BracketLeft", vk: 219 },
+  "{": { code: "BracketLeft", vk: 219 },
+  "]": { code: "BracketRight", vk: 221 },
+  "}": { code: "BracketRight", vk: 221 },
+  "\\": { code: "Backslash", vk: 220 },
+  "|": { code: "Backslash", vk: 220 },
+  ";": { code: "Semicolon", vk: 186 },
+  ":": { code: "Semicolon", vk: 186 },
+  "'": { code: "Quote", vk: 222 },
+  "\"": { code: "Quote", vk: 222 },
+  ",": { code: "Comma", vk: 188 },
+  "<": { code: "Comma", vk: 188 },
+  ".": { code: "Period", vk: 190 },
+  ">": { code: "Period", vk: 190 },
+  "/": { code: "Slash", vk: 191 },
+  "?": { code: "Slash", vk: 191 },
+  "`": { code: "Backquote", vk: 192 },
+  "~": { code: "Backquote", vk: 192 },
+  "!": { code: "Digit1", vk: 49 },
+  "@": { code: "Digit2", vk: 50 },
+  "#": { code: "Digit3", vk: 51 },
+  "$": { code: "Digit4", vk: 52 },
+  "%": { code: "Digit5", vk: 53 },
+  "^": { code: "Digit6", vk: 54 },
+  "&": { code: "Digit7", vk: 55 },
+  "*": { code: "Digit8", vk: 56 },
+  "(": { code: "Digit9", vk: 57 },
+  ")": { code: "Digit0", vk: 48 },
+};
+
+export function resolveCdpKeySpec(rawKey: string): {
+  key: string;
+  code: string;
+  windowsVirtualKeyCode?: number;
+  text?: string;
+} {
+  const special = SPECIAL_KEY_MAP[rawKey.toLowerCase()];
+  if (special) {
+    return {
+      key: special.key,
+      code: special.code,
+      windowsVirtualKeyCode: special.vk,
+      ...(special.text ? { text: special.text } : {}),
+    };
+  }
+  const fMatch = /^f([1-9]|1[0-2])$/i.exec(rawKey.trim());
+  if (fMatch) {
+    const num = Number(fMatch[1]);
+    return {
+      key: `F${num}`,
+      code: `F${num}`,
+      windowsVirtualKeyCode: 111 + num,
+    };
+  }
+  if (rawKey.length === 1) {
+    const upper = rawKey.toUpperCase();
+    if (upper >= "A" && upper <= "Z") {
+      return {
+        key: rawKey,
+        code: `Key${upper}`,
+        windowsVirtualKeyCode: upper.charCodeAt(0),
+        text: rawKey,
+      };
+    }
+    if (upper >= "0" && upper <= "9") {
+      return {
+        key: rawKey,
+        code: `Digit${upper}`,
+        windowsVirtualKeyCode: upper.charCodeAt(0),
+        text: rawKey,
+      };
+    }
+    const punct = PUNCTUATION_KEY_MAP[rawKey];
+    if (punct) {
+      return {
+        key: rawKey,
+        code: punct.code,
+        windowsVirtualKeyCode: punct.vk,
+        text: rawKey,
+      };
+    }
+    return { key: rawKey, code: rawKey, text: rawKey };
+  }
+  return { key: rawKey, code: rawKey };
+}
+
+export function parseModifierFlags(modifiers?: number | string[]): number {
+  if (typeof modifiers === "number") return modifiers;
+  if (!Array.isArray(modifiers)) return 0;
+  let mask = 0;
+  for (const mod of modifiers) {
+    const lower = String(mod).trim().toLowerCase();
+    if (lower === "alt" || lower === "option") mask |= 1;
+    else if (lower === "control" || lower === "ctrl") mask |= 2;
+    else if (lower === "meta" || lower === "cmd" || lower === "command") mask |= 4;
+    else if (lower === "shift") mask |= 8;
+  }
+  return mask;
+}
+
+export function parseKeyComboString(keyCombo: string): { key: string; modifiers: number } {
+  if (!keyCombo.includes("+") || keyCombo.length === 1) {
+    return { key: keyCombo, modifiers: 0 };
+  }
+  const parts = keyCombo.split("+").map((p) => p.trim()).filter(Boolean);
+  const key = parts.pop() || keyCombo;
+  return { key, modifiers: parseModifierFlags(parts) };
+}
+
 /**
  * Redacts raw, JSON-escaped, URI-encoded, URL-query-encoded, and separator-split
  * sensitive strings/digit runs (12-19 digits) from browser output strings.
@@ -1145,80 +1293,216 @@ export class CdpSessionController {
   async dispatchTrustedMouseClick(
     x: number,
     y: number,
-    opts: { button?: "left" | "right" | "middle"; clickCount?: number; holdMs?: number; signal?: AbortSignal } = {},
+    opts: {
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
+      modifiers?: number;
+      holdMs?: number;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<void> {
     const button = opts.button ?? "left";
-    const clickCount = opts.clickCount ?? 1;
+    const clickCount = Math.max(1, Math.min(3, opts.clickCount ?? 1));
+    const modifiers = opts.modifiers ?? 0;
     const clamped = await this.clampPointToViewport(x, y, opts.signal);
     const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
 
     await this.send(
       "Input.dispatchMouseEvent",
-      { type: "mouseMoved", x: clamped.x, y: clamped.y, button: "none", buttons: 0 },
+      { type: "mouseMoved", x: clamped.x, y: clamped.y, button: "none", buttons: 0, modifiers },
       undefined,
       3_000,
       opts.signal,
     );
-    await this.send(
-      "Input.dispatchMouseEvent",
-      { type: "mousePressed", x: clamped.x, y: clamped.y, button, clickCount, buttons: buttonsMask },
-      undefined,
-      3_000,
-      opts.signal,
-    );
-    if ((opts.holdMs ?? 12) > 0) {
-      await new Promise((r) => setTimeout(r, opts.holdMs ?? 12));
+    for (let clickIdx = 1; clickIdx <= clickCount; clickIdx += 1) {
+      await this.send(
+        "Input.dispatchMouseEvent",
+        {
+          type: "mousePressed",
+          x: clamped.x,
+          y: clamped.y,
+          button,
+          clickCount: clickIdx,
+          buttons: buttonsMask,
+          modifiers,
+        },
+        undefined,
+        3_000,
+        opts.signal,
+      );
+      const hold = opts.holdMs ?? (clickIdx === clickCount ? 14 : 8);
+      if (hold > 0) {
+        await new Promise((r) => setTimeout(r, hold));
+      }
+      await this.send(
+        "Input.dispatchMouseEvent",
+        {
+          type: "mouseReleased",
+          x: clamped.x,
+          y: clamped.y,
+          button,
+          clickCount: clickIdx,
+          buttons: 0,
+          modifiers,
+        },
+        undefined,
+        3_000,
+        opts.signal,
+      );
     }
+  }
+
+  async dispatchTrustedMouseButton(
+    event: "down" | "up",
+    x: number,
+    y: number,
+    opts: {
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
+      modifiers?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<void> {
+    const button = opts.button ?? "left";
+    const modifiers = opts.modifiers ?? 0;
+    const clamped = await this.clampPointToViewport(x, y, opts.signal);
+    const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
     await this.send(
       "Input.dispatchMouseEvent",
-      { type: "mouseReleased", x: clamped.x, y: clamped.y, button, clickCount, buttons: 0 },
+      {
+        type: event === "down" ? "mousePressed" : "mouseReleased",
+        x: clamped.x,
+        y: clamped.y,
+        button,
+        clickCount: opts.clickCount ?? 1,
+        buttons: event === "down" ? buttonsMask : 0,
+        modifiers,
+      },
       undefined,
       3_000,
       opts.signal,
     );
   }
 
-  async dispatchTrustedMouseMove(x: number, y: number, signal?: AbortSignal): Promise<void> {
+  async dispatchTrustedMouseMove(
+    x: number,
+    y: number,
+    signal?: AbortSignal,
+    opts: { buttons?: number; modifiers?: number } = {},
+  ): Promise<void> {
     const clamped = await this.clampPointToViewport(x, y, signal);
     await this.send(
       "Input.dispatchMouseEvent",
-      { type: "mouseMoved", x: clamped.x, y: clamped.y, button: "none", buttons: 0 },
+      {
+        type: "mouseMoved",
+        x: clamped.x,
+        y: clamped.y,
+        button: "none",
+        buttons: opts.buttons ?? 0,
+        modifiers: opts.modifiers ?? 0,
+      },
       undefined,
       3_000,
       signal,
     );
   }
 
+  async dispatchTrustedWheelTicks(
+    x: number,
+    y: number,
+    deltaX: number,
+    deltaY: number,
+    opts: { modifiers?: number; steps?: number; signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const clamped = await this.clampPointToViewport(x, y, opts.signal);
+    const maxMag = Math.max(Math.abs(deltaX), Math.abs(deltaY));
+    const steps = Math.max(1, Math.min(12, opts.steps ?? Math.ceil(maxMag / 95)));
+    let remX = Math.round(deltaX);
+    let remY = Math.round(deltaY);
+    for (let i = 0; i < steps && (remX !== 0 || remY !== 0); i += 1) {
+      if (opts.signal?.aborted) {
+        throw new DOMException("Execution stopped", "AbortError");
+      }
+      const chunkX = i === steps - 1 ? remX : Math.round(remX / (steps - i));
+      const chunkY = i === steps - 1 ? remY : Math.round(remY / (steps - i));
+      remX -= chunkX;
+      remY -= chunkY;
+      await this.send(
+        "Input.dispatchMouseEvent",
+        {
+          type: "mouseWheel",
+          x: clamped.x,
+          y: clamped.y,
+          deltaX: chunkX,
+          deltaY: chunkY,
+          modifiers: opts.modifiers ?? 0,
+        },
+        undefined,
+        3_000,
+        opts.signal,
+      );
+      if (i < steps - 1 && (remX !== 0 || remY !== 0)) {
+        await new Promise((r) => setTimeout(r, 14));
+      }
+    }
+  }
+
   async dispatchTrustedKeyPress(
     key: string,
-    opts: { code?: string; windowsVirtualKeyCode?: number; modifiers?: number; signal?: AbortSignal } = {},
+    opts: {
+      code?: string;
+      windowsVirtualKeyCode?: number;
+      modifiers?: number;
+      text?: string;
+      action?: "press" | "down" | "up";
+      holdMs?: number;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<void> {
-    await this.send(
-      "Input.dispatchKeyEvent",
-      {
-        type: "keyDown",
-        key,
-        code: opts.code ?? key,
-        windowsVirtualKeyCode: opts.windowsVirtualKeyCode,
-        modifiers: opts.modifiers ?? 0,
-      },
-      undefined,
-      3_000,
-      opts.signal,
-    );
-    await this.send(
-      "Input.dispatchKeyEvent",
-      {
-        type: "keyUp",
-        key,
-        code: opts.code ?? key,
-        windowsVirtualKeyCode: opts.windowsVirtualKeyCode,
-        modifiers: opts.modifiers ?? 0,
-      },
-      undefined,
-      3_000,
-      opts.signal,
-    );
+    const spec = resolveCdpKeySpec(key);
+    const resolvedKey = spec.key;
+    const code = opts.code ?? spec.code;
+    const vk = opts.windowsVirtualKeyCode ?? spec.windowsVirtualKeyCode;
+    const modifiers = opts.modifiers ?? 0;
+    const action = opts.action ?? "press";
+    const keyText =
+      opts.text ??
+      ((modifiers & (1 | 2 | 4)) === 0 ? spec.text : undefined);
+
+    if (action === "press" || action === "down") {
+      await this.send(
+        "Input.dispatchKeyEvent",
+        {
+          type: keyText ? "keyDown" : "rawKeyDown",
+          key: resolvedKey,
+          code,
+          ...(vk !== undefined ? { windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk } : {}),
+          ...(keyText ? { text: keyText, unmodifiedText: keyText } : {}),
+          modifiers,
+        },
+        undefined,
+        3_000,
+        opts.signal,
+      );
+    }
+    if (action === "press" && (opts.holdMs ?? 0) > 0) {
+      await new Promise((r) => setTimeout(r, opts.holdMs!));
+    }
+    if (action === "press" || action === "up") {
+      await this.send(
+        "Input.dispatchKeyEvent",
+        {
+          type: "keyUp",
+          key: resolvedKey,
+          code,
+          ...(vk !== undefined ? { windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk } : {}),
+          modifiers,
+        },
+        undefined,
+        3_000,
+        opts.signal,
+      );
+    }
   }
 
   async getViewportSize(signal?: AbortSignal): Promise<[number, number] | null> {
@@ -1290,53 +1574,8 @@ export class CdpSessionController {
   }
 
   async dispatchHandoffKeyCombo(keyCombo: string, signal?: AbortSignal): Promise<void> {
-    const parts = keyCombo.split("+").filter(Boolean);
-    const rawKey = parts.pop() || keyCombo;
-    let modifiers = 0;
-    for (const mod of parts) {
-      const lower = mod.toLowerCase();
-      if (lower === "alt") modifiers |= 1;
-      else if (lower === "control" || lower === "ctrl") modifiers |= 2;
-      else if (lower === "meta" || lower === "cmd") modifiers |= 4;
-      else if (lower === "shift") modifiers |= 8;
-    }
-
-    const keySpecMap: Record<string, { code: string; vk: number }> = {
-      Enter: { code: "Enter", vk: 13 },
-      Tab: { code: "Tab", vk: 9 },
-      Backspace: { code: "Backspace", vk: 8 },
-      Delete: { code: "Delete", vk: 46 },
-      Escape: { code: "Escape", vk: 27 },
-      ArrowUp: { code: "ArrowUp", vk: 38 },
-      ArrowDown: { code: "ArrowDown", vk: 40 },
-      ArrowLeft: { code: "ArrowLeft", vk: 37 },
-      ArrowRight: { code: "ArrowRight", vk: 39 },
-      Home: { code: "Home", vk: 36 },
-      End: { code: "End", vk: 35 },
-      PageUp: { code: "PageUp", vk: 33 },
-      PageDown: { code: "PageDown", vk: 34 },
-    };
-
-    const mapped = keySpecMap[rawKey];
-    let code = mapped?.code;
-    let vk = mapped?.vk;
-    if (!code && rawKey.length === 1) {
-      const upper = rawKey.toUpperCase();
-      if (upper >= "A" && upper <= "Z") {
-        code = `Key${upper}`;
-        vk = upper.charCodeAt(0);
-      } else if (upper >= "0" && upper <= "9") {
-        code = `Digit${upper}`;
-        vk = upper.charCodeAt(0);
-      }
-    }
-
-    await this.dispatchTrustedKeyPress(rawKey, {
-      code: code ?? rawKey,
-      ...(vk ? { windowsVirtualKeyCode: vk } : {}),
-      modifiers,
-      signal,
-    });
+    const { key, modifiers } = parseKeyComboString(keyCombo);
+    await this.dispatchTrustedKeyPress(key, { modifiers, signal });
   }
 
   async copySelectionText(signal?: AbortSignal): Promise<string> {
@@ -1445,10 +1684,83 @@ export class CdpSessionController {
     return null;
   }
 
+  async typeHumanText(
+    text: string,
+    opts: { humanLike?: boolean; delayMs?: number; signal?: AbortSignal } = {},
+  ): Promise<void> {
+    if (!text) return;
+    const isHumanPaced = opts.humanLike === true && text.length <= 160 && /^[\x09\x0a\x0d\x20-\x7e]*$/.test(text);
+    if (!isHumanPaced) {
+      await this.send("Input.insertText", { text }, undefined, 5_000, opts.signal);
+      return;
+    }
+    const baseDelay = typeof opts.delayMs === "number" && opts.delayMs >= 0 ? Math.min(opts.delayMs, 120) : 9;
+    for (let i = 0; i < text.length; i += 1) {
+      if (opts.signal?.aborted) {
+        throw new DOMException("Execution stopped", "AbortError");
+      }
+      const ch = text[i]!;
+      if (ch === "\r") continue;
+      if (ch === "\n") {
+        await this.dispatchTrustedKeyPress("Enter", { modifiers: 8, signal: opts.signal });
+      } else {
+        const isUpper = ch >= "A" && ch <= "Z";
+        const spec = resolveCdpKeySpec(ch);
+        await this.send(
+          "Input.dispatchKeyEvent",
+          {
+            type: "keyDown",
+            key: ch,
+            code: spec.code,
+            ...(spec.windowsVirtualKeyCode !== undefined
+              ? {
+                  windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+                  nativeVirtualKeyCode: spec.windowsVirtualKeyCode,
+                }
+              : {}),
+            text: ch,
+            unmodifiedText: ch.toLowerCase(),
+            modifiers: isUpper ? 8 : 0,
+          },
+          undefined,
+          3_000,
+          opts.signal,
+        );
+        await this.send(
+          "Input.dispatchKeyEvent",
+          {
+            type: "keyUp",
+            key: ch,
+            code: spec.code,
+            ...(spec.windowsVirtualKeyCode !== undefined
+              ? {
+                  windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+                  nativeVirtualKeyCode: spec.windowsVirtualKeyCode,
+                }
+              : {}),
+            modifiers: isUpper ? 8 : 0,
+          },
+          undefined,
+          3_000,
+          opts.signal,
+        );
+      }
+      if (baseDelay > 0 && i < text.length - 1) {
+        await new Promise((r) => setTimeout(r, baseDelay));
+      }
+    }
+  }
+
   async focusAndTypeBackendNode(
     backendNodeId: number,
     text: string,
-    opts: { replace?: boolean; sessionId?: string; signal?: AbortSignal } = {},
+    opts: {
+      replace?: boolean;
+      humanLike?: boolean;
+      delayMs?: number;
+      sessionId?: string;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<void> {
     const { sessionId, signal } = opts;
     await this.send("DOM.focus", { backendNodeId }, sessionId, 3_000, signal);
@@ -1467,7 +1779,11 @@ export class CdpSessionController {
       });
     }
     if (text.length > 0) {
-      await this.send("Input.insertText", { text }, undefined, 5_000, signal);
+      await this.typeHumanText(text, {
+        humanLike: opts.humanLike,
+        delayMs: opts.delayMs,
+        signal,
+      });
     }
   }
 

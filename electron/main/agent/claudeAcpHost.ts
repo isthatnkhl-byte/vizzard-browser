@@ -73,6 +73,7 @@ export const CLI_AGENT_PRESETS: Record<CliAgentProviderKind, CliAgentPreset> = {
       if (opts.mcpConfigPath?.trim()) {
         args.push("--settings", opts.mcpConfigPath.trim());
       }
+      args.push("--disable-slash-commands");
       args.push("-p=");
       return args;
     },
@@ -237,15 +238,16 @@ export function formatVizzardCliToolsSection(
   }));
   return [
     "<vizzard_cli_tools>",
-    "IMPORTANT: You are connected directly to Vizzard (a live desktop Chromium browser) and HAVE FULL LIVE CONTROL over browser tabs, pages, DOM elements, clicks, typing, scrolling, screenshots, and background tasks via the Vizzard tools listed below.",
+    "IMPORTANT: You are connected directly to Vizzard (a live desktop Chromium browser) and HAVE FULL LIVE CONTROL over browser tabs, pages, PDFs, DOM elements, clicks, dragging, typing, scrolling, screenshots, and background tasks via ONLY the Vizzard tools listed below.",
     "RULES:",
     "1. NEVER claim you do not have browser-tab tools or cannot inspect/open/control live tabs. You DO have them here.",
-    "2. Whenever a task requires opening a website, searching Google/Maps/web, reading the current page, clicking, typing, scrolling, waiting, or running multi-step page actions, ALWAYS call Vizzard tools below instead of guessing or substituting external shell/workspace tools.",
-    "3. To invoke one or more Vizzard tools, output a fenced block with tag `vizzard_tool_call` containing valid JSON `{ \"name\": \"<tool_name>\", \"input\": { ... } }` (or a JSON array of calls), and then STOP your message immediately so Vizzard executes them and returns `<vizzard_tool_result>` on the next turn:",
+    "2. STRICTLY FORBIDDEN: NEVER invoke any of your own built-in IDE/CLI/assistant tools (such as `run_command`, `view_file`, `list_dir`, `grep_search`, `find_by_name`, `write_to_file`, `read_url_content`, `search_web`, `open_browser_url`, `read_browser_page`, `browser_*`, `call_mcp_tool`, or `invoke_subagent`). Headless CLI mode auto-denies built-in tools and aborts with empty output.",
+    "3. Whenever a task requires inspecting or acting on any open webpage, PDF, document, Telegram/chat message, screenshot, click, drag, type, scroll, wait, or background web task, ALWAYS invoke Vizzard tools below.",
+    "4. To invoke one or more Vizzard tools, output a fenced block with tag `vizzard_tool_call` containing valid JSON `{ \"name\": \"<tool_name>\", \"input\": { ... } }` (or a JSON array of calls), and then STOP your message immediately so Vizzard executes them and returns `<vizzard_tool_result>` on the next turn:",
     "```vizzard_tool_call",
     '{"name": "tab_open", "input": {"url": "https://www.google.com"}}',
     "```",
-    "4. Only write your final user-facing answer once no further Vizzard tool calls are needed.",
+    "5. Only write your final user-facing answer once no further Vizzard tool calls are needed.",
     "",
     "AVAILABLE VIZZARD TOOLS:",
     JSON.stringify(compactTools),
@@ -377,6 +379,8 @@ export function extractCliStreamEvent(line: string): {
   delta?: string;
   finalResult?: string;
   error?: string;
+  deniedActions?: string[];
+  toolError?: { toolName?: string; message?: string };
 } {
   const trimmed = line.trim();
   if (!trimmed) return {};
@@ -392,7 +396,16 @@ export function extractCliStreamEvent(line: string): {
       delta?: unknown;
       result?: unknown;
       event?: string | { delta?: { type?: string; text?: string } };
-      step_update?: { step_type?: string; text_delta?: unknown };
+      step_update?: {
+        step_type?: string;
+        state?: string;
+        tool_name?: string;
+        text_delta?: unknown;
+        tool_info?: {
+          name?: string;
+          error?: { type?: string; message?: string };
+        };
+      };
       item?: { type?: string; text?: unknown; content?: Array<{ text?: string }> };
       part?: { type?: string; text?: unknown };
     };
@@ -430,17 +443,55 @@ export function extractCliStreamEvent(line: string): {
                 : "";
           if (full) return { finalResult: full };
         }
+        if (
+          ev.step_update?.step_type === "tool" &&
+          (ev.step_update.state === "ERROR" || ev.step_update.tool_info?.error)
+        ) {
+          const toolName =
+            typeof ev.step_update.tool_name === "string" && ev.step_update.tool_name
+              ? ev.step_update.tool_name
+              : typeof ev.step_update.tool_info?.name === "string"
+                ? ev.step_update.tool_info.name
+                : undefined;
+          const message =
+            typeof ev.step_update.tool_info?.error?.message === "string"
+              ? ev.step_update.tool_info.error.message
+              : undefined;
+          if (toolName || message) {
+            return { toolError: { toolName, message } };
+          }
+        }
         return {};
       }
       if (ev.event === "result" && ev.result && typeof ev.result === "object") {
-        const resObj = ev.result as { status?: string; response?: unknown; error?: unknown };
+        const resObj = ev.result as {
+          status?: string;
+          response?: unknown;
+          error?: unknown;
+          denied_actions?: Array<{ action?: unknown; display_name?: unknown }>;
+        };
+        const deniedActions = Array.isArray(resObj.denied_actions)
+          ? resObj.denied_actions
+              .map((d) =>
+                typeof d?.display_name === "string" && d.display_name.trim()
+                  ? d.display_name.trim()
+                  : typeof d?.action === "string" && d.action.trim()
+                    ? d.action.trim()
+                    : "",
+              )
+              .filter(Boolean)
+          : [];
         if (resObj.status === "ERROR" && typeof resObj.error === "string" && resObj.error) {
-          return { error: resObj.error };
+          return deniedActions.length > 0
+            ? { error: resObj.error, deniedActions }
+            : { error: resObj.error };
         }
         if (typeof resObj.response === "string") {
-          return { finalResult: resObj.response };
+          return deniedActions.length > 0
+            ? { finalResult: resObj.response, deniedActions }
+            : { finalResult: resObj.response };
         }
-        return {};
+        return deniedActions.length > 0 ? { deniedActions } : {};
       }
       if (ev.event === "init") {
         return {};
@@ -525,185 +576,282 @@ export class ClaudeAcpHost {
   async runPrompt(opts: ClaudeAcpRunOptions): Promise<string> {
     const preset = resolveCliPreset(opts.agentProvider);
     const exe = this.resolveExecutable(opts);
-    const args = this.buildCliArgs(opts);
-    let fullPrompt = opts.prompt;
+    const secrets = opts.apiKey ? [opts.apiKey] : [];
+    let basePrompt = opts.prompt;
     if (
       (opts.mcpServer || opts.mcpConfigPath) &&
-      !fullPrompt.includes("<vizzard_mcp_tools")
+      !basePrompt.includes("<vizzard_mcp_tools")
     ) {
-      fullPrompt = `${formatVizzardMcpToolAppendix(opts.tools)}\n\n${fullPrompt}`;
+      basePrompt = `${formatVizzardMcpToolAppendix(opts.tools)}\n\n${basePrompt}`;
     } else if (
       opts.tools &&
       opts.tools.length > 0 &&
-      !fullPrompt.includes("<vizzard_cli_tools>")
+      !basePrompt.includes("<vizzard_cli_tools>")
     ) {
-      fullPrompt = `${formatVizzardCliToolsSection(opts.tools)}\n\n${fullPrompt}`;
+      basePrompt = `${formatVizzardCliToolsSection(opts.tools)}\n\n${basePrompt}`;
     }
 
-    return new Promise((resolve, reject) => {
-      const env: NodeJS.ProcessEnv = { ...process.env };
-      if (opts.apiKey?.trim() && preset.apiKeyEnvVar) {
-        env[preset.apiKeyEnvVar] = opts.apiKey.trim();
-      }
-      const spawnArgs =
-        process.platform === "win32"
-          ? args.map((arg) =>
-              /[\s"&|<>^()]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg,
-            )
-          : args;
-      const child = spawn(exe, spawnArgs, {
-        env,
-        shell: process.platform === "win32",
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+    type AttemptOutcome =
+      | { kind: "ok"; text: string }
+      | { kind: "retry_effort"; reason: string }
+      | { kind: "retry_denied"; reason: string; deniedList: string }
+      | { kind: "error"; error: Error };
 
-      let stdout = "";
-      let lineBuf = "";
-      let streamedText = "";
-      let finalResultText = "";
-      let streamResultError = "";
-      let stderr = "";
-      const parseNdjsonLines = Boolean(opts.streamEvents || preset.id === "antigravity-cli");
-      const stdoutDecoder = new StringDecoder("utf8");
-      const stderrDecoder = new StringDecoder("utf8");
-      let silenceTimedOut = false;
-      let silenceTimer: ReturnType<typeof setTimeout> | undefined;
-      const timeoutMs = opts.silenceTimeoutMs ?? CLI_STREAM_SILENCE_MS;
-      const secrets = opts.apiKey ? [opts.apiKey] : [];
-
-      const clearSilence = () => {
-        if (silenceTimer) {
-          clearTimeout(silenceTimer);
-          silenceTimer = undefined;
+    const runAttempt = (
+      attemptOpts: ClaudeAcpRunOptions,
+      promptText: string,
+      allowEffortRetry: boolean,
+      allowDeniedRetry: boolean,
+    ): Promise<AttemptOutcome> =>
+      new Promise((resolve, reject) => {
+        const args = this.buildCliArgs(attemptOpts);
+        const env: NodeJS.ProcessEnv = { ...process.env };
+        if (attemptOpts.apiKey?.trim() && preset.apiKeyEnvVar) {
+          env[preset.apiKeyEnvVar] = attemptOpts.apiKey.trim();
         }
-      };
+        const spawnArgs =
+          process.platform === "win32"
+            ? args.map((arg) =>
+                /[\s"&|<>^()]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg,
+              )
+            : args;
+        const child = spawn(exe, spawnArgs, {
+          env,
+          shell: process.platform === "win32",
+          stdio: ["pipe", "pipe", "pipe"],
+        });
 
-      const armSilence = () => {
-        clearSilence();
-        silenceTimer = setTimeout(() => {
-          silenceTimedOut = true;
-          try {
-            child.kill();
-          } catch {
-            // Ignore kill error on already exited child
+        let stdout = "";
+        let lineBuf = "";
+        let streamedText = "";
+        let finalResultText = "";
+        let streamResultError = "";
+        let stderr = "";
+        const deniedTools = new Set<string>();
+        let lastToolError = "";
+        const parseNdjsonLines = Boolean(attemptOpts.streamEvents || preset.id === "antigravity-cli");
+        const stdoutDecoder = new StringDecoder("utf8");
+        const stderrDecoder = new StringDecoder("utf8");
+        let silenceTimedOut = false;
+        let silenceTimer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutMs = attemptOpts.silenceTimeoutMs ?? CLI_STREAM_SILENCE_MS;
+
+        const clearSilence = () => {
+          if (silenceTimer) {
+            clearTimeout(silenceTimer);
+            silenceTimer = undefined;
           }
-        }, timeoutMs);
-        silenceTimer.unref?.();
-      };
+        };
 
-      const processNdjsonLine = (line: string) => {
-        if (!line.trim()) return;
-        const parsed = extractCliStreamEvent(line);
-        if (parsed.error) {
-          streamResultError = parsed.error;
-        }
-        if (parsed.delta) {
-          streamedText += parsed.delta;
-          if (opts.streamEvents) opts.onDelta?.(parsed.delta);
-        } else if (parsed.finalResult) {
-          finalResultText = parsed.finalResult;
-          if (opts.streamEvents && parsed.finalResult.length > streamedText.length) {
-            if (!streamedText) {
-              streamedText = parsed.finalResult;
-              opts.onDelta?.(parsed.finalResult);
-            } else if (parsed.finalResult.startsWith(streamedText)) {
-              const tail = parsed.finalResult.slice(streamedText.length);
-              streamedText = parsed.finalResult;
-              if (tail) opts.onDelta?.(tail);
+        const armSilence = () => {
+          clearSilence();
+          silenceTimer = setTimeout(() => {
+            silenceTimedOut = true;
+            try {
+              child.kill();
+            } catch {
+              // Ignore kill error on already exited child
+            }
+          }, timeoutMs);
+          silenceTimer.unref?.();
+        };
+
+        const processNdjsonLine = (line: string) => {
+          if (!line.trim()) return;
+          const parsed = extractCliStreamEvent(line);
+          if (parsed.error) {
+            streamResultError = parsed.error;
+          }
+          if (parsed.deniedActions) {
+            for (const action of parsed.deniedActions) {
+              deniedTools.add(action);
             }
           }
-        }
-      };
+          if (parsed.toolError) {
+            if (parsed.toolError.toolName) deniedTools.add(parsed.toolError.toolName);
+            if (parsed.toolError.message) lastToolError = parsed.toolError.message;
+          }
+          if (parsed.delta) {
+            streamedText += parsed.delta;
+            if (attemptOpts.streamEvents) attemptOpts.onDelta?.(parsed.delta);
+          } else if (parsed.finalResult) {
+            finalResultText = parsed.finalResult;
+            if (attemptOpts.streamEvents && parsed.finalResult.length > streamedText.length) {
+              if (!streamedText) {
+                streamedText = parsed.finalResult;
+                attemptOpts.onDelta?.(parsed.finalResult);
+              } else if (parsed.finalResult.startsWith(streamedText)) {
+                const tail = parsed.finalResult.slice(streamedText.length);
+                streamedText = parsed.finalResult;
+                if (tail) attemptOpts.onDelta?.(tail);
+              }
+            }
+          }
+        };
 
-      armSilence();
-
-      child.stdout.on("data", (d: Buffer | string) => {
         armSilence();
-        const chunk = typeof d === "string" ? d : stdoutDecoder.write(d);
-        stdout += chunk;
-        if (!parseNdjsonLines) return;
-        lineBuf += chunk;
-        const lines = lineBuf.split(/\r?\n/);
-        lineBuf = lines.pop() ?? "";
-        for (const line of lines) {
-          processNdjsonLine(line);
-        }
-      });
 
-      child.stderr.on("data", (d: Buffer | string) => {
-        armSilence();
-        stderr += typeof d === "string" ? d : stderrDecoder.write(d);
-      });
+        child.stdout.on("data", (d: Buffer | string) => {
+          armSilence();
+          const chunk = typeof d === "string" ? d : stdoutDecoder.write(d);
+          stdout += chunk;
+          if (!parseNdjsonLines) return;
+          lineBuf += chunk;
+          const lines = lineBuf.split(/\r?\n/);
+          lineBuf = lines.pop() ?? "";
+          for (const line of lines) {
+            processNdjsonLine(line);
+          }
+        });
 
-      const onAbort = () => {
-        clearSilence();
-        child.kill();
-        reject(new DOMException(`${preset.label} run aborted`, "AbortError"));
-      };
-      opts.signal?.addEventListener("abort", onAbort, { once: true });
+        child.stderr.on("data", (d: Buffer | string) => {
+          armSilence();
+          stderr += typeof d === "string" ? d : stderrDecoder.write(d);
+        });
 
-      child.on("error", (err) => {
-        clearSilence();
-        opts.signal?.removeEventListener("abort", onAbort);
-        reject(
-          toModelRequestError(
-            `Could not launch ${preset.label} (${exe}): ${err.message}. Verify executable path in Settings.`,
-            false,
-            secrets,
-          ),
-        );
-      });
+        const onAbort = () => {
+          clearSilence();
+          child.kill();
+          reject(new DOMException(`${preset.label} run aborted`, "AbortError"));
+        };
+        attemptOpts.signal?.addEventListener("abort", onAbort, { once: true });
 
-      child.on("close", (code) => {
-        clearSilence();
-        opts.signal?.removeEventListener("abort", onAbort);
-        const stdoutTail = stdoutDecoder.end();
-        const stderrTail = stderrDecoder.end();
-        if (stdoutTail) {
-          stdout += stdoutTail;
-          lineBuf += stdoutTail;
-        }
-        if (stderrTail) {
-          stderr += stderrTail;
-        }
-        if (lineBuf.trim() && parseNdjsonLines) {
-          processNdjsonLine(lineBuf);
-        }
-        if (silenceTimedOut) {
-          reject(
-            toModelRequestError(
-              `${preset.label} stopped responding for ${timeoutMs / 1000} seconds, so the request timed out. [request phase: stream]`,
+        child.on("error", (err) => {
+          clearSilence();
+          attemptOpts.signal?.removeEventListener("abort", onAbort);
+          resolve({
+            kind: "error",
+            error: toModelRequestError(
+              `Could not launch ${preset.label} (${exe}): ${err.message}. Verify executable path in Settings.`,
               false,
               secrets,
             ),
-          );
-          return;
-        }
-        if (code === 0 && !streamResultError) {
-          const preferred =
-            finalResultText.length > streamedText.length ? finalResultText : streamedText;
-          const finalText = (preferred || finalResultText || (parseNdjsonLines ? "" : stdout)).trim();
-          resolve(finalText || `(Empty ${preset.label} response)`);
-        } else {
-          reject(
-            toModelRequestError(
-              streamResultError || stderr.trim() || `${preset.label} exited with code ${code}`,
+          });
+        });
+
+        child.on("close", (code) => {
+          clearSilence();
+          attemptOpts.signal?.removeEventListener("abort", onAbort);
+          const stdoutTail = stdoutDecoder.end();
+          const stderrTail = stderrDecoder.end();
+          if (stdoutTail) {
+            stdout += stdoutTail;
+            lineBuf += stdoutTail;
+          }
+          if (stderrTail) {
+            stderr += stderrTail;
+          }
+          if (lineBuf.trim() && parseNdjsonLines) {
+            processNdjsonLine(lineBuf);
+          }
+          if (silenceTimedOut) {
+            resolve({
+              kind: "error",
+              error: toModelRequestError(
+                `${preset.label} stopped responding for ${timeoutMs / 1000} seconds, so the request timed out. [request phase: stream]`,
+                false,
+                secrets,
+              ),
+            });
+            return;
+          }
+
+          const rawErr = streamResultError || stderr.trim();
+          if (code === 0 && !streamResultError) {
+            const preferred =
+              finalResultText.length > streamedText.length ? finalResultText : streamedText;
+            const finalText = (preferred || finalResultText || (parseNdjsonLines ? "" : stdout)).trim();
+            const deniedByCli =
+              deniedTools.size > 0 ||
+              Boolean(lastToolError) ||
+              /no output produced|permission.*headless mode/i.test(stderr);
+            const hasVizzardToolBlock = /```(?:vizzard_tool_call|vizzard-tool-call|tool_call)\b|<vizzard_tool_call>/i.test(
+              finalText,
+            );
+
+            if (finalText && (!deniedByCli || hasVizzardToolBlock)) {
+              resolve({ kind: "ok", text: finalText });
+              return;
+            }
+
+            const deniedList = Array.from(deniedTools).join(", ");
+            if (deniedByCli && allowDeniedRetry && streamedText.length === 0) {
+              resolve({
+                kind: "retry_denied",
+                deniedList,
+                reason: lastToolError || stderr.trim(),
+              });
+              return;
+            }
+
+            const stderrDetail = stderr.trim() ? ` (${stderr.trim()})` : "";
+            const message = deniedByCli
+              ? `${preset.label} produced no usable output because built-in CLI tool(s)${deniedList ? ` (${deniedList})` : ""} were denied in headless mode${stderrDetail}.`
+              : `${preset.label} returned an empty response.${stderrDetail}`;
+            resolve({
+              kind: "error",
+              error: toModelRequestError(message, false, secrets),
+            });
+            return;
+          }
+
+          if (
+            allowEffortRetry &&
+            preset.id === "antigravity-cli" &&
+            attemptOpts.effort &&
+            attemptOpts.effort !== "off" &&
+            /--effort is not supported|invalid model selection.*--effort/i.test(rawErr)
+          ) {
+            resolve({ kind: "retry_effort", reason: rawErr });
+            return;
+          }
+
+          resolve({
+            kind: "error",
+            error: toModelRequestError(
+              rawErr || `${preset.label} exited with code ${code}`,
               false,
               secrets,
             ),
-          );
+          });
+        });
+
+        try {
+          const stdinPayload = preset.formatStdinInput
+            ? preset.formatStdinInput(promptText, attemptOpts)
+            : promptText;
+          child.stdin.end(stdinPayload);
+        } catch {
+          // Ignore broken pipe; child close handler will report error
         }
       });
 
-      try {
-        const stdinPayload = preset.formatStdinInput
-          ? preset.formatStdinInput(fullPrompt, opts)
-          : fullPrompt;
-        child.stdin.end(stdinPayload);
-      } catch {
-        // Ignore broken pipe; child close handler will report error
+    let currentOpts: ClaudeAcpRunOptions = opts;
+    let currentPrompt = basePrompt;
+    let allowEffortRetry = true;
+    let allowDeniedRetry = true;
+
+    while (true) {
+      const outcome = await runAttempt(currentOpts, currentPrompt, allowEffortRetry, allowDeniedRetry);
+      if (outcome.kind === "ok") {
+        return outcome.text;
       }
-    });
+      if (outcome.kind === "retry_effort") {
+        allowEffortRetry = false;
+        currentOpts = { ...currentOpts, effort: "off" };
+        continue;
+      }
+      if (outcome.kind === "retry_denied") {
+        allowDeniedRetry = false;
+        const toolsHint =
+          opts.tools && opts.tools.length > 0
+            ? "Output ONLY a ```vizzard_tool_call``` JSON block for the Vizzard tool needed (such as tab_read, dom_scroll, interact_drag, pdf_read, etc.), or answer in plain text."
+            : "Answer directly in plain text without invoking tools.";
+        currentPrompt = `${basePrompt}\n\n[HEADLESS TOOL RECOVERY]: Your previous attempt failed because you invoked built-in CLI tool(s)${outcome.deniedList ? ` (${outcome.deniedList})` : ""}, which are auto-denied in headless mode. NEVER call any built-in CLI/IDE/browser_* tools. ${toolsHint}`;
+        continue;
+      }
+      throw outcome.error;
+    }
   }
 
   async *streamPrompt(opts: ClaudeAcpRunOptions): AsyncGenerator<ModelStreamEvent> {

@@ -738,6 +738,33 @@ export function formatToolActionDisplay(
   if (n === "tab_drag") {
     return { label: running ? "Dragging element" : "Dragged element" };
   }
+  if (n === "tab_mouse") {
+    const act = String(tc.input?.action ?? "click").toLowerCase().replace(/_/g, " ");
+    return {
+      label: running ? `Mouse ${act}` : `Mouse ${act}`,
+      ...(host ? { targetPill: host } : {}),
+    };
+  }
+  if (n === "tab_interact_element") {
+    const g = String(tc.input?.gesture ?? "interact").toLowerCase().replace(/_/g, " ");
+    const kind = typeof tc.input?.targetKind === "string" ? tc.input.targetKind : "";
+    const pct = typeof tc.input?.toPercent === "number" ? ` -> ${Math.round(tc.input.toPercent)}%` : "";
+    return {
+      label: `${running ? "Interacting:" : "Interacted:"} ${g}${kind === "scrollbar" ? " scrollbar" : ""}${pct}`,
+      ...(host ? { targetPill: host } : {}),
+    };
+  }
+  if (n === "tab_scroll_until") {
+    const q = typeof tc.input?.matchText === "string" ? tc.input.matchText.trim().slice(0, 28) : "";
+    return {
+      label: q
+        ? `${running ? "Scanning doc for" : "Scanned doc for"} "${q}"`
+        : running
+          ? "Scanning document"
+          : "Scanned document",
+      ...(host ? { targetPill: host } : {}),
+    };
+  }
   if (n === "tab_focus") {
     return {
       label: running ? "Switching tab" : "Switched to tab",
@@ -1124,7 +1151,10 @@ export function summarizePerformedTasks(
     "tab_select",
     "tab_check",
     "tab_drag",
+    "tab_interact_element",
+    "tab_mouse",
     "tab_scroll",
+    "tab_scroll_until",
     "tab_press_key",
     "tab_run",
     "tab_webmcp_list",

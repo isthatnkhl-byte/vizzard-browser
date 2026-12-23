@@ -21,11 +21,18 @@ function Await($WinRtTask, $ResultType) {
 # Load the WinRT type (registers it without storing the result)
 [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
 
+$manager = $null
+$lastLine = ''
+
 while ($true) {
+    $sleepSec = 3
+    $line = '{"status":"NoSession","title":"","artist":"","album":"","appId":"","positionMs":0,"durationMs":0}'
     try {
-        $manager = Await `
-            ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) `
-            ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+        if ($null -eq $manager) {
+            $manager = Await `
+                ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) `
+                ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+        }
 
         $session = $manager.GetCurrentSession()
 
@@ -33,9 +40,13 @@ while ($true) {
             $media    = Await ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
             $pb       = $session.GetPlaybackInfo()
             $timeline = $session.GetTimelineProperties()
+            $statusStr = [string]$pb.PlaybackStatus
+            if ($statusStr -eq 'Playing') {
+                $sleepSec = 2
+            }
 
             $obj = [ordered]@{
-                status     = [string]$pb.PlaybackStatus   # e.g. "Playing", "Paused", "Stopped"
+                status     = $statusStr   # e.g. "Playing", "Paused", "Stopped"
                 title      = if ($media.Title)       { $media.Title }       else { '' }
                 artist     = if ($media.Artist)      { $media.Artist }      else { '' }
                 album      = if ($media.AlbumTitle)  { $media.AlbumTitle }  else { '' }
@@ -43,14 +54,17 @@ while ($true) {
                 positionMs = [long]$timeline.Position.TotalMilliseconds
                 durationMs = [long]$timeline.EndTime.TotalMilliseconds
             }
-            $obj | ConvertTo-Json -Compress
-        } else {
-            '{"status":"NoSession","title":"","artist":"","album":"","appId":"","positionMs":0,"durationMs":0}'
+            $line = $obj | ConvertTo-Json -Compress
         }
     } catch {
-        '{"status":"Error","title":"","artist":"","album":"","appId":"","positionMs":0,"durationMs":0}'
+        $manager = $null
+        $line = '{"status":"Error","title":"","artist":"","album":"","appId":"","positionMs":0,"durationMs":0}'
     }
 
-    [System.Console]::Out.Flush()
-    Start-Sleep -Seconds 2
+    if ($line -ne $lastLine) {
+        $lastLine = $line
+        $line
+        [System.Console]::Out.Flush()
+    }
+    Start-Sleep -Seconds $sleepSec
 }

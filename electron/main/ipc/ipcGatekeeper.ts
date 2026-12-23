@@ -803,6 +803,32 @@ export function validateIpcPayload(
       assertPlainRecord(payload, channel);
       return;
     }
+    case "speech:transcribe": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.audioBase64, {
+        fieldName: "audioBase64",
+        maxLength: 6 * 1024 * 1024,
+      });
+      validateRequestText(obj.mimeType, {
+        fieldName: "mimeType",
+        maxLength: 128,
+      });
+      if (obj.fileName !== undefined) {
+        validateRequestText(obj.fileName, { fieldName: "fileName", maxLength: 256, allowEmpty: true });
+      }
+      return;
+    }
+    case "speech:synthesize": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.text, {
+        fieldName: "text",
+        maxLength: maxChatChars,
+      });
+      if (obj.voice !== undefined) {
+        validateRequestText(obj.voice, { fieldName: "voice", maxLength: 128, allowEmpty: true });
+      }
+      return;
+    }
     default:
       return;
   }

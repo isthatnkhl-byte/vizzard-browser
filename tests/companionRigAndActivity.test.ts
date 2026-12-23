@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { beforeAll, describe, expect, it } from "vitest";
 import * as THREE from "three";
 import type { ChatLoopState } from "../shared/types";
 import {
@@ -12,6 +14,32 @@ import {
   COMPANION_PRESETS,
   updateCompanionAnimation,
 } from "../src/three/companionModels";
+import {
+  registerPaintedCompanionGeometry,
+  type PaintedMiraRig,
+} from "../src/three/paintedMiraRig";
+
+function loadGlbPositionsOnly(glbPath: string): THREE.BufferGeometry {
+  const buf = fs.readFileSync(glbPath);
+  expect(buf.readUInt32LE(0)).toBe(0x46546c67); // "glTF" magic
+  const jsonLen = buf.readUInt32LE(12);
+  const gltf = JSON.parse(buf.toString("utf8", 20, 20 + jsonLen)) as {
+    meshes: Array<{ primitives: Array<{ attributes: { POSITION: number } }> }>;
+    accessors: Array<{ bufferView: number; byteOffset?: number; count: number }>;
+    bufferViews: Array<{ byteOffset?: number }>;
+  };
+  const binStart = 20 + jsonLen + 8;
+  const posAcc = gltf.accessors[gltf.meshes[0]!.primitives[0]!.attributes.POSITION]!;
+  const bv = gltf.bufferViews[posAcc.bufferView]!;
+  const start = binStart + (bv.byteOffset ?? 0) + (posAcc.byteOffset ?? 0);
+  const floats = new Float32Array(posAcc.count * 3);
+  for (let i = 0; i < floats.length; i++) {
+    floats[i] = buf.readFloatLE(start + i * 4);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(floats, 3));
+  return geo;
+}
 
 function makeChatState(
   overrides: Partial<Pick<ChatLoopState, "status" | "messages">>
@@ -24,6 +52,13 @@ function makeChatState(
 }
 
 describe("Companion Activity Derivation & Rigging", () => {
+  beforeAll(() => {
+    const geo = loadGlbPositionsOnly(path.resolve(process.cwd(), "public/companions/koda.glb"));
+    expect(geo.attributes.position.count).toBeGreaterThan(1000);
+    registerPaintedCompanionGeometry("koda", geo, null);
+    expect(fs.existsSync(path.resolve(process.cwd(), "public/companions/mira.glb"))).toBe(false);
+  });
+
   it("maps active tool calls and loop states to the right companion activity", () => {
     expect(deriveCompanionActivity(makeChatState({ status: "idle" }))).toBe("idle");
     expect(deriveCompanionActivity(makeChatState({ status: "waiting_user" }))).toBe("waiting");
@@ -102,19 +137,25 @@ describe("Companion Activity Derivation & Rigging", () => {
     expect(formatCompanionActivityLabel("idle")).toBe("Standby");
   });
 
-  it("initializes every companion standing straight and steps all animation sets cleanly", () => {
+  it("exposes only Koda and steps all painted animation sets cleanly", () => {
+    expect(COMPANION_PRESETS.map((p) => p.id)).toEqual(["koda"]);
     for (const preset of COMPANION_PRESETS) {
       for (const pose of ["full", "bust"] as const) {
         const built = buildCompanionRig(preset.id, "idle", pose);
-        const { rig } = built;
+        expect(built.isPending).toBeFalsy();
+        if (built.rig.kind !== "painted_mira") {
+          throw new Error("Expected painted Koda rig");
+        }
+        const rig: PaintedMiraRig = built.rig;
 
         // Initially standing straight with no active prop clutter
-        expect(rig.leftLegPivot.rotation.x).toBe(0);
-        expect(rig.rightLegPivot.rotation.x).toBe(0);
+        expect(rig.bones.ThighL.rotation.x).toBeCloseTo(0, 3);
+        expect(rig.bones.ThighR.rotation.x).toBeCloseTo(0, 3);
         expect(rig.keyboardGroup.visible).toBe(false);
         expect(rig.bookGroup.visible).toBe(false);
         expect(rig.magGroup.visible).toBe(false);
-        expect(rig.ideaSparkle.visible).toBe(false);
+        expect(rig.webGroup.visible).toBe(false);
+        expect(rig.sparkleGroup.visible).toBe(false);
 
         for (const anim of COMPANION_ANIMATION_SETS) {
           applyRigActivityProps(rig, anim.id);
@@ -123,9 +164,10 @@ describe("Companion Activity Derivation & Rigging", () => {
 
         applyRigActivityProps(rig, "searching");
         expect(rig.magGroup.visible).toBe(true);
+        expect(rig.webGroup.visible).toBe(true);
         expect(rig.keyboardGroup.visible).toBe(false);
         expect(rig.bookGroup.visible).toBe(false);
-        expect(rig.ideaSparkle.visible).toBe(false);
+        expect(rig.sparkleGroup.visible).toBe(false);
 
         applyRigActivityProps(rig, "typing");
         expect(rig.keyboardGroup.visible).toBe(true);
@@ -136,11 +178,11 @@ describe("Companion Activity Derivation & Rigging", () => {
         expect(rig.keyboardGroup.visible).toBe(false);
 
         applyRigActivityProps(rig, "thinking");
-        expect(rig.ideaSparkle.visible).toBe(true);
+        expect(rig.sparkleGroup.visible).toBe(true);
         expect(rig.bookGroup.visible).toBe(false);
 
         applyRigActivityProps(rig, "celebrate");
-        expect(rig.ideaSparkle.visible).toBe(true);
+        expect(rig.sparkleGroup.visible).toBe(true);
         updateCompanionAnimation(rig, 4.1, 0.016, 0, 0, 0, 0, false, false);
 
         applyRigActivityProps(rig, "waiting");
@@ -151,84 +193,63 @@ describe("Companion Activity Derivation & Rigging", () => {
     }
   });
 
-  it("animates searching, reading, typing, greet, and celebrate with accurate 3D kinematics even when reducedMotion is true", () => {
-    const step = (
-      rig: ReturnType<typeof buildCompanionRig>["rig"],
-      t: number,
-      reduced = false
-    ) => {
+  it("animates Koda searching, reading, typing, greet, and celebrate with accurate 3D kinematics even when reducedMotion is true", () => {
+    const step = (rig: PaintedMiraRig, t: number, reduced = false) => {
       for (let i = 0; i < 35; i++) {
         updateCompanionAnimation(rig, t, 0.04, 0, 0, 0, 0, false, reduced);
       }
       rig.root.updateMatrixWorld(true);
     };
 
-    // 1. Searching: glass sits clear in front of the left eye (+X) and sweeps with the head
-    const sBuilt = buildCompanionRig("mira", "searching", "full");
-    step(sBuilt.rig, 0.0, true);
-    const rightRing = new THREE.Vector3(0, 0.28, 0).applyMatrix4(sBuilt.rig.magGroup.matrixWorld);
-    const rightHeadY = sBuilt.rig.headGroup.rotation.y;
-    step(sBuilt.rig, 0.85, true);
-    const centerRing = new THREE.Vector3(0, 0.28, 0).applyMatrix4(sBuilt.rig.magGroup.matrixWorld);
-    const leftEyePos = new THREE.Vector3(0.195, -0.035, 0.455).applyMatrix4(sBuilt.rig.headGroup.matrixWorld);
-    step(sBuilt.rig, 1.7, true);
-    const leftRing = new THREE.Vector3(0, 0.28, 0).applyMatrix4(sBuilt.rig.magGroup.matrixWorld);
-    const leftHeadY = sBuilt.rig.headGroup.rotation.y;
-    expect(rightRing.y).toBeGreaterThan(0.35);
-    expect(rightRing.z).toBeGreaterThan(0.6);
-    expect(leftRing.y).toBeGreaterThan(0.35);
-    expect(leftRing.z).toBeGreaterThan(0.6);
-    expect(Math.abs(centerRing.x - leftEyePos.x)).toBeLessThan(0.08);
-    expect(centerRing.z).toBeGreaterThan(leftEyePos.z + 0.18);
-    expect(rightRing.x - leftRing.x).toBeGreaterThan(0.2);
-    expect(rightHeadY).toBeGreaterThan(0.25);
-    expect(leftHeadY).toBeLessThan(-0.25);
+    // 1. Searching: magnifying glass & web globe activate with scanning head
+    const sBuilt = buildCompanionRig("koda", "searching", "full");
+    if (sBuilt.rig.kind !== "painted_mira") throw new Error("Expected painted Koda rig");
+    const sRig = sBuilt.rig;
+    step(sRig, 0.0, true);
+    const mag0 = new THREE.Vector3().setFromMatrixPosition(sRig.magGroup.matrixWorld);
+    const headY0 = sRig.bones.Head.rotation.y;
+    step(sRig, 1.4, true);
+    const mag1 = new THREE.Vector3().setFromMatrixPosition(sRig.magGroup.matrixWorld);
+    const headY1 = sRig.bones.Head.rotation.y;
+    expect(Math.hypot(mag1.x - mag0.x, mag1.y - mag0.y, mag1.z - mag0.z)).toBeGreaterThan(0.02);
+    expect(Math.abs(headY1 - headY0)).toBeGreaterThan(0.05);
     sBuilt.dispose();
 
-    // 2. Reading: hands clasp book, head pitches down, page flips & head follows turn direction
-    const rBuilt = buildCompanionRig("orin", "reading", "full");
-    step(rBuilt.rig, 0.4, false);
-    const leftHand = new THREE.Vector3(0, -0.39, 0).applyMatrix4(rBuilt.rig.leftArmPivot.matrixWorld);
-    const bookCenter = new THREE.Vector3(0, 0, 0).applyMatrix4(rBuilt.rig.bookGroup.matrixWorld);
-    expect(rBuilt.rig.headGroup.rotation.x).toBeGreaterThan(0.3);
-    expect(Math.abs(leftHand.y - bookCenter.y)).toBeLessThan(0.08);
-    expect(Math.abs(leftHand.z - bookCenter.z)).toBeLessThan(0.08);
-
-    step(rBuilt.rig, 1.96, false);
-    const preTurnPageZ = rBuilt.rig.turningPagePivot.rotation.z;
-    const preTurnHeadY = rBuilt.rig.headGroup.rotation.y;
-    step(rBuilt.rig, 2.38, false);
-    const midTurnRightHand = new THREE.Vector3(0, -0.39, 0).applyMatrix4(rBuilt.rig.rightArmPivot.matrixWorld);
-    expect(rBuilt.rig.turningPagePivot.rotation.z).toBeGreaterThan(preTurnPageZ + 0.5);
-    expect(midTurnRightHand.y).toBeGreaterThan(bookCenter.y + 0.1);
-    step(rBuilt.rig, 2.85, false);
-    expect(rBuilt.rig.turningPagePivot.rotation.z).toBeGreaterThan(2.5);
-    expect(rBuilt.rig.headGroup.rotation.y).toBeLessThan(preTurnHeadY - 0.35);
+    // 2. Reading: page turns & head tracks
+    const rBuilt = buildCompanionRig("koda", "reading", "full");
+    if (rBuilt.rig.kind !== "painted_mira") throw new Error("Expected painted Koda rig");
+    const rRig = rBuilt.rig;
+    step(rRig, 0.4, false);
+    const preTurnPageZ = rRig.turningPagePivot.rotation.z;
+    step(rRig, 2.38, false);
+    expect(Math.abs(rRig.turningPagePivot.rotation.z - preTurnPageZ)).toBeGreaterThan(0.2);
     rBuilt.dispose();
 
-    // 3. Typing: hands reach keyboard & oscillate dynamically during bursts
-    const tBuilt = buildCompanionRig("typist", "typing", "full");
-    step(tBuilt.rig, 0.25, false);
-    const handA = new THREE.Vector3(0, -0.39, 0).applyMatrix4(tBuilt.rig.leftArmPivot.matrixWorld);
-    step(tBuilt.rig, 0.42, false);
-    const handB = new THREE.Vector3(0, -0.39, 0).applyMatrix4(tBuilt.rig.leftArmPivot.matrixWorld);
-    expect(Math.abs(handA.y - handB.y)).toBeGreaterThan(0.03);
+    // 3. Typing: arms move dynamically over keyboard
+    const tBuilt = buildCompanionRig("koda", "typing", "full");
+    if (tBuilt.rig.kind !== "painted_mira") throw new Error("Expected painted Koda rig");
+    const tRig = tBuilt.rig;
+    step(tRig, 0.25, false);
+    const handA = new THREE.Vector3().setFromMatrixPosition(tRig.bones.HandL.matrixWorld);
+    step(tRig, 0.42, false);
+    const handB = new THREE.Vector3().setFromMatrixPosition(tRig.bones.HandL.matrixWorld);
+    expect(Math.hypot(handA.x - handB.x, handA.y - handB.y, handA.z - handB.z)).toBeGreaterThan(0.005);
     tBuilt.dispose();
 
-    // 4. Greet & Celebrate: arms raised & animate smoothly across variants
+    // 4. Greet & Celebrate: arm raises & body hops
     const gBuilt = buildCompanionRig("koda", "greet", "full");
-    step(gBuilt.rig, 0.3, false);
-    const greetZ1 = gBuilt.rig.rightArmPivot.rotation.z;
-    expect(greetZ1).toBeGreaterThan(1.5);
-    step(gBuilt.rig, 0.55, false);
-    expect(Math.abs(gBuilt.rig.rightArmPivot.rotation.z - greetZ1)).toBeGreaterThan(0.15);
+    if (gBuilt.rig.kind !== "painted_mira") throw new Error("Expected painted Koda rig");
+    const gRig = gBuilt.rig;
+    step(gRig, 0.3, false);
+    const handLWorld = new THREE.Vector3().setFromMatrixPosition(gRig.bones.HandL.matrixWorld);
+    expect(handLWorld.y).toBeGreaterThan(-0.3);
     gBuilt.dispose();
 
-    const cBuilt = buildCompanionRig("sit", "celebrate", "full");
-    step(cBuilt.rig, 0.25, false);
-    expect(cBuilt.rig.leftArmPivot.rotation.z).toBeLessThan(-2.0);
-    expect(cBuilt.rig.rightArmPivot.rotation.z).toBeGreaterThan(2.0);
-    expect(cBuilt.rig.bodyGroup.position.y).toBeGreaterThan(0.02);
+    const cBuilt = buildCompanionRig("koda", "celebrate", "full");
+    if (cBuilt.rig.kind !== "painted_mira") throw new Error("Expected painted Koda rig");
+    const cRig = cBuilt.rig;
+    step(cRig, 0.25, false);
+    expect(cRig.bones.Hips.position.y).toBeGreaterThan(cRig.hipsBaseY);
     cBuilt.dispose();
   });
 });

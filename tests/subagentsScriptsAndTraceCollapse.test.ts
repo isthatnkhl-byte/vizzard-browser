@@ -424,12 +424,11 @@ describe("Post-completion Trace Collapse, Learned Scripts, Horizontal Scroll & S
     ]);
     expect(subFavicons.map((f) => f.host)).toEqual(["stripe.com"]);
 
-    // Companion avatar diversity and live animation mapping for subagents
-    const sub1Variant = pickSubagentCompanionVariant("mira", 0);
-    const sub2Variant = pickSubagentCompanionVariant("mira", 1);
-    expect(sub1Variant).not.toBe("mira");
-    expect(sub2Variant).not.toBe("mira");
-    expect(sub1Variant).not.toBe(sub2Variant);
+    // Active subagent companion resolves cleanly to Koda while legacy alternates are scraped out
+    const sub1Variant = pickSubagentCompanionVariant("koda", 0);
+    const sub2Variant = pickSubagentCompanionVariant("koda", 1);
+    expect(sub1Variant).toBe("koda");
+    expect(sub2Variant).toBe("koda");
 
     expect(
       deriveSubagentCompanionActivity({

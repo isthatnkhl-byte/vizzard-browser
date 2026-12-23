@@ -1,6 +1,6 @@
 {
   "name": "vizzard",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "description": "Vizzard — AI Browser built on Electron, WebContentsView, CDP AgentDOM, and local multi-provider AI control.",
   "homepage": "https://github.com/isthatnkhl-byte/vizzard-browser",
   "repository": {
@@ -24,6 +24,7 @@
     "@ghostery/adblocker": "^2.20.3",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/three": "^0.187.0",
+    "msedge-tts": "^2.1.1",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

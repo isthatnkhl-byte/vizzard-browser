@@ -21,8 +21,11 @@ import {
   CdpSessionController,
   SNAPSHOT_MAX_CHARS,
   clipBrowserOutput,
+  parseKeyComboString,
+  parseModifierFlags,
   redactBrowserText,
   redactBrowserUrl,
+  resolveCdpKeySpec,
   type CdpAXNode,
   type CdpAccessibilityTreeBundle,
   type CdpDebuggerLike,
@@ -314,15 +317,19 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
     return t === 'password' || ac.includes('one-time-code') || ac.includes('cc-');
   };
   const interactiveSelector = [
-    'a[href]', 'button', 'input', 'textarea', 'select', 'summary', 'canvas[tabindex]',
+    'a[href]', 'a[download]', 'button', 'input', 'textarea', 'select', 'summary', 'details',
+    'label[for]', 'video[controls]', 'audio[controls]', 'canvas[tabindex]', '[draggable="true"]',
     '[onclick]', '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]',
-    '[role="option"]', '[role="treeitem"]', '[role="gridcell"]',
+    '[role="option"]', '[role="treeitem"]', '[role="gridcell"]', '[role="row"]',
     '[role="checkbox"]', '[role="radio"]', '[role="switch"]', '[role="combobox"]',
-    '[contenteditable="true"]', '[tabindex]'
+    '[role="slider"]', '[role="scrollbar"]', '[role="spinbutton"]', '[contenteditable="true"]', '[contenteditable=""]',
+    '[tabindex]', 'input[type="range"]'
   ].join(',');
 
   const seen = new Set();
   const elements = [];
+  const vpW = window.innerWidth || 1280;
+  const vpH = window.innerHeight || 800;
   const pushDomEl = (el, opts) => {
     if (seen.has(el)) return;
     seen.add(el);
@@ -338,11 +345,12 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
     const role = opts.forceRole || el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? 'textbox' : tag);
     const rawName = el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('placeholder') || el.innerText || el.textContent || '';
     const val = (tag === 'input' || tag === 'textarea' || tag === 'select') && !sensitive ? (el.value ?? '') : '';
+    const inViewport = rect.bottom >= 0 && rect.top <= vpH && rect.right >= 0 && rect.left <= vpW;
     elements.push({
       fallbackKey,
       tag,
       role,
-      name: clip(rawName, 70) || undefined,
+      name: clip(rawName, 100) || undefined,
       type: el.getAttribute('type') || undefined,
       isSensitive: sensitive || undefined,
       isContentEditable: el.isContentEditable || undefined,
@@ -350,6 +358,7 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
       checked: typeof el.checked === 'boolean' ? el.checked : undefined,
       valuePreview: sensitive ? (el.value ? '[REDACTED]' : undefined) : (val ? clip(val, 60) : undefined),
       scrollHint: opts.scrollHint || undefined,
+      inViewport,
       bounds: {
         x: Math.round(rect.x),
         y: Math.round(rect.y),
@@ -365,36 +374,57 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
       const canScrollY = el.scrollHeight > el.clientHeight + 6 && el !== document.documentElement && el !== document.body;
       const parts = [];
       if (canScrollX) parts.push('scrollX=' + Math.round(el.scrollLeft) + '/' + Math.max(0, el.scrollWidth - el.clientWidth));
-      if (canScrollY) parts.push('scrollY=' + Math.round(el.scrollTop) + '/' + Math.max(0, el.scrollHeight - el.clientHeight));
+      if (canScrollY) {
+        const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+        const pct = maxY > 0 ? Math.round((el.scrollTop / maxY) * 100) : 0;
+        const r = el.getBoundingClientRect();
+        const th = Math.max(24, Math.round(r.height * Math.min(1, el.clientHeight / Math.max(1, el.scrollHeight))));
+        const ty = Math.round(r.top + th / 2 + Math.max(0, r.height - th) * (maxY > 0 ? el.scrollTop / maxY : 0));
+        parts.push('scrollY=' + Math.round(el.scrollTop) + '/' + maxY + '(' + pct + '%) thumb=(' + Math.round(r.right - 7) + ',' + ty + ')');
+      }
       pushDomEl(el, { scrollHint: parts.length ? parts.join(' ') : undefined });
-      if (elements.length >= 300) break;
+      if (elements.length >= 360) break;
     }
-    if (elements.length >= 300) break;
+    if (elements.length >= 360) break;
   }
 
-  if (elements.length < 320) {
-    for (const root of roots) {
-      if (!root.querySelectorAll) continue;
-      for (const el of root.querySelectorAll('div, span, li, td, section, aside, nav, main')) {
-        if (elements.length >= 340) break;
-        if (seen.has(el) || el === document.documentElement || el === document.body) continue;
-        const canScrollX = el.scrollWidth > el.clientWidth + 12;
-        const canScrollY = el.scrollHeight > el.clientHeight + 12;
-        const style = getComputedStyle(el);
-        const isCursorClick = style.cursor === 'pointer' && el.children.length <= 4 && (el.innerText || el.getAttribute('aria-label') || '').trim().length > 0;
-        const isOverflowScroller = (canScrollX && (style.overflowX === 'auto' || style.overflowX === 'scroll')) || (canScrollY && (style.overflowY === 'auto' || style.overflowY === 'scroll'));
-        if (!isCursorClick && !isOverflowScroller) continue;
-        const parts = [];
-        if (canScrollX) parts.push('scrollX=' + Math.round(el.scrollLeft) + '/' + Math.max(0, el.scrollWidth - el.clientWidth));
-        if (canScrollY) parts.push('scrollY=' + Math.round(el.scrollTop) + '/' + Math.max(0, el.scrollHeight - el.clientHeight));
-        pushDomEl(el, {
-          forceRole: isOverflowScroller && !isCursorClick ? 'scroll_region' : 'clickable',
-          scrollHint: parts.length ? parts.join(' ') : undefined,
-        });
+  for (const root of roots) {
+    if (!root.querySelectorAll) continue;
+    for (const el of root.querySelectorAll('div, span, ul, ol, li, td, section, aside, nav, main, article, form')) {
+      if (elements.length >= 460) break;
+      if (seen.has(el) || el === document.documentElement || el === document.body) continue;
+      const canScrollX = el.scrollWidth > el.clientWidth + 12;
+      const canScrollY = el.scrollHeight > el.clientHeight + 12;
+      const style = getComputedStyle(el);
+      const textVal = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+      const childCount = el.children ? el.children.length : 0;
+      const isCursorClick = style.cursor === 'pointer' && childCount <= 18 && textVal.length > 0 && rectValid(el);
+      const isOverflowScroller = (canScrollX && (style.overflowX === 'auto' || style.overflowX === 'scroll' || style.overflowX === 'overlay')) || (canScrollY && (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay'));
+      if (!isCursorClick && !isOverflowScroller) continue;
+      const parts = [];
+      if (canScrollX) parts.push('scrollX=' + Math.round(el.scrollLeft) + '/' + Math.max(0, el.scrollWidth - el.clientWidth));
+      if (canScrollY) {
+        const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+        const pct = maxY > 0 ? Math.round((el.scrollTop / maxY) * 100) : 0;
+        const r = el.getBoundingClientRect();
+        const th = Math.max(24, Math.round(r.height * Math.min(1, el.clientHeight / Math.max(1, el.scrollHeight))));
+        const ty = Math.round(r.top + th / 2 + Math.max(0, r.height - th) * (maxY > 0 ? el.scrollTop / maxY : 0));
+        parts.push('scrollY=' + Math.round(el.scrollTop) + '/' + maxY + '(' + pct + '%) thumb=(' + Math.round(r.right - 7) + ',' + ty + ')');
       }
-      if (elements.length >= 340) break;
+      pushDomEl(el, {
+        forceRole: isOverflowScroller && !isCursorClick ? 'scroll_region' : 'clickable',
+        scrollHint: parts.length ? parts.join(' ') : undefined,
+      });
     }
+    if (elements.length >= 460) break;
   }
+
+  function rectValid(el) {
+    const r = el.getBoundingClientRect();
+    return r.width >= 8 && r.height >= 8 && r.width < vpW * 0.98 && r.height < vpH * 0.98;
+  }
+
+  elements.sort((a, b) => Number(!!b.inViewport) - Number(!!a.inViewport));
 
   const docEl = document.documentElement || document.body;
   const maxX = docEl ? Math.max(0, Math.round((docEl.scrollWidth || 0) - window.innerWidth)) : 0;
@@ -847,11 +877,27 @@ export class AgentDomService {
       throw new Error("Accessible target index must be a non-negative integer.");
     }
     const normalizedName = name.toLowerCase();
-    const matches = [...this.refs.values()].filter(
+    const isFlexibleRole = role === "clickable" || role === "generic" || role === "any";
+    let matches = [...this.refs.values()].filter(
       (entry) =>
         entry.role.trim().toLowerCase() === role &&
         entry.name.replace(/\s+/g, " ").trim().toLowerCase() === normalizedName,
     );
+    if (matches.length === 0) {
+      // Fallback 1: exact name across any interactive role if caller guessed role="clickable"/"generic"
+      if (isFlexibleRole) {
+        matches = [...this.refs.values()].filter(
+          (entry) => entry.name.replace(/\s+/g, " ").trim().toLowerCase() === normalizedName,
+        );
+      }
+    }
+    if (matches.length === 0) {
+      // Fallback 2: case-insensitive normalized substring match (e.g. "report.pdf" inside "report.pdf 1.4 MB")
+      matches = [...this.refs.values()].filter((entry) => {
+        const roleOk = isFlexibleRole || entry.role.trim().toLowerCase() === role;
+        return roleOk && entry.name.replace(/\s+/g, " ").trim().toLowerCase().includes(normalizedName);
+      });
+    }
     if (matches.length === 0) {
       throw new BrowserTargetChangedError(
         `No current accessibility ref matches role ${JSON.stringify(role)} and name ${JSON.stringify(name)}. Read the page again before retrying.`,
@@ -871,6 +917,182 @@ export class AgentDomService {
       throw new Error(`Accessible target index ${query.index} is outside ${matches.length} matches.`);
     }
     return { ref: entry.ref, version: entry.version };
+  }
+
+  /**
+   * Resolves a live DOM element by visible text, accessible label, or CSS selector (including open shadow roots),
+   * scrolls it cleanly into view, picks an unoccluded hit point inside its bounds, and returns its live coordinates.
+   */
+  async locateLiveTarget(
+    query: { text?: string; selector?: string; role?: string; index?: number },
+    signal?: AbortSignal,
+  ): Promise<{
+    found: boolean;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    label: string;
+    backendNodeId?: number;
+    matchCount: number;
+  } | null> {
+    this.assertActive(signal);
+    const located = (await withTimeout(
+      this.host.webContents.executeJavaScript(
+        `(() => {
+          const textQ = ${JSON.stringify((query.text ?? "").replace(/\s+/g, " ").trim().toLowerCase())};
+          const selQ = ${JSON.stringify((query.selector ?? "").trim())};
+          const roleQ = ${JSON.stringify((query.role ?? "").trim().toLowerCase())};
+          const wantedIndex = ${typeof query.index === "number" && query.index >= 0 ? Math.floor(query.index) : 0};
+
+          const collectRoots = () => {
+            const roots = [document];
+            for (let i = 0; i < roots.length; i++) {
+              const r = roots[i];
+              if (!r || !r.querySelectorAll) continue;
+              for (const node of r.querySelectorAll('*')) {
+                if (node.shadowRoot) roots.push(node.shadowRoot);
+              }
+            }
+            return roots;
+          };
+
+          const isVisible = (el) => {
+            if (!el || el.nodeType !== 1) return false;
+            const st = getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width >= 2 && r.height >= 2;
+          };
+
+          const isClickableLike = (el) => {
+            const tag = el.tagName.toLowerCase();
+            if (['a', 'button', 'input', 'textarea', 'select', 'summary', 'label', 'option'].includes(tag)) return true;
+            if (el.hasAttribute('onclick') || el.getAttribute('role') || el.hasAttribute('tabindex') || el.isContentEditable) return true;
+            return getComputedStyle(el).cursor === 'pointer';
+          };
+
+          const roots = collectRoots();
+          let candidates = [];
+
+          if (selQ) {
+            for (const root of roots) {
+              if (!root.querySelectorAll) continue;
+              try {
+                for (const el of root.querySelectorAll(selQ)) {
+                  if (isVisible(el)) candidates.push({ el, score: 100 });
+                }
+              } catch {}
+            }
+          }
+
+          if (candidates.length === 0 && textQ) {
+            const seen = new Set();
+            for (const root of roots) {
+              if (!root.querySelectorAll) continue;
+              for (const el of root.querySelectorAll('*')) {
+                if (!isVisible(el)) continue;
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'html' || tag === 'body' || tag === 'script' || tag === 'style' || tag === 'svg' || tag === 'path') continue;
+                const aria = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
+                const ownText = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                const ariaLow = aria.toLowerCase();
+                const txtLow = ownText.toLowerCase();
+                const matchAria = ariaLow && ariaLow.includes(textQ);
+                const matchTxt = txtLow && txtLow.includes(textQ);
+                if (!matchAria && !matchTxt) continue;
+
+                // Walk up at most 4 ancestors to pick the tightest interactive wrapper if el is plain text inside a card/button
+                let target = el;
+                if (!isClickableLike(target)) {
+                  let cur = target.parentElement;
+                  for (let d = 0; d < 4 && cur && cur !== document.body; d++) {
+                    if (isClickableLike(cur) && isVisible(cur)) {
+                      const cr = cur.getBoundingClientRect();
+                      if (cr.width < window.innerWidth * 0.92 && cr.height < window.innerHeight * 0.65) {
+                        target = cur;
+                        break;
+                      }
+                    }
+                    cur = cur.parentElement;
+                  }
+                }
+                if (seen.has(target)) continue;
+                seen.add(target);
+
+                const tRole = (target.getAttribute('role') || target.tagName.toLowerCase()).toLowerCase();
+                let score = 0;
+                if (matchAria && ariaLow === textQ) score += 120;
+                else if (matchTxt && txtLow === textQ) score += 110;
+                else if (matchAria) score += 70;
+                else score += 45;
+                if (isClickableLike(target)) score += 35;
+                if (roleQ && roleQ !== 'clickable' && roleQ !== 'any' && tRole === roleQ) score += 25;
+                // Prefer compact leaf/card elements over huge outer wrappers
+                const rect = target.getBoundingClientRect();
+                const area = rect.width * rect.height;
+                score -= Math.min(40, Math.floor(area / 25000));
+                candidates.push({ el: target, score, label: (aria || ownText).slice(0, 90) });
+              }
+            }
+            candidates.sort((a, b) => b.score - a.score);
+          }
+
+          if (candidates.length === 0) return { found: false, matchCount: 0, x: 0, y: 0, width: 0, height: 0, label: '' };
+          const picked = candidates[Math.min(wantedIndex, candidates.length - 1)].el;
+          picked.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          const r = picked.getBoundingClientRect();
+          let hitX = Math.round(r.left + r.width / 2);
+          let hitY = Math.round(r.top + r.height / 2);
+
+          // Probe elementFromPoint at center and quarter offsets to avoid child overlay gaps or rounded corners
+          const probes = [
+            [hitX, hitY],
+            [Math.round(r.left + r.width * 0.28), Math.round(r.top + r.height * 0.5)],
+            [Math.round(r.left + r.width * 0.72), Math.round(r.top + r.height * 0.5)],
+            [Math.round(r.left + r.width * 0.5), Math.round(r.top + r.height * 0.3)],
+          ];
+          for (const [px, py] of probes) {
+            if (px < 0 || py < 0 || px >= window.innerWidth || py >= window.innerHeight) continue;
+            const atPt = document.elementFromPoint(px, py);
+            if (atPt && (atPt === picked || picked.contains(atPt) || atPt.contains(picked))) {
+              hitX = px;
+              hitY = py;
+              break;
+            }
+          }
+          const lbl = (picked.getAttribute('aria-label') || picked.getAttribute('title') || picked.innerText || picked.textContent || selQ || textQ).replace(/\\s+/g, ' ').trim().slice(0, 90);
+          return {
+            found: true,
+            x: hitX,
+            y: hitY,
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+            label: lbl,
+            matchCount: candidates.length,
+          };
+        })()`,
+        true,
+      ),
+      4_000,
+      "locateLiveTarget",
+    ).catch(() => null)) as {
+      found: boolean;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      label: string;
+      matchCount: number;
+    } | null;
+
+    if (!located?.found) return null;
+    let backendNodeId: number | undefined;
+    if (this.cdp.isAttached()) {
+      const resolved = await this.cdp.resolveControlsAtPoint(located.x, located.y, signal).catch(() => null);
+      if (resolved?.backendNodeId) backendNodeId = resolved.backendNodeId;
+    }
+    return { ...located, ...(backendNodeId ? { backendNodeId } : {}) };
   }
 
   resetDiffState(): void {
@@ -903,14 +1125,20 @@ export class AgentDomService {
   }
 
   private parseRefToken(token: string): { ref: string; inlineVersion?: number } {
-    const match = /^(@e\d+|(?:f\d+:)?ro-\d+)(?:#v(\d+))?$/.exec(token.trim());
+    let cleaned = token.trim();
+    if (/^ref:/i.test(cleaned)) cleaned = cleaned.slice(4).trim();
+    if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
+      cleaned = cleaned.slice(1, -1).trim();
+    }
+    const match = /^(?:@?(e\d+)|((?:f\d+:)?ro-\d+))(?:#v(\d+))?$/i.exec(cleaned);
     if (match) {
+      const normalizedRef = match[1] ? `@${match[1].toLowerCase()}` : match[2]!;
       return {
-        ref: match[1],
-        inlineVersion: match[2] ? Number(match[2]) : undefined,
+        ref: normalizedRef,
+        inlineVersion: match[3] ? Number(match[3]) : undefined,
       };
     }
-    return { ref: token.trim() };
+    return { ref: cleaned };
   }
 
   private syncRefsRegistry(entries: SemanticRefEntry[], preserveExisting = false): void {
@@ -1179,7 +1407,8 @@ export class AgentDomService {
           );
           let seq = scopeSelector ? this.refs.size : entries.length;
           for (const el of domSnippet.elements) {
-            if (seq >= 420) break;
+            if (seq >= 520 && el.role !== "scroll_region") break;
+            if (seq >= 560) break;
             const role = el.role || el.tag;
             const name = redactBrowserText(el.name ?? "", this.secrets);
             const sig = `${role}:${name.toLowerCase()}`;
@@ -1356,6 +1585,7 @@ export class AgentDomService {
     y: number,
     label: string,
     signal?: AbortSignal,
+    opts: { dispatchMouseMoves?: boolean; steps?: number } = {},
   ): Promise<void> {
     const targetX = Math.round(x);
     const targetY = Math.round(y);
@@ -1365,18 +1595,39 @@ export class AgentDomService {
     };
     this.assertActive(signal);
     const dist = Math.hypot(targetX - start.x, targetY - start.y);
-    const glideMs =
-      dist < 4 ? 8 : Math.min(68, Math.max(14, Math.round(12 + dist * 0.055)));
+    const steps =
+      dist < 8
+        ? 1
+        : Math.min(8, Math.max(3, opts.steps ?? Math.ceil(dist / 130)));
+    const stepDelayMs = dist < 8 ? 8 : Math.min(14, Math.max(6, Math.round(45 / steps)));
+
+    for (let i = 1; i <= steps; i += 1) {
+      this.assertActive(signal);
+      const t = i / steps;
+      const ease = 1 - Math.pow(1 - t, 2.2);
+      const curX = Math.round(start.x + (targetX - start.x) * ease);
+      const curY = Math.round(start.y + (targetY - start.y) * ease);
+      this.host.setAgentCursor({ x: curX, y: curY, label, visible: true });
+      if (opts.dispatchMouseMoves && this.cdp.isAttached()) {
+        await this.cdp.dispatchTrustedMouseMove(curX, curY, signal).catch(() => {});
+      }
+      if (i < steps) {
+        await sleepAbortable(stepDelayMs, signal);
+      }
+    }
     this.lastCursorPos = { x: targetX, y: targetY };
-    this.host.setAgentCursor({ x: targetX, y: targetY, label, visible: true });
-    await sleepAbortable(glideMs, signal);
   }
 
   async clickElement(
     elementId: string,
     opts: {
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
       doubleClick?: boolean;
       rightClick?: boolean;
+      modifiers?: number;
+      offsetX?: number;
+      offsetY?: number;
       expectedVersion?: number;
       signal?: AbortSignal;
     } = {},
@@ -1384,10 +1635,24 @@ export class AgentDomService {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
       this.assertActive(opts.signal);
+      const button = opts.button ?? (opts.rightClick ? "right" : "left");
+      const clickCount = opts.clickCount ?? (opts.doubleClick ? 2 : 1);
+      const modifiers = opts.modifiers ?? 0;
       const target = await this.resolveAndValidateTarget(elementId, {
         expectedVersion: opts.expectedVersion,
         signal: opts.signal,
       });
+
+      const clickLabel =
+        button === "right"
+          ? "Right click"
+          : button === "middle"
+            ? "Middle click"
+            : clickCount >= 3
+              ? "Triple click"
+              : clickCount === 2
+                ? "Double click"
+                : "Click";
 
       if (target.backendNodeId && this.cdp.isAttached()) {
         const box = await this.cdp.scrollIntoViewAndGetBox(target.backendNodeId, {
@@ -1401,37 +1666,35 @@ export class AgentDomService {
           );
         }
         target.controlBox = { x: box.x, y: box.y, width: box.width, height: box.height };
-        await this.animateCursorTo(
-          box.centerX,
-          box.centerY,
-          opts.rightClick ? "Right click" : "Click",
-          opts.signal,
-        );
+        const hitX = Math.round(box.centerX + (opts.offsetX ?? 0));
+        const hitY = Math.round(box.centerY + (opts.offsetY ?? 0));
+        await this.animateCursorTo(hitX, hitY, clickLabel, opts.signal);
         this.host.setAgentCursor({
-          x: box.centerX,
-          y: box.centerY,
-          label: "Clicking",
+          x: hitX,
+          y: hitY,
+          label: clickLabel,
           clicking: true,
           visible: true,
         });
         try {
-          await this.cdp.dispatchTrustedMouseClick(box.centerX, box.centerY, {
-            button: opts.rightClick ? "right" : "left",
-            clickCount: opts.doubleClick ? 2 : 1,
+          await this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
+            button,
+            clickCount,
+            modifiers,
             signal: opts.signal,
           });
         } finally {
           this.host.setAgentCursor({
-            x: box.centerX,
-            y: box.centerY,
-            label: "Click",
+            x: hitX,
+            y: hitY,
+            label: clickLabel,
             clicking: false,
             visible: true,
           });
         }
         return {
           success: true,
-          message: `Clicked ${target.ref} at (${box.centerX}, ${box.centerY})`,
+          message: `Clicked ${target.ref} (${button} x${clickCount}) at (${hitX}, ${hitY})`,
         };
       }
 
@@ -1450,11 +1713,27 @@ export class AgentDomService {
         if (!located?.found || located.x === undefined || located.y === undefined) {
           throw new BrowserTargetChangedError(`Fallback node ${target.ref} is detached.`);
         }
-        await this.animateCursorTo(located.x, located.y, "Click", opts.signal);
-        await this.clickAtAbsoluteInternal(located.x, located.y, opts);
+        const hitX = Math.round(located.x + (opts.offsetX ?? 0));
+        const hitY = Math.round(located.y + (opts.offsetY ?? 0));
+        await this.animateCursorTo(hitX, hitY, clickLabel, opts.signal);
+        if (this.cdp.isAttached()) {
+          await this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
+            button,
+            clickCount,
+            modifiers,
+            signal: opts.signal,
+          });
+        } else {
+          await this.clickAtAbsoluteInternal(hitX, hitY, {
+            button,
+            clickCount,
+            modifiers,
+            signal: opts.signal,
+          });
+        }
         return {
           success: true,
-          message: `Clicked ${target.ref} at (${located.x}, ${located.y})`,
+          message: `Clicked ${target.ref} (${button} x${clickCount}) at (${hitX}, ${hitY})`,
         };
       }
 
@@ -1465,67 +1744,108 @@ export class AgentDomService {
   async clickAtAbsolute(
     x: number,
     y: number,
-    opts: { doubleClick?: boolean; rightClick?: boolean; signal?: AbortSignal } = {},
+    opts: {
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
+      doubleClick?: boolean;
+      rightClick?: boolean;
+      modifiers?: number;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{ success: boolean; message: string }> {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
       this.assertActive(opts.signal);
-      await this.animateCursorTo(x, y, "Click", opts.signal);
+      const button = opts.button ?? (opts.rightClick ? "right" : "left");
+      const clickCount = opts.clickCount ?? (opts.doubleClick ? 2 : 1);
+      const modifiers = opts.modifiers ?? 0;
+      const clickLabel =
+        button === "right"
+          ? "Right click"
+          : button === "middle"
+            ? "Middle click"
+            : clickCount >= 3
+              ? "Triple click"
+              : clickCount === 2
+                ? "Double click"
+                : "Click";
+      await this.animateCursorTo(x, y, clickLabel, opts.signal);
       this.host.setAgentCursor({
         x: Math.round(x),
         y: Math.round(y),
-        label: "Click",
+        label: clickLabel,
         clicking: true,
         visible: true,
       });
       try {
         if (this.cdp.isAttached()) {
           await this.cdp.dispatchTrustedMouseClick(x, y, {
-            button: opts.rightClick ? "right" : "left",
-            clickCount: opts.doubleClick ? 2 : 1,
+            button,
+            clickCount,
+            modifiers,
             signal: opts.signal,
           });
         } else {
-          await this.clickAtAbsoluteInternal(x, y, opts);
+          await this.clickAtAbsoluteInternal(x, y, { button, clickCount, modifiers, signal: opts.signal });
         }
       } finally {
         this.host.setAgentCursor({
           x: Math.round(x),
           y: Math.round(y),
-          label: "Click",
+          label: clickLabel,
           clicking: false,
           visible: true,
         });
       }
-      return { success: true, message: `Clicked (${Math.round(x)}, ${Math.round(y)})` };
+      return {
+        success: true,
+        message: `Clicked (${button} x${clickCount}) at (${Math.round(x)}, ${Math.round(y)})`,
+      };
     });
   }
 
   private async clickAtAbsoluteInternal(
     x: number,
     y: number,
-    opts: { doubleClick?: boolean; rightClick?: boolean; signal?: AbortSignal },
+    opts: {
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
+      doubleClick?: boolean;
+      rightClick?: boolean;
+      modifiers?: number;
+      signal?: AbortSignal;
+    },
   ): Promise<void> {
     const wc = this.host.webContents;
-    const button = opts.rightClick ? "right" : "left";
-    const clickCount = opts.doubleClick ? 2 : 1;
-    wc.sendInputEvent({ type: "mouseMove", x: Math.round(x), y: Math.round(y) });
-    wc.sendInputEvent({
-      type: "mouseDown",
-      x: Math.round(x),
-      y: Math.round(y),
-      button,
-      clickCount,
-    });
-    await sleepAbortable(8, opts.signal);
-    this.assertActive(opts.signal);
-    wc.sendInputEvent({
-      type: "mouseUp",
-      x: Math.round(x),
-      y: Math.round(y),
-      button,
-      clickCount,
-    });
+    const button = opts.button ?? (opts.rightClick ? "right" : "left");
+    const clickCount = opts.clickCount ?? (opts.doubleClick ? 2 : 1);
+    const modList: Array<"alt" | "control" | "meta" | "shift"> = [];
+    const mask = opts.modifiers ?? 0;
+    if (mask & 1) modList.push("alt");
+    if (mask & 2) modList.push("control");
+    if (mask & 4) modList.push("meta");
+    if (mask & 8) modList.push("shift");
+    wc.sendInputEvent({ type: "mouseMove", x: Math.round(x), y: Math.round(y), modifiers: modList });
+    for (let c = 1; c <= clickCount; c += 1) {
+      wc.sendInputEvent({
+        type: "mouseDown",
+        x: Math.round(x),
+        y: Math.round(y),
+        button,
+        clickCount: c,
+        modifiers: modList,
+      });
+      await sleepAbortable(10, opts.signal);
+      this.assertActive(opts.signal);
+      wc.sendInputEvent({
+        type: "mouseUp",
+        x: Math.round(x),
+        y: Math.round(y),
+        button,
+        clickCount: c,
+        modifiers: modList,
+      });
+    }
   }
 
   async hoverElement(
@@ -1589,7 +1909,17 @@ export class AgentDomService {
 
   async typeText(
     text: string,
-    opts: { elementId?: string; replace?: boolean; expectedVersion?: number; signal?: AbortSignal } = {},
+    opts: {
+      elementId?: string;
+      x?: number;
+      y?: number;
+      replace?: boolean;
+      humanLike?: boolean;
+      delayMs?: number;
+      submit?: boolean;
+      expectedVersion?: number;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{ success: boolean; message: string }> {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
@@ -1616,12 +1946,28 @@ export class AgentDomService {
               clicking: true,
               visible: true,
             });
+            // Real mouse click wakes up custom SPA/React/contenteditable inputs that ignore DOM.focus alone
+            if (opts.humanLike && !entry.isSensitive && box.width > 4 && box.height > 4) {
+              await this.cdp
+                .dispatchTrustedMouseClick(box.centerX, box.centerY, {
+                  button: "left",
+                  clickCount: 1,
+                  holdMs: 8,
+                  signal: opts.signal,
+                })
+                .catch(() => {});
+            }
           }
           await this.cdp.focusAndTypeBackendNode(entry.backendNodeId, text, {
             replace: opts.replace,
+            humanLike: Boolean(opts.humanLike) && !entry.isSensitive,
+            delayMs: opts.delayMs,
             sessionId: entry.sessionId,
             signal: opts.signal,
           });
+          if (opts.submit) {
+            await this.cdp.dispatchTrustedKeyPress("Enter", { signal: opts.signal });
+          }
           if (box) {
             this.host.setAgentCursor({
               x: box.centerX,
@@ -1633,7 +1979,7 @@ export class AgentDomService {
           }
           return {
             success: true,
-            message: `Typed ${text.length} chars into ${entry.ref}`,
+            message: `Typed ${text.length} chars into ${entry.ref}${opts.submit ? " and submitted" : ""}`,
           };
         }
         if (entry.fallbackKey) {
@@ -1657,12 +2003,40 @@ export class AgentDomService {
           }
           if (typeof located.x === "number" && typeof located.y === "number") {
             await this.animateCursorTo(located.x, located.y, "Typing", opts.signal);
+            if (this.cdp.isAttached() && !entry.isSensitive) {
+              await this.cdp.dispatchTrustedMouseClick(located.x, located.y, { holdMs: 8, signal: opts.signal }).catch(() => {});
+            }
           }
-          await this.host.webContents.insertText(text);
+          if (this.cdp.isAttached() && text.length > 0) {
+            await this.cdp.typeHumanText(text, {
+              humanLike: opts.humanLike,
+              delayMs: opts.delayMs,
+              signal: opts.signal,
+            });
+          } else if (text.length > 0) {
+            await this.host.webContents.insertText(text);
+          }
+          if (opts.submit) {
+            if (this.cdp.isAttached()) {
+              await this.cdp.dispatchTrustedKeyPress("Enter", { signal: opts.signal });
+            } else {
+              this.host.webContents.sendInputEvent({ type: "keyDown", keyCode: "Return" });
+              this.host.webContents.sendInputEvent({ type: "keyUp", keyCode: "Return" });
+            }
+          }
           return {
             success: true,
-            message: `Typed ${text.length} chars into ${entry.ref}`,
+            message: `Typed ${text.length} chars into ${entry.ref}${opts.submit ? " and submitted" : ""}`,
           };
+        }
+      }
+
+      if (typeof opts.x === "number" && typeof opts.y === "number" && Number.isFinite(opts.x) && Number.isFinite(opts.y)) {
+        await this.animateCursorTo(opts.x, opts.y, "Typing", opts.signal);
+        if (this.cdp.isAttached()) {
+          await this.cdp.dispatchTrustedMouseClick(opts.x, opts.y, { holdMs: 8, signal: opts.signal });
+        } else {
+          await this.clickAtAbsoluteInternal(opts.x, opts.y, { signal: opts.signal });
         }
       }
 
@@ -1682,9 +2056,16 @@ export class AgentDomService {
           });
         }
         if (text.length > 0) {
-          await this.cdp.send("Input.insertText", { text }, undefined, 5_000, opts.signal);
+          await this.cdp.typeHumanText(text, {
+            humanLike: opts.humanLike,
+            delayMs: opts.delayMs,
+            signal: opts.signal,
+          });
         }
-        return { success: true, message: `Typed ${text.length} chars` };
+        if (opts.submit) {
+          await this.cdp.dispatchTrustedKeyPress("Enter", { signal: opts.signal });
+        }
+        return { success: true, message: `Typed ${text.length} chars${opts.submit ? " and submitted" : ""}` };
       }
 
       const wc = this.host.webContents;
@@ -1695,8 +2076,14 @@ export class AgentDomService {
         wc.sendInputEvent({ type: "keyDown", keyCode: "Backspace" });
         wc.sendInputEvent({ type: "keyUp", keyCode: "Backspace" });
       }
-      await wc.insertText(text);
-      return { success: true, message: `Typed ${text.length} chars` };
+      if (text.length > 0) {
+        await wc.insertText(text);
+      }
+      if (opts.submit) {
+        wc.sendInputEvent({ type: "keyDown", keyCode: "Return" });
+        wc.sendInputEvent({ type: "keyUp", keyCode: "Return" });
+      }
+      return { success: true, message: `Typed ${text.length} chars${opts.submit ? " and submitted" : ""}` };
     });
   }
 
@@ -1785,6 +2172,8 @@ export class AgentDomService {
     deltaY: number,
     opts: {
       deltaX?: number;
+      toEdge?: "top" | "bottom" | "left" | "right";
+      text?: string;
       elementId?: string;
       selector?: string;
       x?: number;
@@ -1796,13 +2185,27 @@ export class AgentDomService {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
       this.assertActive(opts.signal);
+
+      if (opts.text) {
+        const found = await this.locateLiveTarget({ text: opts.text }, opts.signal);
+        if (found) {
+          await this.animateCursorTo(found.x, found.y, "Scroll to text", opts.signal);
+          return {
+            success: true,
+            message: `Scrolled "${found.label || opts.text}" into view at (${found.x}, ${found.y})`,
+          };
+        }
+      }
+
       const dx = Math.round(opts.deltaX ?? 0);
       const dy = Math.round(deltaY);
       let targetX = opts.x;
       let targetY = opts.y;
+      let containerFallbackKey: string | undefined;
 
-      const scrollLabel =
-        Math.abs(dx) > Math.abs(dy)
+      const scrollLabel = opts.toEdge
+        ? `Scroll ${opts.toEdge}`
+        : Math.abs(dx) > Math.abs(dy)
           ? dx >= 0
             ? "Scroll right"
             : "Scroll left"
@@ -1810,22 +2213,41 @@ export class AgentDomService {
             ? "Scroll down"
             : "Scroll up";
 
+      const edgeJumpExpr = (elExpr: string, edge?: "top" | "bottom" | "left" | "right") => {
+        if (edge === "top") return `${elExpr}.scrollTo({ top: 0, behavior: 'smooth' })`;
+        if (edge === "bottom") return `${elExpr}.scrollTo({ top: ${elExpr}.scrollHeight, behavior: 'smooth' })`;
+        if (edge === "left") return `${elExpr}.scrollTo({ left: 0, behavior: 'smooth' })`;
+        if (edge === "right") return `${elExpr}.scrollTo({ left: ${elExpr}.scrollWidth, behavior: 'smooth' })`;
+        return "";
+      };
+
       if (opts.selector && !opts.elementId) {
         const res = (await this.host.webContents.executeJavaScript(
           `(() => {
             const el = document.querySelector(${JSON.stringify(opts.selector)});
             if (!el) return null;
             const r = el.getBoundingClientRect();
-            el.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'smooth' });
-            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+            ${
+              opts.toEdge
+                ? edgeJumpExpr("el", opts.toEdge)
+                : `el.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'smooth' });`
+            }
+            return {
+              x: Math.round(r.left + r.width / 2),
+              y: Math.round(r.top + r.height / 2),
+              sx: Math.round(el.scrollLeft),
+              sy: Math.round(el.scrollTop),
+              mx: Math.max(0, Math.round(el.scrollWidth - el.clientWidth)),
+              my: Math.max(0, Math.round(el.scrollHeight - el.clientHeight))
+            };
           })()`,
           true,
-        )) as { x: number; y: number } | null;
+        )) as { x: number; y: number; sx: number; sy: number; mx: number; my: number } | null;
         if (res) {
           await this.animateCursorTo(res.x, res.y, scrollLabel, opts.signal);
           return {
             success: true,
-            message: `Scrolled selector ${opts.selector} by (${dx}, ${dy})px`,
+            message: `Scrolled ${opts.selector}${opts.toEdge ? ` to ${opts.toEdge}` : ` by (${dx}, ${dy})px`} [x=${res.sx}/${res.mx}, y=${res.sy}/${res.my}]`,
           };
         }
       }
@@ -1835,60 +2257,22 @@ export class AgentDomService {
           expectedVersion: opts.expectedVersion,
           signal: opts.signal,
         });
+        containerFallbackKey = entry.fallbackKey;
         if (entry.fallbackKey) {
-          const pt = (await this.host.webContents.executeJavaScript(
+          const info = (await this.host.webContents.executeJavaScript(
             `(() => {
               const el = globalThis.__vzReadonlyNodes?.get(${JSON.stringify(entry.fallbackKey)});
-              if (!el) return null;
+              if (!el || !el.isConnected) return null;
               const r = el.getBoundingClientRect();
-              el.scrollBy({ left: ${dx}, top: ${dy}, behavior: 'smooth' });
               return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
             })()`,
             true,
           )) as { x: number; y: number } | null;
-          if (pt) {
-            await this.animateCursorTo(pt.x, pt.y, scrollLabel, opts.signal);
+          if (info) {
+            targetX = info.x;
+            targetY = info.y;
           }
-          return {
-            success: true,
-            message: `Scrolled container ${entry.ref} by (${dx}, ${dy})px`,
-          };
-        }
-        if (entry.backendNodeId && this.cdp.isAttached()) {
-          const resolved = (await this.cdp
-            .send<{ object?: { objectId?: string } }>(
-              "DOM.resolveNode",
-              { backendNodeId: entry.backendNodeId },
-              entry.sessionId,
-              3_000,
-              opts.signal,
-            )
-            .catch(() => null)) as { object?: { objectId?: string } } | null;
-          if (resolved?.object?.objectId) {
-            await this.cdp
-              .send(
-                "Runtime.callFunctionOn",
-                {
-                  objectId: resolved.object.objectId,
-                  functionDeclaration: `function(l, t) {
-                    let cur = this;
-                    while (cur && cur !== document.body && cur !== document.documentElement) {
-                      if ((l !== 0 && cur.scrollWidth > cur.clientWidth + 4) || (t !== 0 && cur.scrollHeight > cur.clientHeight + 4)) {
-                        cur.scrollBy({ left: l, top: t, behavior: 'smooth' });
-                        return true;
-                      }
-                      cur = cur.parentElement;
-                    }
-                    return false;
-                  }`,
-                  arguments: [{ value: dx }, { value: dy }],
-                },
-                entry.sessionId,
-                3_000,
-                opts.signal,
-              )
-              .catch(() => null);
-          }
+        } else if (entry.backendNodeId && this.cdp.isAttached()) {
           const box = await this.cdp.scrollIntoViewAndGetBox(entry.backendNodeId, {
             sessionId: entry.sessionId,
             frameId: entry.frameId,
@@ -1901,57 +2285,348 @@ export class AgentDomService {
         }
       }
 
+      // Auto-detect largest visible scrollable container when viewport/document itself cannot scroll (common in SPAs)
       const bounds = this.host.getViewportBounds();
-      const sx = targetX ?? Math.round(bounds.width * 0.5);
-      const sy = targetY ?? Math.round(bounds.height * 0.5);
+      const canExecJs = typeof this.host.webContents.executeJavaScript === "function";
+      const probe = canExecJs
+        ? ((await this.host.webContents
+            .executeJavaScript(
+              `(() => {
+            const docEl = document.scrollingElement || document.documentElement || document.body;
+            const docCanY = docEl ? (docEl.scrollHeight - docEl.clientHeight > 6) : false;
+            const docCanX = docEl ? (docEl.scrollWidth - docEl.clientWidth > 6) : false;
+            const needX = ${Math.abs(dx) > 0 || opts.toEdge === "left" || opts.toEdge === "right"};
+            const needY = ${Math.abs(dy) > 0 || opts.toEdge === "top" || opts.toEdge === "bottom"};
+            const docHeadroom = (needY && docCanY) || (needX && docCanX);
+
+            let best = null;
+            if (!docHeadroom) {
+              const all = document.querySelectorAll('div, main, section, aside, nav, ul, ol, article');
+              let bestScore = 0;
+              for (const el of all) {
+                const st = getComputedStyle(el);
+                const oy = st.overflowY;
+                const ox = st.overflowX;
+                const canY = el.scrollHeight > el.clientHeight + 12 && (oy === 'auto' || oy === 'scroll' || oy === 'overlay');
+                const canX = el.scrollWidth > el.clientWidth + 12 && (ox === 'auto' || ox === 'scroll' || ox === 'overlay');
+                if ((needY && !canY) || (!needY && needX && !canX)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 120 || r.height < 120 || r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) continue;
+                const area = Math.min(r.width, window.innerWidth) * Math.min(r.height, window.innerHeight);
+                if (area > bestScore) {
+                  bestScore = area;
+                  best = {
+                    cx: Math.round(Math.max(4, Math.min(window.innerWidth - 4, r.left + r.width / 2))),
+                    cy: Math.round(Math.max(4, Math.min(window.innerHeight - 4, r.top + r.height / 2))),
+                    sx: Math.round(el.scrollLeft),
+                    sy: Math.round(el.scrollTop),
+                    mx: Math.max(0, Math.round(el.scrollWidth - el.clientWidth)),
+                    my: Math.max(0, Math.round(el.scrollHeight - el.clientHeight)),
+                  };
+                }
+              }
+            }
+            const sx = Math.round(docEl ? docEl.scrollLeft : window.scrollX || 0);
+            const sy = Math.round(docEl ? docEl.scrollTop : window.scrollY || 0);
+            const mx = Math.max(0, Math.round((docEl ? docEl.scrollWidth : 0) - window.innerWidth));
+            const my = Math.max(0, Math.round((docEl ? docEl.scrollHeight : 0) - window.innerHeight));
+            return {
+              docHeadroom,
+              doc: { sx, sy, mx, my },
+              autoContainer: best,
+            };
+          })()`,
+              true,
+            )
+            .catch(() => null)) as {
+            docHeadroom: boolean;
+            doc: { sx: number; sy: number; mx: number; my: number };
+            autoContainer: { cx: number; cy: number; sx: number; sy: number; mx: number; my: number } | null;
+          } | null)
+        : null;
+
+      if (opts.toEdge && !opts.elementId) {
+        const cx = targetX ?? probe?.autoContainer?.cx ?? Math.round((bounds.width || 1280) * 0.5);
+        const cy = targetY ?? probe?.autoContainer?.cy ?? Math.round((bounds.height || 800) * 0.5);
+        await this.animateCursorTo(cx, cy, scrollLabel, opts.signal);
+        const edgeRes = (await this.host.webContents.executeJavaScript(
+          `(() => {
+            const pick = () => {
+              const docEl = document.scrollingElement || document.documentElement || document.body;
+              const docCanY = docEl && (docEl.scrollHeight - docEl.clientHeight > 6);
+              if (docCanY) return docEl;
+              let el = document.elementFromPoint(${Math.round(cx)}, ${Math.round(cy)});
+              while (el && el !== document.body && el !== document.documentElement) {
+                const st = getComputedStyle(el);
+                if (el.scrollHeight > el.clientHeight + 12 && (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay')) return el;
+                el = el.parentElement;
+              }
+              return docEl;
+            };
+            const target = pick();
+            if (!target) return null;
+            ${edgeJumpExpr("target", opts.toEdge)}
+            return { sx: Math.round(target.scrollLeft), sy: Math.round(target.scrollTop), mx: Math.max(0, Math.round(target.scrollWidth - target.clientWidth)), my: Math.max(0, Math.round(target.scrollHeight - target.clientHeight)) };
+          })()`,
+          true,
+        )) as { sx: number; sy: number; mx: number; my: number } | null;
+        return {
+          success: true,
+          message: `Scrolled to ${opts.toEdge}${edgeRes ? ` [x=${edgeRes.sx}/${edgeRes.mx}, y=${edgeRes.sy}/${edgeRes.my}]` : ""}`,
+        };
+      }
+
+      const sx = targetX ?? probe?.autoContainer?.cx ?? Math.round((bounds.width || 1280) * 0.5);
+      const sy = targetY ?? probe?.autoContainer?.cy ?? Math.round((bounds.height || 800) * 0.5);
       await this.animateCursorTo(sx, sy, scrollLabel, opts.signal);
 
+      const beforeMetric = await this.readScrollPointMetrics(sx, sy, containerFallbackKey);
+
       if (this.cdp.isAttached()) {
-        await this.cdp.send(
-          "Input.dispatchMouseEvent",
-          {
+        await this.cdp.dispatchTrustedWheelTicks(sx, sy, dx, dy, { signal: opts.signal });
+      } else {
+        const wc = this.host.webContents;
+        const maxMag = Math.max(Math.abs(dx), Math.abs(dy));
+        const steps = Math.min(12, Math.max(3, Math.ceil(maxMag / 120)));
+        let remX = dx;
+        let remY = dy;
+        for (let i = 0; i < steps && (remX !== 0 || remY !== 0); i++) {
+          this.assertActive(opts.signal);
+          const chunkX = i === steps - 1 ? remX : Math.round(remX / (steps - i));
+          const chunkY = i === steps - 1 ? remY : Math.round(remY / (steps - i));
+          remX -= chunkX;
+          remY -= chunkY;
+          wc.sendInputEvent({
             type: "mouseWheel",
-            x: Math.round(sx),
-            y: Math.round(sy),
-            deltaX: dx,
-            deltaY: dy,
-          },
-          undefined,
-          3_000,
-          opts.signal,
-        );
-        return { success: true, message: `Scrolled viewport by (${dx}, ${dy})px` };
+            x: sx,
+            y: sy,
+            deltaX: -chunkX,
+            deltaY: -chunkY,
+            hasPreciseScrollingDeltas: true,
+            canScroll: true,
+          });
+          await sleepAbortable(16, opts.signal);
+        }
       }
 
-      const wc = this.host.webContents;
-      const maxMag = Math.max(Math.abs(dx), Math.abs(dy));
-      const steps = Math.min(12, Math.max(3, Math.ceil(maxMag / 140)));
-      let remX = dx;
-      let remY = dy;
-      for (let i = 0; i < steps && (remX !== 0 || remY !== 0); i++) {
-        this.assertActive(opts.signal);
-        const chunkX = i === steps - 1 ? remX : Math.round(remX / (steps - i));
-        const chunkY = i === steps - 1 ? remY : Math.round(remY / (steps - i));
-        remX -= chunkX;
-        remY -= chunkY;
-        wc.sendInputEvent({
-          type: "mouseWheel",
-          x: sx,
-          y: sy,
-          deltaX: -chunkX,
-          deltaY: -chunkY,
-          hasPreciseScrollingDeltas: true,
-          canScroll: true,
-        });
-        await sleepAbortable(18, opts.signal);
+      await sleepAbortable(24, opts.signal);
+      let afterMetric = await this.readScrollPointMetrics(sx, sy, containerFallbackKey);
+
+      // If wheel event didn't move container (e.g. inner CSS scroller or wheel trap), run clean DOM scrollBy fallback once
+      if (
+        beforeMetric &&
+        afterMetric &&
+        afterMetric.sx === beforeMetric.sx &&
+        afterMetric.sy === beforeMetric.sy &&
+        (afterMetric.mx > 0 || afterMetric.my > 0)
+      ) {
+        await this.host.webContents
+          .executeJavaScript(
+            `(() => {
+              const fb = ${containerFallbackKey ? `globalThis.__vzReadonlyNodes?.get(${JSON.stringify(containerFallbackKey)})` : "null"};
+              let el = fb;
+              if (!el) {
+                el = document.elementFromPoint(${Math.round(sx)}, ${Math.round(sy)});
+                while (el && el !== document.body && el !== document.documentElement) {
+                  if ((${dx} !== 0 && el.scrollWidth > el.clientWidth + 6) || (${dy} !== 0 && el.scrollHeight > el.clientHeight + 6)) break;
+                  el = el.parentElement;
+                }
+              }
+              const target = el || document.scrollingElement || document.documentElement;
+              target?.scrollBy?.({ left: ${dx}, top: ${dy}, behavior: 'smooth' });
+            })()`,
+            true,
+          )
+          .catch(() => {});
+        await sleepAbortable(60, opts.signal);
+        afterMetric = await this.readScrollPointMetrics(sx, sy, containerFallbackKey);
       }
-      return { success: true, message: `Scrolled viewport by (${dx}, ${dy})px` };
+
+      const posInfo = afterMetric
+        ? ` [x=${afterMetric.sx}/${afterMetric.mx}, y=${afterMetric.sy}/${afterMetric.my}${afterMetric.sy >= afterMetric.my - 2 && dy > 0 ? " at-bottom" : afterMetric.sy <= 2 && dy < 0 ? " at-top" : ""}]`
+        : "";
+      return {
+        success: true,
+        message: `Scrolled at (${sx}, ${sy}) by (${dx}, ${dy})px${posInfo}`,
+      };
+    });
+  }
+
+  private async readScrollPointMetrics(
+    x: number,
+    y: number,
+    fallbackKey?: string,
+  ): Promise<{ sx: number; sy: number; mx: number; my: number } | null> {
+    if (typeof this.host.webContents.executeJavaScript !== "function") {
+      return null;
+    }
+    return (await this.host.webContents
+      .executeJavaScript(
+        `(() => {
+          const fb = ${fallbackKey ? `globalThis.__vzReadonlyNodes?.get(${JSON.stringify(fallbackKey)})` : "null"};
+          let el = fb;
+          if (!el) {
+            el = document.elementFromPoint(${Math.round(x)}, ${Math.round(y)});
+            while (el && el !== document.body && el !== document.documentElement) {
+              const st = getComputedStyle(el);
+              if ((el.scrollHeight > el.clientHeight + 6 && (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay')) ||
+                  (el.scrollWidth > el.clientWidth + 6 && (st.overflowX === 'auto' || st.overflowX === 'scroll' || st.overflowX === 'overlay'))) {
+                break;
+              }
+              el = el.parentElement;
+            }
+          }
+          const t = el && el !== document.body ? el : (document.scrollingElement || document.documentElement);
+          if (!t) return null;
+          return {
+            sx: Math.round(t.scrollLeft || 0),
+            sy: Math.round(t.scrollTop || 0),
+            mx: Math.max(0, Math.round((t.scrollWidth || 0) - (t.clientWidth || 0))),
+            my: Math.max(0, Math.round((t.scrollHeight || 0) - (t.clientHeight || 0))),
+          };
+        })()`,
+        true,
+      )
+      .catch(() => null)) as { sx: number; sy: number; mx: number; my: number } | null;
+  }
+
+  async performMouseAction(
+    opts: {
+      action:
+        | "move"
+        | "down"
+        | "up"
+        | "click"
+        | "dblclick"
+        | "triple_click"
+        | "right_click"
+        | "middle_click"
+        | "drag"
+        | "wheel";
+      x: number;
+      y: number;
+      toX?: number;
+      toY?: number;
+      button?: "left" | "right" | "middle";
+      modifiers?: number;
+      deltaX?: number;
+      deltaY?: number;
+      steps?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<{ success: boolean; message: string }> {
+    const rev = this.host.agentOperations.getGeneration();
+    return this.host.agentOperations.run(rev, async () => {
+      this.assertActive(opts.signal);
+      const x = Math.round(opts.x);
+      const y = Math.round(opts.y);
+      const mods = opts.modifiers ?? 0;
+
+      if (opts.action === "move") {
+        await this.animateCursorTo(x, y, "Move", opts.signal, {
+          dispatchMouseMoves: true,
+          steps: opts.steps ?? 6,
+        });
+        return { success: true, message: `Moved pointer to (${x}, ${y})` };
+      }
+
+      if (opts.action === "down" || opts.action === "up") {
+        const button = opts.button ?? "left";
+        const isDown = opts.action === "down";
+        await this.animateCursorTo(x, y, isDown ? "Hold" : "Release", opts.signal, {
+          dispatchMouseMoves: true,
+        });
+        this.host.setAgentCursor({ x, y, label: isDown ? "Hold" : "Release", clicking: isDown, visible: true });
+        if (this.cdp.isAttached()) {
+          await this.cdp.dispatchTrustedMouseButton(opts.action, x, y, {
+            button,
+            modifiers: mods,
+            signal: opts.signal,
+          });
+        } else {
+          this.host.webContents.sendInputEvent({
+            type: isDown ? "mouseDown" : "mouseUp",
+            x,
+            y,
+            button,
+            clickCount: 1,
+          });
+        }
+        return { success: true, message: `Mouse ${opts.action} (${button}) at (${x}, ${y})` };
+      }
+
+      if (opts.action === "drag") {
+        const toX = Math.round(opts.toX ?? x);
+        const toY = Math.round(opts.toY ?? y);
+        return await this.dragElement({ x, y }, { x: toX, y: toY }, { signal: opts.signal });
+      }
+
+      if (opts.action === "wheel") {
+        const dx = Math.round(opts.deltaX ?? 0);
+        const dy = Math.round(opts.deltaY ?? 0);
+        await this.animateCursorTo(x, y, "Wheel", opts.signal, { dispatchMouseMoves: true });
+        if (this.cdp.isAttached()) {
+          await this.cdp.dispatchTrustedWheelTicks(x, y, dx, dy, {
+            modifiers: mods,
+            signal: opts.signal,
+          });
+        } else {
+          this.host.webContents.sendInputEvent({
+            type: "mouseWheel",
+            x,
+            y,
+            deltaX: -dx,
+            deltaY: -dy,
+            hasPreciseScrollingDeltas: true,
+            canScroll: true,
+          });
+        }
+        return { success: true, message: `Mouse wheel (${dx}, ${dy}) at (${x}, ${y})` };
+      }
+
+      const button =
+        opts.action === "right_click"
+          ? "right"
+          : opts.action === "middle_click"
+            ? "middle"
+            : opts.button ?? "left";
+      const clickCount =
+        opts.action === "triple_click" ? 3 : opts.action === "dblclick" ? 2 : 1;
+      await this.animateCursorTo(x, y, opts.action, opts.signal, { dispatchMouseMoves: true });
+      this.host.setAgentCursor({ x, y, label: opts.action, clicking: true, visible: true });
+      try {
+        if (this.cdp.isAttached()) {
+          await this.cdp.dispatchTrustedMouseClick(x, y, {
+            button,
+            clickCount,
+            modifiers: mods,
+            signal: opts.signal,
+          });
+        } else {
+          await this.clickAtAbsoluteInternal(x, y, {
+            button,
+            clickCount,
+            modifiers: mods,
+            signal: opts.signal,
+          });
+        }
+      } finally {
+        this.host.setAgentCursor({ x, y, label: opts.action, clicking: false, visible: true });
+      }
+      return { success: true, message: `Mouse ${opts.action} at (${x}, ${y})` };
     });
   }
 
   async pressKey(
     key: string,
-    opts: { modifiers?: number; elementId?: string; expectedVersion?: number; signal?: AbortSignal } = {},
+    opts: {
+      modifiers?: number | string[];
+      elementId?: string;
+      expectedVersion?: number;
+      action?: "press" | "down" | "up";
+      repeat?: number;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{ success: boolean; message: string }> {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
@@ -1971,31 +2646,42 @@ export class AgentDomService {
         }
       }
 
-      // Support compound chords like "Control+a", "Ctrl+Shift+Z", "Meta+c"
-      let resolvedKey = key;
-      let resolvedMods = opts.modifiers ?? 0;
-      if (key.includes("+") && key.length > 1) {
-        const parts = key.split("+").map((p) => p.trim()).filter(Boolean);
-        resolvedKey = parts.pop() || key;
-        for (const mod of parts) {
-          const lower = mod.toLowerCase();
-          if (lower === "alt" || lower === "option") resolvedMods |= 1;
-          else if (lower === "control" || lower === "ctrl") resolvedMods |= 2;
-          else if (lower === "meta" || lower === "cmd" || lower === "command") resolvedMods |= 4;
-          else if (lower === "shift") resolvedMods |= 8;
+      const parsed = parseKeyComboString(key);
+      const resolvedKey = parsed.key;
+      const resolvedMods = parsed.modifiers | parseModifierFlags(opts.modifiers);
+      const repeat = Math.max(1, Math.min(20, Math.floor(opts.repeat ?? 1)));
+      const action = opts.action ?? "press";
+
+      for (let i = 0; i < repeat; i += 1) {
+        this.assertActive(opts.signal);
+        if (this.cdp.isAttached()) {
+          await this.cdp.dispatchTrustedKeyPress(resolvedKey, {
+            modifiers: resolvedMods,
+            action,
+            signal: opts.signal,
+          });
+        } else {
+          const spec = resolveCdpKeySpec(resolvedKey);
+          const modList: Array<"alt" | "control" | "meta" | "shift"> = [];
+          if (resolvedMods & 1) modList.push("alt");
+          if (resolvedMods & 2) modList.push("control");
+          if (resolvedMods & 4) modList.push("meta");
+          if (resolvedMods & 8) modList.push("shift");
+          if (action === "press" || action === "down") {
+            this.host.webContents.sendInputEvent({ type: "keyDown", keyCode: spec.key, modifiers: modList });
+          }
+          if (action === "press" || action === "up") {
+            this.host.webContents.sendInputEvent({ type: "keyUp", keyCode: spec.key, modifiers: modList });
+          }
+        }
+        if (i < repeat - 1) {
+          await sleepAbortable(22, opts.signal);
         }
       }
-
-      if (this.cdp.isAttached()) {
-        await this.cdp.dispatchTrustedKeyPress(resolvedKey, {
-          modifiers: resolvedMods,
-          signal: opts.signal,
-        });
-      } else {
-        this.host.webContents.sendInputEvent({ type: "keyDown", keyCode: resolvedKey });
-        this.host.webContents.sendInputEvent({ type: "keyUp", keyCode: resolvedKey });
-      }
-      return { success: true, message: `Pressed key ${key}` };
+      return {
+        success: true,
+        message: `${action === "down" ? "Held" : action === "up" ? "Released" : "Pressed"} key ${key}${repeat > 1 ? ` x${repeat}` : ""}`,
+      };
     });
   }
 
@@ -2623,5 +3309,746 @@ export class AgentDomService {
       await this.cdp.ensureAttached().catch(() => {});
     }
     await this.cdp.setWithoutPasskeysEnabled(enabled, source).catch(() => {});
+  }
+
+  async inspectScrollbarOrSlider(
+    opts: {
+      targetKind?: "scrollbar" | "slider" | "element";
+      elementId?: string;
+      selector?: string;
+      text?: string;
+      axis?: "vertical" | "horizontal";
+      toPercent?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{
+    found: boolean;
+    kind: "scrollbar" | "slider";
+    axis: "vertical" | "horizontal";
+    startX: number;
+    startY: number;
+    targetX: number;
+    targetY: number;
+    trackStart: number;
+    trackEnd: number;
+    currentPercent: number;
+    maxScroll: number;
+  } | null> {
+    this.assertActive(opts.signal);
+    if (typeof this.host.webContents.executeJavaScript !== "function") return null;
+
+    let fallbackKey: string | undefined;
+    if (opts.elementId) {
+      const entry = this.getRef(opts.elementId);
+      fallbackKey = entry?.fallbackKey;
+    }
+    const axis = opts.axis === "horizontal" ? "horizontal" : "vertical";
+    const clampedPct =
+      typeof opts.toPercent === "number" && Number.isFinite(opts.toPercent)
+        ? Math.max(0, Math.min(100, opts.toPercent))
+        : undefined;
+
+    return (await this.host.webContents
+      .executeJavaScript(
+        `(() => {
+          const wantKind = ${JSON.stringify(opts.targetKind ?? "scrollbar")};
+          const axis = ${JSON.stringify(axis)};
+          const toPct = ${clampedPct !== undefined ? clampedPct : "null"};
+          const sel = ${JSON.stringify(opts.selector ?? "")};
+          const fbKey = ${JSON.stringify(fallbackKey ?? "")};
+          const textQ = ${JSON.stringify((opts.text ?? "").trim().toLowerCase())};
+
+          let explicit = fbKey ? globalThis.__vzReadonlyNodes?.get(fbKey) : null;
+          if (!explicit && sel) {
+            try { explicit = document.querySelector(sel); } catch {}
+          }
+          if (!explicit && textQ) {
+            for (const el of document.querySelectorAll('*')) {
+              const txt = (el.getAttribute('aria-label') || el.innerText || '').trim().toLowerCase();
+              if (txt && txt.includes(textQ)) {
+                const r = el.getBoundingClientRect();
+                if (r.width >= 4 && r.height >= 4) { explicit = el; break; }
+              }
+            }
+          }
+
+          // Check explicit range/slider controls first
+          if (explicit && (explicit.tagName?.toLowerCase() === 'input' && explicit.type === 'range' || explicit.getAttribute?.('role') === 'slider' || wantKind === 'slider')) {
+            const sliderEl = explicit.tagName?.toLowerCase() === 'input' || explicit.getAttribute?.('role') === 'slider'
+              ? explicit
+              : document.querySelector('input[type="range"], [role="slider"]');
+            if (sliderEl) {
+              sliderEl.scrollIntoView({ block: 'center', behavior: 'instant' });
+              const r = sliderEl.getBoundingClientRect();
+              const min = parseFloat(sliderEl.min || sliderEl.getAttribute('aria-valuemin') || '0') || 0;
+              const max = parseFloat(sliderEl.max || sliderEl.getAttribute('aria-valuemax') || '100') || 100;
+              const val = parseFloat(sliderEl.value ?? sliderEl.getAttribute('aria-valuenow') ?? String(min)) || min;
+              const frac = max > min ? Math.max(0, Math.min(1, (val - min) / (max - min))) : 0;
+              const isVert = axis === 'vertical' || r.height > r.width * 1.4;
+              const pad = 8;
+              if (isVert) {
+                const trackStart = Math.round(r.top + pad);
+                const trackEnd = Math.round(Math.max(trackStart + 4, r.bottom - pad));
+                const startY = Math.round(trackEnd - (trackEnd - trackStart) * frac);
+                const targetY = toPct !== null ? Math.round(trackEnd - (trackEnd - trackStart) * (toPct / 100)) : startY;
+                const cx = Math.round(r.left + r.width / 2);
+                return { found: true, kind: 'slider', axis: 'vertical', startX: cx, startY, targetX: cx, targetY, trackStart, trackEnd, currentPercent: Math.round(frac * 100), maxScroll: Math.round(max - min) };
+              }
+              const trackStart = Math.round(r.left + pad);
+              const trackEnd = Math.round(Math.max(trackStart + 4, r.right - pad));
+              const startX = Math.round(trackStart + (trackEnd - trackStart) * frac);
+              const targetX = toPct !== null ? Math.round(trackStart + (trackEnd - trackStart) * (toPct / 100)) : startX;
+              const cy = Math.round(r.top + r.height / 2);
+              return { found: true, kind: 'slider', axis: 'horizontal', startX, startY: cy, targetX, targetY: cy, trackStart, trackEnd, currentPercent: Math.round(frac * 100), maxScroll: Math.round(max - min) };
+            }
+          }
+
+          // Check custom DOM scrollbar thumb or scrollable container (largest visible active scroller if none targeted)
+          let scroller = null;
+          if (explicit && ((axis === 'vertical' && explicit.scrollHeight > explicit.clientHeight + 8) || (axis === 'horizontal' && explicit.scrollWidth > explicit.clientWidth + 8))) {
+            scroller = explicit;
+          }
+          if (!scroller) {
+            let bestArea = 0;
+            const candidates = [
+              document.scrollingElement,
+              ...document.querySelectorAll('div, main, section, aside, nav, ul, ol, article, [role="scrollbar"]'),
+            ].filter(Boolean);
+            for (const el of candidates) {
+              if (el.getAttribute && el.getAttribute('role') === 'scrollbar') continue;
+              const maxS = axis === 'vertical' ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth;
+              if (maxS <= 10) continue;
+              const st = getComputedStyle(el);
+              if (el !== document.scrollingElement && el !== document.documentElement) {
+                const ov = axis === 'vertical' ? st.overflowY : st.overflowX;
+                if (ov !== 'auto' && ov !== 'scroll' && ov !== 'overlay') continue;
+              }
+              const r = el.getBoundingClientRect();
+              const area = Math.min(r.width, window.innerWidth) * Math.min(r.height, window.innerHeight);
+              if (area > bestArea && r.width >= 100 && r.height >= 100) {
+                bestArea = area;
+                scroller = el;
+              }
+            }
+          }
+          if (!scroller) return null;
+
+          globalThis.__vzLastScrollbarScroller = scroller;
+
+          // Check for a custom floating scrollbar thumb element inside or beside scroller
+          const parentScope = scroller.parentElement || document;
+          let customThumb = null;
+          for (const node of parentScope.querySelectorAll('[role="scrollbar"], [class*="scrollbar" i], [class*="scroll-thumb" i], [class*="ps__thumb" i], [class*="os-scrollbar-handle" i]')) {
+            const nr = node.getBoundingClientRect();
+            const nst = getComputedStyle(node);
+            if (nst.display === 'none' || nst.visibility === 'hidden') continue;
+            if (axis === 'vertical' && nr.width >= 3 && nr.width <= 26 && nr.height >= 14 && nr.height < window.innerHeight * 0.92) {
+              customThumb = node;
+              break;
+            }
+            if (axis === 'horizontal' && nr.height >= 3 && nr.height <= 26 && nr.width >= 14 && nr.width < window.innerWidth * 0.92) {
+              customThumb = node;
+              break;
+            }
+          }
+
+          const sr = scroller === document.scrollingElement || scroller === document.documentElement
+            ? { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight, width: window.innerWidth, height: window.innerHeight }
+            : scroller.getBoundingClientRect();
+          const maxScroll = axis === 'vertical'
+            ? Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+            : Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+          const curScroll = axis === 'vertical' ? scroller.scrollTop : scroller.scrollLeft;
+          const curFrac = maxScroll > 0 ? Math.max(0, Math.min(1, curScroll / maxScroll)) : 0;
+
+          if (axis === 'vertical') {
+            const trackTop = Math.round(Math.max(4, sr.top));
+            const trackBottom = Math.round(Math.min(window.innerHeight - 4, sr.bottom));
+            const trackH = Math.max(40, trackBottom - trackTop);
+            const thumbH = Math.max(24, Math.round(trackH * Math.min(1, (scroller.clientHeight || trackH) / Math.max(1, scroller.scrollHeight || trackH))));
+            const travel = Math.max(1, trackH - thumbH);
+            const computedStartY = Math.round(trackTop + thumbH / 2 + travel * curFrac);
+            const thumbRect = customThumb ? customThumb.getBoundingClientRect() : null;
+            const startX = thumbRect ? Math.round(thumbRect.left + thumbRect.width / 2) : Math.round(Math.min(window.innerWidth - 5, sr.right - 7));
+            const startY = thumbRect ? Math.round(thumbRect.top + thumbRect.height / 2) : computedStartY;
+            const targetY = toPct !== null ? Math.round(trackTop + thumbH / 2 + travel * (toPct / 100)) : startY;
+            return {
+              found: true,
+              kind: 'scrollbar',
+              axis: 'vertical',
+              startX,
+              startY,
+              targetX: startX,
+              targetY,
+              trackStart: Math.round(trackTop + thumbH / 2),
+              trackEnd: Math.round(trackTop + thumbH / 2 + travel),
+              currentPercent: Math.round(curFrac * 100),
+              maxScroll: Math.round(maxScroll),
+            };
+          } else {
+            const trackLeft = Math.round(Math.max(4, sr.left));
+            const trackRight = Math.round(Math.min(window.innerWidth - 4, sr.right));
+            const trackW = Math.max(40, trackRight - trackLeft);
+            const thumbW = Math.max(24, Math.round(trackW * Math.min(1, (scroller.clientWidth || trackW) / Math.max(1, scroller.scrollWidth || trackW))));
+            const travel = Math.max(1, trackW - thumbW);
+            const startY = Math.round(Math.min(window.innerHeight - 5, sr.bottom - 7));
+            const startX = Math.round(trackLeft + thumbW / 2 + travel * curFrac);
+            const targetX = toPct !== null ? Math.round(trackLeft + thumbW / 2 + travel * (toPct / 100)) : startX;
+            return {
+              found: true,
+              kind: 'scrollbar',
+              axis: 'horizontal',
+              startX,
+              startY,
+              targetX,
+              targetY: startY,
+              trackStart: Math.round(trackLeft + thumbW / 2),
+              trackEnd: Math.round(trackLeft + thumbW / 2 + travel),
+              currentPercent: Math.round(curFrac * 100),
+              maxScroll: Math.round(maxScroll),
+            };
+          }
+        })()`,
+        true,
+      )
+      .catch(() => null)) as {
+      found: boolean;
+      kind: "scrollbar" | "slider";
+      axis: "vertical" | "horizontal";
+      startX: number;
+      startY: number;
+      targetX: number;
+      targetY: number;
+      trackStart: number;
+      trackEnd: number;
+      currentPercent: number;
+      maxScroll: number;
+    } | null;
+  }
+
+  /**
+   * Executes compound human physical gestures on an element, slider, or scrollbar thumb:
+   * click, double_click, triple_click, right_click, middle_click, press_and_hold,
+   * press_and_drag, double_click_and_drag, triple_click_and_drag, hover_and_click, or drag_to_percent.
+   */
+  async interactWithElement(opts: {
+    gesture:
+      | "click"
+      | "double_click"
+      | "triple_click"
+      | "right_click"
+      | "middle_click"
+      | "press_and_hold"
+      | "press_and_drag"
+      | "double_click_and_drag"
+      | "triple_click_and_drag"
+      | "hover_and_click"
+      | "drag_to_percent";
+    targetKind?: "element" | "scrollbar" | "slider";
+    elementId?: string;
+    selector?: string;
+    text?: string;
+    x?: number;
+    y?: number;
+    targetElementId?: string;
+    toX?: number;
+    toY?: number;
+    dragByX?: number;
+    dragByY?: number;
+    toPercent?: number;
+    axis?: "vertical" | "horizontal";
+    holdMs?: number;
+    modifiers?: number;
+    steps?: number;
+    expectedVersion?: number;
+    signal?: AbortSignal;
+  }): Promise<{ success: boolean; message: string }> {
+    const rev = this.host.agentOperations.getGeneration();
+    return this.host.agentOperations.run(rev, async () => {
+      this.assertActive(opts.signal);
+      const g = opts.gesture;
+      const mods = opts.modifiers ?? 0;
+
+      if (g === "click" || g === "double_click" || g === "triple_click" || g === "right_click" || g === "middle_click") {
+        const button = g === "right_click" ? "right" : g === "middle_click" ? "middle" : "left";
+        const clickCount = g === "triple_click" ? 3 : g === "double_click" ? 2 : 1;
+        if (opts.elementId) {
+          return await this.clickElement(opts.elementId, {
+            button,
+            clickCount,
+            modifiers: mods,
+            expectedVersion: opts.expectedVersion,
+            signal: opts.signal,
+          });
+        }
+        if (typeof opts.x === "number" && typeof opts.y === "number") {
+          return await this.clickAtAbsolute(opts.x, opts.y, {
+            button,
+            clickCount,
+            modifiers: mods,
+            signal: opts.signal,
+          });
+        }
+        if (opts.text || opts.selector) {
+          const live = await this.locateLiveTarget({ text: opts.text, selector: opts.selector }, opts.signal);
+          if (!live?.found) throw new BrowserTargetChangedError("No visible target matched interact gesture.");
+          return await this.clickAtAbsolute(live.x, live.y, {
+            button,
+            clickCount,
+            modifiers: mods,
+            signal: opts.signal,
+          });
+        }
+        throw new Error("Interact click gesture requires a target element, selector, text, or coordinates.");
+      }
+
+      let startX = typeof opts.x === "number" ? Math.round(opts.x) : 0;
+      let startY = typeof opts.y === "number" ? Math.round(opts.y) : 0;
+      let scrollbarGeom: Awaited<ReturnType<AgentDomService["inspectScrollbarOrSlider"]>> = null;
+      let hasStart = typeof opts.x === "number" && typeof opts.y === "number";
+
+      if (opts.targetKind === "scrollbar" || opts.targetKind === "slider" || g === "drag_to_percent") {
+        scrollbarGeom = await this.inspectScrollbarOrSlider({
+          targetKind: opts.targetKind ?? "scrollbar",
+          elementId: opts.elementId,
+          selector: opts.selector,
+          text: opts.text,
+          axis: opts.axis,
+          toPercent: opts.toPercent,
+          signal: opts.signal,
+        });
+        if (scrollbarGeom?.found) {
+          startX = hasStart ? startX : scrollbarGeom.startX;
+          startY = hasStart ? startY : scrollbarGeom.startY;
+          hasStart = true;
+        }
+      }
+
+      if (!hasStart && opts.elementId) {
+        const entry = await this.resolveAndValidateTarget(opts.elementId, {
+          expectedVersion: opts.expectedVersion,
+          signal: opts.signal,
+        });
+        if (entry.backendNodeId && this.cdp.isAttached()) {
+          const box = await this.cdp.scrollIntoViewAndGetBox(entry.backendNodeId, {
+            sessionId: entry.sessionId,
+            frameId: entry.frameId,
+            signal: opts.signal,
+          });
+          if (box) {
+            startX = box.centerX;
+            startY = box.centerY;
+            hasStart = true;
+          }
+        } else if (entry.controlBox && entry.controlBox.width > 0) {
+          startX = Math.round(entry.controlBox.x + entry.controlBox.width / 2);
+          startY = Math.round(entry.controlBox.y + entry.controlBox.height / 2);
+          hasStart = true;
+        }
+      }
+
+      if (!hasStart && (opts.text || opts.selector)) {
+        const live = await this.locateLiveTarget({ text: opts.text, selector: opts.selector }, opts.signal);
+        if (live?.found) {
+          startX = live.x;
+          startY = live.y;
+          hasStart = true;
+        }
+      }
+
+      if (!hasStart) {
+        throw new BrowserTargetChangedError("Could not resolve interactive target coordinates.");
+      }
+
+      let endX = startX;
+      let endY = startY;
+      if (typeof opts.toX === "number" && typeof opts.toY === "number") {
+        endX = Math.round(opts.toX);
+        endY = Math.round(opts.toY);
+      } else if (opts.targetElementId) {
+        const tgt = await this.resolveAndValidateTarget(opts.targetElementId, { signal: opts.signal });
+        if (tgt.backendNodeId && this.cdp.isAttached()) {
+          const tbox = await this.cdp.scrollIntoViewAndGetBox(tgt.backendNodeId, {
+            sessionId: tgt.sessionId,
+            frameId: tgt.frameId,
+            signal: opts.signal,
+          });
+          if (tbox) {
+            endX = tbox.centerX;
+            endY = tbox.centerY;
+          }
+        } else if (tgt.controlBox && tgt.controlBox.width > 0) {
+          endX = Math.round(tgt.controlBox.x + tgt.controlBox.width / 2);
+          endY = Math.round(tgt.controlBox.y + tgt.controlBox.height / 2);
+        }
+      } else if (typeof opts.dragByX === "number" || typeof opts.dragByY === "number") {
+        endX = Math.round(startX + (opts.dragByX ?? 0));
+        endY = Math.round(startY + (opts.dragByY ?? 0));
+      } else if (scrollbarGeom && typeof opts.toPercent === "number") {
+        endX = scrollbarGeom.targetX;
+        endY = scrollbarGeom.targetY;
+      }
+
+      const labelMap: Record<string, string> = {
+        press_and_hold: "Hold",
+        press_and_drag: "Press & drag",
+        double_click_and_drag: "Double-click & drag",
+        triple_click_and_drag: "Triple-click & drag",
+        hover_and_click: "Hover & click",
+        drag_to_percent: `Drag slider -> ${Math.round(opts.toPercent ?? scrollbarGeom?.currentPercent ?? 0)}%`,
+      };
+      const cursorLabel = labelMap[g] ?? "Interact";
+
+      await this.animateCursorTo(startX, startY, cursorLabel, opts.signal, { dispatchMouseMoves: true });
+
+      if (g === "hover_and_click") {
+        await sleepAbortable(Math.max(40, Math.min(800, opts.holdMs ?? 110)), opts.signal);
+        if (endX !== startX || endY !== startY) {
+          await this.animateCursorTo(endX, endY, "Click", opts.signal, { dispatchMouseMoves: true });
+        }
+        if (this.cdp.isAttached()) {
+          await this.cdp.dispatchTrustedMouseClick(endX, endY, { modifiers: mods, signal: opts.signal });
+        } else {
+          await this.clickAtAbsoluteInternal(endX, endY, { modifiers: mods, signal: opts.signal });
+        }
+        return { success: true, message: `Hovered (${startX}, ${startY}) and clicked (${endX}, ${endY})` };
+      }
+
+      if (g === "press_and_hold") {
+        const holdMs = Math.max(80, Math.min(4000, opts.holdMs ?? 450));
+        this.host.setAgentCursor({ x: startX, y: startY, label: cursorLabel, clicking: true, visible: true });
+        try {
+          if (this.cdp.isAttached()) {
+            await this.cdp.dispatchTrustedMouseButton("down", startX, startY, { button: "left", modifiers: mods, signal: opts.signal });
+            await sleepAbortable(holdMs, opts.signal);
+            await this.cdp.dispatchTrustedMouseButton("up", startX, startY, { button: "left", modifiers: mods, signal: opts.signal });
+          } else {
+            this.host.webContents.sendInputEvent({ type: "mouseDown", x: startX, y: startY, button: "left", clickCount: 1 });
+            await sleepAbortable(holdMs, opts.signal);
+            this.host.webContents.sendInputEvent({ type: "mouseUp", x: startX, y: startY, button: "left", clickCount: 1 });
+          }
+        } finally {
+          this.host.setAgentCursor({ x: startX, y: startY, label: cursorLabel, clicking: false, visible: true });
+        }
+        return { success: true, message: `Pressed & held (${startX}, ${startY}) for ${holdMs}ms` };
+      }
+
+      const preClicks =
+        g === "triple_click_and_drag"
+          ? 2
+          : g === "double_click_and_drag"
+            ? 1
+            : 0;
+      const holdClickCount = preClicks + 1;
+      const steps = Math.max(4, Math.min(18, opts.steps ?? 10));
+
+      const beforeScroll =
+        scrollbarGeom?.kind === "scrollbar" && typeof this.host.webContents.executeJavaScript === "function"
+          ? ((await this.host.webContents
+              .executeJavaScript(
+                `(() => { const s = globalThis.__vzLastScrollbarScroller; return s ? { top: Math.round(s.scrollTop || 0), left: Math.round(s.scrollLeft || 0) } : null; })()`,
+                true,
+              )
+              .catch(() => null)) as { top: number; left: number } | null)
+          : null;
+
+      this.host.setAgentCursor({ x: startX, y: startY, label: cursorLabel, clicking: true, visible: true });
+      try {
+        if (this.cdp.isAttached()) {
+          for (let c = 1; c <= preClicks; c += 1) {
+            await this.cdp.dispatchTrustedMouseButton("down", startX, startY, {
+              button: "left",
+              clickCount: c,
+              modifiers: mods,
+              signal: opts.signal,
+            });
+            await sleepAbortable(12, opts.signal);
+            await this.cdp.dispatchTrustedMouseButton("up", startX, startY, {
+              button: "left",
+              clickCount: c,
+              modifiers: mods,
+              signal: opts.signal,
+            });
+            await sleepAbortable(32, opts.signal);
+          }
+
+          await this.cdp.dispatchTrustedMouseButton("down", startX, startY, {
+            button: "left",
+            clickCount: holdClickCount,
+            modifiers: mods,
+            signal: opts.signal,
+          });
+          await sleepAbortable(18, opts.signal);
+          for (let i = 1; i <= steps; i += 1) {
+            this.assertActive(opts.signal);
+            const t = i / steps;
+            const ease = 1 - Math.pow(1 - t, 2);
+            const mx = Math.round(startX + (endX - startX) * ease);
+            const my = Math.round(startY + (endY - startY) * ease);
+            this.host.setAgentCursor({ x: mx, y: my, label: cursorLabel, clicking: true, visible: true });
+            await this.cdp.dispatchTrustedMouseMove(mx, my, opts.signal, { buttons: 1, modifiers: mods });
+            if (i < steps) await sleepAbortable(12, opts.signal);
+          }
+          await this.cdp.dispatchTrustedMouseButton("up", endX, endY, {
+            button: "left",
+            clickCount: holdClickCount,
+            modifiers: mods,
+            signal: opts.signal,
+          });
+          this.lastCursorPos = { x: endX, y: endY };
+        } else {
+          const wc = this.host.webContents;
+          for (let c = 1; c <= preClicks; c += 1) {
+            wc.sendInputEvent({ type: "mouseDown", x: startX, y: startY, button: "left", clickCount: c });
+            wc.sendInputEvent({ type: "mouseUp", x: startX, y: startY, button: "left", clickCount: c });
+          }
+          wc.sendInputEvent({ type: "mouseDown", x: startX, y: startY, button: "left", clickCount: holdClickCount });
+          wc.sendInputEvent({ type: "mouseMove", x: endX, y: endY, button: "left" });
+          wc.sendInputEvent({ type: "mouseUp", x: endX, y: endY, button: "left", clickCount: holdClickCount });
+          this.lastCursorPos = { x: endX, y: endY };
+        }
+      } finally {
+        this.host.setAgentCursor({ x: endX, y: endY, label: cursorLabel, clicking: false, visible: true });
+      }
+
+      let scrollOutcome = "";
+      if (scrollbarGeom?.kind === "scrollbar" && typeof this.host.webContents.executeJavaScript === "function") {
+        await sleepAbortable(24, opts.signal);
+        const after = (await this.host.webContents
+          .executeJavaScript(
+            `(() => {
+              const s = globalThis.__vzLastScrollbarScroller;
+              if (!s) return null;
+              const top = Math.round(s.scrollTop || 0);
+              const left = Math.round(s.scrollLeft || 0);
+              const maxY = Math.max(0, Math.round((s.scrollHeight || 0) - (s.clientHeight || 0)));
+              const maxX = Math.max(0, Math.round((s.scrollWidth || 0) - (s.clientWidth || 0)));
+              return { top, left, maxY, maxX };
+            })()`,
+            true,
+          )
+          .catch(() => null)) as { top: number; left: number; maxY: number; maxX: number } | null;
+
+        if (after && beforeScroll && after.top === beforeScroll.top && after.left === beforeScroll.left) {
+          const trackSpan = Math.max(1, scrollbarGeom.trackEnd - scrollbarGeom.trackStart);
+          let targetFrac =
+            typeof opts.toPercent === "number"
+              ? Math.max(0, Math.min(1, opts.toPercent / 100))
+              : undefined;
+          if (targetFrac === undefined) {
+            const deltaAxis = scrollbarGeom.axis === "vertical" ? endY - startY : endX - startX;
+            targetFrac = Math.max(
+              0,
+              Math.min(1, scrollbarGeom.currentPercent / 100 + deltaAxis / trackSpan),
+            );
+          }
+          const synced = (await this.host.webContents
+            .executeJavaScript(
+              `(() => {
+                const s = globalThis.__vzLastScrollbarScroller;
+                if (!s) return null;
+                if (${JSON.stringify(scrollbarGeom.axis)} === 'vertical') {
+                  const maxY = Math.max(0, s.scrollHeight - s.clientHeight);
+                  s.scrollTo({ top: Math.round(maxY * ${targetFrac}), behavior: 'smooth' });
+                  const pct = maxY > 0 ? Math.round((Math.round(maxY * ${targetFrac}) / maxY) * 100) : 0;
+                  return { y: Math.round(maxY * ${targetFrac}), maxY: Math.round(maxY), pct };
+                } else {
+                  const maxX = Math.max(0, s.scrollWidth - s.clientWidth);
+                  s.scrollTo({ left: Math.round(maxX * ${targetFrac}), behavior: 'smooth' });
+                  const pct = maxX > 0 ? Math.round((Math.round(maxX * ${targetFrac}) / maxX) * 100) : 0;
+                  return { x: Math.round(maxX * ${targetFrac}), maxX: Math.round(maxX), pct };
+                }
+              })()`,
+              true,
+            )
+            .catch(() => null)) as { y?: number; maxY?: number; x?: number; maxX?: number; pct: number } | null;
+          if (synced) {
+            scrollOutcome =
+              synced.maxY !== undefined
+                ? ` [y=${synced.y}/${synced.maxY} (${synced.pct}%)]`
+                : ` [x=${synced.x}/${synced.maxX} (${synced.pct}%)]`;
+          }
+        } else if (after) {
+          const pct =
+            scrollbarGeom.axis === "vertical"
+              ? after.maxY > 0
+                ? Math.round((after.top / after.maxY) * 100)
+                : 0
+              : after.maxX > 0
+                ? Math.round((after.left / after.maxX) * 100)
+                : 0;
+          scrollOutcome =
+            scrollbarGeom.axis === "vertical"
+              ? ` [y=${after.top}/${after.maxY} (${pct}%)]`
+              : ` [x=${after.left}/${after.maxX} (${pct}%)]`;
+        }
+      }
+
+      return {
+        success: true,
+        message: `Performed ${g} from (${startX}, ${startY}) to (${endX}, ${endY})${scrollOutcome}`,
+      };
+    });
+  }
+
+  /**
+   * Smart document/list finder: jumps or scrolls through a page or scrollable container until `matchText`
+   * appears (or reaches edge/budget), optionally capturing all unique visible text up through `extractUntilText`.
+   */
+  async scrollUntil(opts: {
+    matchText?: string;
+    extractUntilText?: string;
+    startPercent?: number;
+    direction?: "down" | "up" | "left" | "right";
+    stepPx?: number;
+    maxScrolls?: number;
+    useScrollbarDrag?: boolean;
+    elementId?: string;
+    selector?: string;
+    caseSensitive?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{
+    success: boolean;
+    found: boolean;
+    message: string;
+    extractedText?: string;
+    stepsTaken: number;
+  }> {
+    this.assertActive(opts.signal);
+    if (typeof this.host.webContents.executeJavaScript !== "function") {
+      return { success: false, found: false, message: "scrollUntil requires live DOM execution.", stepsTaken: 0 };
+    }
+
+    const dir = opts.direction ?? "down";
+    const stepPx = Math.max(120, Math.min(1400, Math.round(opts.stepPx ?? 520)));
+    const maxScrolls = Math.max(1, Math.min(25, Math.round(opts.maxScrolls ?? 12)));
+    const cs = Boolean(opts.caseSensitive);
+    const matchNeedle = (opts.matchText ?? "").trim();
+    const untilNeedle = (opts.extractUntilText ?? "").trim();
+    const cmpMatch = cs ? matchNeedle : matchNeedle.toLowerCase();
+    const cmpUntil = cs ? untilNeedle : untilNeedle.toLowerCase();
+
+    if (typeof opts.startPercent === "number" && Number.isFinite(opts.startPercent)) {
+      await this.interactWithElement({
+        gesture: opts.useScrollbarDrag ? "double_click_and_drag" : "drag_to_percent",
+        targetKind: "scrollbar",
+        elementId: opts.elementId,
+        selector: opts.selector,
+        toPercent: opts.startPercent,
+        axis: dir === "left" || dir === "right" ? "horizontal" : "vertical",
+        signal: opts.signal,
+      }).catch(() => {});
+      await sleepAbortable(100, opts.signal);
+    }
+
+    const readVisibleSlice = async () =>
+      (await this.host.webContents
+        .executeJavaScript(
+          `(() => {
+            const sel = ${JSON.stringify(opts.selector ?? "")};
+            const el = sel ? document.querySelector(sel) : (globalThis.__vzLastScrollbarScroller || document.body);
+            const root = el || document.body;
+            const text = root ? String(root.innerText || root.textContent || '') : '';
+            const scroller = el && el !== document.body ? el : (document.scrollingElement || document.documentElement);
+            const sy = scroller ? Math.round(scroller.scrollTop || 0) : 0;
+            const my = scroller ? Math.max(0, Math.round((scroller.scrollHeight || 0) - (scroller.clientHeight || 0))) : 0;
+            return { text, sy, my };
+          })()`,
+          true,
+        )
+        .catch(() => ({ text: "", sy: 0, my: 0 }))) as { text: string; sy: number; my: number };
+
+    const seenLines = new Set<string>();
+    const collected: string[] = [];
+    let foundStart = !cmpMatch;
+    let foundEnd = false;
+    let stepsTaken = 0;
+    let lastScrollY = -1;
+    let stagnantCount = 0;
+
+    for (let step = 0; step <= maxScrolls; step += 1) {
+      this.assertActive(opts.signal);
+      const slice = await readVisibleSlice();
+      const lines = slice.text
+        .split(/\r?\n/)
+        .map((l) => redactBrowserText(l.trim(), this.secrets))
+        .filter(Boolean);
+
+      for (const line of lines) {
+        const hay = cs ? line : line.toLowerCase();
+        if (!foundStart && cmpMatch && hay.includes(cmpMatch)) {
+          foundStart = true;
+        }
+        if (foundStart) {
+          if (!seenLines.has(line)) {
+            seenLines.add(line);
+            collected.push(line);
+          }
+          if (cmpUntil && hay.includes(cmpUntil)) {
+            foundEnd = true;
+          }
+        }
+      }
+
+      if ((foundStart && !cmpUntil) || foundEnd || step === maxScrolls) {
+        if (foundStart && cmpMatch) {
+          await this.locateLiveTarget({ text: matchNeedle }, opts.signal).catch(() => null);
+        }
+        const pct = slice.my > 0 ? Math.round((slice.sy / slice.my) * 100) : 0;
+        const body = collected.join("\n").slice(0, 12_000);
+        return {
+          success: true,
+          found: foundStart,
+          stepsTaken,
+          extractedText: body || slice.text.slice(0, 6_000),
+          message: foundStart
+            ? `Found ${cmpMatch ? JSON.stringify(matchNeedle) : "target content"}${foundEnd ? ` through ${JSON.stringify(untilNeedle)}` : ""} after ${stepsTaken} scroll(s) [${slice.sy}/${slice.my} (${pct}%)]`
+            : `Reached step limit (${stepsTaken} scrolls, ${pct}%) without matching ${JSON.stringify(matchNeedle)}`,
+        };
+      }
+
+      if (slice.sy === lastScrollY) {
+        stagnantCount += 1;
+        if (stagnantCount >= 2) break;
+      } else {
+        stagnantCount = 0;
+        lastScrollY = slice.sy;
+      }
+
+      stepsTaken += 1;
+      const dx = dir === "left" ? -stepPx : dir === "right" ? stepPx : 0;
+      const dy = dir === "up" ? -stepPx : dir === "down" ? stepPx : 0;
+      if (opts.useScrollbarDrag && stepsTaken % 2 === 1) {
+        await this.interactWithElement({
+          gesture: "double_click_and_drag",
+          targetKind: "scrollbar",
+          elementId: opts.elementId,
+          selector: opts.selector,
+          axis: dx !== 0 ? "horizontal" : "vertical",
+          dragByX: dx !== 0 ? (dx > 0 ? 48 : -48) : 0,
+          dragByY: dy !== 0 ? (dy > 0 ? 54 : -54) : 0,
+          signal: opts.signal,
+        });
+      } else {
+        await this.scrollSmooth(dy, {
+          deltaX: dx,
+          elementId: opts.elementId,
+          selector: opts.selector,
+          signal: opts.signal,
+        });
+      }
+      await sleepAbortable(70, opts.signal);
+    }
+
+    const tail = collected.join("\n").slice(0, 12_000);
+    return {
+      success: true,
+      found: foundStart,
+      stepsTaken,
+      extractedText: tail,
+      message: foundStart
+        ? `Collected content starting at ${JSON.stringify(matchNeedle)} after ${stepsTaken} scroll(s).`
+        : `Scrolled ${stepsTaken} step(s) to container edge without matching ${JSON.stringify(matchNeedle)}.`,
+    };
   }
 }

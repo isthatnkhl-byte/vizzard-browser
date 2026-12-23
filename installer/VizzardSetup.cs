@@ -16,7 +16,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Vizzard Setup & Uninstaller")]
 [assembly: AssemblyProduct("Vizzard")]
-[assembly: AssemblyVersion("1.5.4.0")]
+[assembly: AssemblyVersion("1.5.5.0")]
 
 namespace VizzardInstaller
 {
@@ -165,7 +165,7 @@ namespace VizzardInstaller
         private const string DefaultDownloadUrl =
             "https://github.com/isthatnkhl-byte/vizzard-browser/releases/latest/download/Vizzard-win32-x64.zip";
         private const string AppDisplayName = "Vizzard";
-        private const string AppVersion = "1.5.4";
+        private const string AppVersion = "1.5.5";
 
         private Panel headerPanel;
         private Panel optionsPanel;

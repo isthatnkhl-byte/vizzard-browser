@@ -11,7 +11,7 @@ import {
   isSubagentSessionId,
   pageIsProtected,
 } from "../core/driveStateMachine";
-import { BrowserTargetChangedError } from "../browser/cdpSession";
+import { BrowserTargetChangedError, parseModifierFlags } from "../browser/cdpSession";
 import {
   ChallengeAttemptTracker,
   inspectTabForChallenge,
@@ -307,26 +307,35 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   },
   {
     name: "tab_click",
-    description: "Click by semantic ref (`@e12`), an exact accessible role and name from the latest tab_read (unique match or explicit zero-based index), or viewport coordinates via native trusted CDP input.",
+    description:
+      "Click by semantic ref (`@e12`), accessible role/name (supports substring fallback), visible text (`text`), CSS `selector`, or viewport coordinates `(x, y)` via human-like pointer motion and native trusted CDP input. Supports left/right/middle button, single/double/triple click, and modifier keys.",
     parameters: {
       type: "object",
       properties: {
         tabId: { type: "string" },
         elementId: { type: "string" },
-        role: { type: "string", description: "Exact accessibility role, such as button or textbox." },
-        name: { type: "string", description: "Exact accessible name from the latest tab_read." },
-        index: { type: "integer", minimum: 0, description: "Zero-based index when the exact role and name match multiple controls." },
+        role: { type: "string", description: "Accessibility role, such as button, link, or clickable." },
+        name: { type: "string", description: "Accessible name or visible label from tab_read." },
+        text: { type: "string", description: "Visible text or aria-label substring to locate dynamically on screen." },
+        selector: { type: "string", description: "CSS selector target (pierces open shadow DOM)." },
+        index: { type: "integer", minimum: 0, description: "Zero-based match index when multiple controls match." },
         expectedVersion: { type: "number" },
         x: { type: "number" },
         y: { type: "number" },
+        offsetX: { type: "number" },
+        offsetY: { type: "number" },
+        button: { type: "string", enum: ["left", "right", "middle"] },
+        clickCount: { type: "integer", minimum: 1, maximum: 3 },
         doubleClick: { type: "boolean" },
+        modifierKeys: { type: "array", items: { type: "string" } },
+        observe: { type: "boolean" },
       },
       required: ["tabId"],
     },
   },
   {
     name: "tab_hover",
-    description: "Move pointer to a semantic ref, an exact accessible role and name from the latest tab_read, or viewport coordinates.",
+    description: "Move pointer smoothly to a semantic ref, accessible role/name, visible text, CSS selector, or viewport coordinates.",
     parameters: {
       type: "object",
       properties: {
@@ -334,6 +343,8 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         elementId: { type: "string" },
         role: { type: "string" },
         name: { type: "string" },
+        text: { type: "string" },
+        selector: { type: "string" },
         index: { type: "integer", minimum: 0 },
         expectedVersion: { type: "number" },
         x: { type: "number" },
@@ -343,8 +354,41 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
     },
   },
   {
+    name: "tab_mouse",
+    description:
+      "Full low-level human mouse & trackpad control at coordinates or resolved element targets: move along path, hold/release button, single/double/triple click, right/middle click, drag between coordinates, or dispatch directional wheel events at `(x, y)`.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        action: {
+          type: "string",
+          enum: ["move", "down", "up", "click", "dblclick", "triple_click", "right_click", "middle_click", "drag", "wheel"],
+        },
+        x: { type: "number" },
+        y: { type: "number" },
+        toX: { type: "number" },
+        toY: { type: "number" },
+        elementId: { type: "string" },
+        role: { type: "string" },
+        name: { type: "string" },
+        text: { type: "string" },
+        selector: { type: "string" },
+        index: { type: "integer", minimum: 0 },
+        targetElementId: { type: "string" },
+        button: { type: "string", enum: ["left", "right", "middle"] },
+        modifierKeys: { type: "array", items: { type: "string" } },
+        deltaX: { type: "number" },
+        deltaY: { type: "number" },
+        steps: { type: "integer", minimum: 1, maximum: 20 },
+      },
+      required: ["tabId", "action"],
+    },
+  },
+  {
     name: "tab_type",
-    description: "Type into an input by semantic ref or exact accessible role and name from the latest tab_read. Never read passwords back.",
+    description:
+      "Focus and type text with realistic human keystrokes (or paste bulk text) into an input addressed by semantic ref, role/name, visible text/label, CSS selector, or coordinates `(x, y)`. Set `submit: true` to press Enter after typing.",
     parameters: {
       type: "object",
       properties: {
@@ -352,10 +396,18 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         elementId: { type: "string" },
         role: { type: "string" },
         name: { type: "string" },
+        textTarget: { type: "string", description: "Visible placeholder/label text to locate the input dynamically." },
+        selector: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
         index: { type: "integer", minimum: 0 },
         expectedVersion: { type: "number" },
         text: { type: "string" },
         replace: { type: "boolean" },
+        humanLike: { type: "boolean" },
+        delayMs: { type: "number" },
+        submit: { type: "boolean" },
+        observe: { type: "boolean" },
       },
       required: ["tabId", "text"],
     },
@@ -403,15 +455,19 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_scroll",
     description:
-      "Smoothly scroll the viewport or a scrollable container in any direction (up, down, left, right, or explicit deltaX/deltaY) by semantic ref (`@eN`), exact role/name, or CSS selector.",
+      "Smoothly scroll the viewport, auto-detected SPA scroll pane, or targeted container (`elementId`, `selector`, `x`/`y`) up/down/left/right or to an edge (`toEdge`), or scroll an element matching visible `text` into view.",
     parameters: {
       type: "object",
       properties: {
         tabId: { type: "string" },
         direction: { type: "string", enum: ["up", "down", "left", "right"] },
+        toEdge: { type: "string", enum: ["top", "bottom", "left", "right"] },
         amount: { type: "number", description: "Positive scroll distance in pixels (default 400)." },
         deltaX: { type: "number" },
         deltaY: { type: "number" },
+        text: { type: "string", description: "Scroll the live element matching this visible text into view." },
+        x: { type: "number" },
+        y: { type: "number" },
         elementId: { type: "string" },
         selector: { type: "string" },
         role: { type: "string" },
@@ -453,18 +509,22 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   },
   {
     name: "tab_press_key",
-    description: "Dispatch a native trusted key press, optionally focusing a semantic ref or exact accessible role and name.",
+    description:
+      "Dispatch native trusted key presses or combos (e.g. `Enter`, `Escape`, `PageDown`, `Control+a`, `Shift+Enter`), optionally holding/releasing (`action: 'down' | 'up'`), repeating (`repeat`), or focusing a target first.",
     parameters: {
       type: "object",
       properties: {
         tabId: { type: "string" },
         key: { type: "string" },
+        action: { type: "string", enum: ["press", "down", "up"] },
+        repeat: { type: "integer", minimum: 1, maximum: 20 },
         elementId: { type: "string" },
         role: { type: "string" },
         name: { type: "string" },
         index: { type: "integer", minimum: 0 },
         expectedVersion: { type: "number" },
         modifiers: { type: "number" },
+        modifierKeys: { type: "array", items: { type: "string" } },
       },
       required: ["tabId", "key"],
     },
@@ -504,6 +564,77 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         targetIndex: { type: "integer", minimum: 0 },
         expectedVersion: { type: "number" },
         targetExpectedVersion: { type: "number" },
+      },
+      required: ["tabId"],
+    },
+  },
+  {
+    name: "tab_interact_element",
+    description:
+      "Interact physically with any webpage element, custom slider, or document scrollbar thumb using human gestures: `click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `press_and_hold`, `press_and_drag`, `double_click_and_drag` (e.g. double-click & drag a document scrollbar slider or canvas handle), `triple_click_and_drag`, `hover_and_click`, or `drag_to_percent` (`0..100`). Set `targetKind: 'scrollbar'` + `toPercent` or `dragByY` to drag any document/PDF/viewer scroll slider cleanly without guessing coordinates.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        gesture: {
+          type: "string",
+          enum: [
+            "click",
+            "double_click",
+            "triple_click",
+            "right_click",
+            "middle_click",
+            "press_and_hold",
+            "press_and_drag",
+            "double_click_and_drag",
+            "triple_click_and_drag",
+            "hover_and_click",
+            "drag_to_percent",
+          ],
+        },
+        targetKind: { type: "string", enum: ["element", "scrollbar", "slider"] },
+        elementId: { type: "string" },
+        role: { type: "string" },
+        name: { type: "string" },
+        text: { type: "string" },
+        selector: { type: "string" },
+        index: { type: "integer", minimum: 0 },
+        x: { type: "number" },
+        y: { type: "number" },
+        targetElementId: { type: "string" },
+        toX: { type: "number" },
+        toY: { type: "number" },
+        dragByX: { type: "number" },
+        dragByY: { type: "number" },
+        toPercent: { type: "number", description: "Target percentage 0-100 along a scrollbar or slider track." },
+        axis: { type: "string", enum: ["vertical", "horizontal"] },
+        holdMs: { type: "number" },
+        modifierKeys: { type: "array", items: { type: "string" } },
+        steps: { type: "integer", minimum: 1, maximum: 20 },
+        expectedVersion: { type: "number" },
+        observe: { type: "boolean" },
+      },
+      required: ["tabId", "gesture"],
+    },
+  },
+  {
+    name: "tab_scroll_until",
+    description:
+      "Automatically scroll or drag the scrollbar through a long document, PDF viewer, question bank, or list until `matchText` is visible (optionally starting at `startPercent` and collecting all text up to `extractUntilText`, e.g. jump directly to Question 10 and extract through Question 20 in one fast call).",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        matchText: { type: "string", description: "Text to stop at (e.g. '10.' or 'Question 10')." },
+        extractUntilText: { type: "string", description: "Optional end text (e.g. '21.') to collect multi-screen content through." },
+        startPercent: { type: "number", description: "Optional initial scrollbar percentage (0-100) before scanning." },
+        direction: { type: "string", enum: ["down", "up", "left", "right"] },
+        stepPx: { type: "number" },
+        maxScrolls: { type: "integer", minimum: 1, maximum: 25 },
+        useScrollbarDrag: { type: "boolean" },
+        elementId: { type: "string" },
+        selector: { type: "string" },
+        caseSensitive: { type: "boolean" },
       },
       required: ["tabId"],
     },
@@ -1073,6 +1204,7 @@ const TOOL_ADMISSION_MODES: Record<string, ToolAdmissionMode> = {
   tab_wait: "read",
   tab_read_markdown: "read",
   tab_find_by_text: "read",
+  tab_scroll_until: "read",
   tab_webmcp_list: "read",
   web_search: "read",
   fetch_content: "read",
@@ -1186,6 +1318,95 @@ function resolveToolElementRef(
     );
   }
   return `${result.ref}#v${result.version}`;
+}
+
+async function resolveFlexibleTabTarget(
+  tab: TabRuntime,
+  input: Record<string, unknown>,
+  signal?: AbortSignal,
+  opts: { textField?: string } = {},
+): Promise<{ elementId?: string; x?: number; y?: number; selector?: string; label?: string }> {
+  const textKey = opts.textField ?? "text";
+  const rawText = typeof input[textKey] === "string" ? String(input[textKey]).trim() : "";
+  const rawSelector = typeof input.selector === "string" ? String(input.selector).trim() : "";
+  const hasCoords =
+    typeof input.x === "number" &&
+    Number.isFinite(input.x) &&
+    typeof input.y === "number" &&
+    Number.isFinite(input.y);
+  const rawId = typeof input.elementId === "string" ? String(input.elementId).trim() : "";
+  const roleProvided = typeof input.role === "string" && String(input.role).trim().length > 0;
+  const nameProvided = typeof input.name === "string" && String(input.name).trim().length > 0;
+  const idx = typeof input.index === "number" && Number.isInteger(input.index) && input.index >= 0
+    ? input.index
+    : undefined;
+
+  const isExplicitRefToken =
+    rawId.length > 0 &&
+    /^(?:ref:\s*)?\[?\s*@?(?:e\d+|(?:f\d+:)?ro-\d+)(?:#v\d+)?\s*\]?$/i.test(rawId);
+
+  if (rawId && !isExplicitRefToken && !rawSelector && !rawText) {
+    const looksCss = /^[#.\[]|[>+~:]/.test(rawId) || /^(input|textarea|button|a|select|div|span|form|canvas)$/i.test(rawId);
+    const live = await tab.agentDOM.locateLiveTarget(
+      looksCss ? { selector: rawId, index: idx } : { text: rawId, index: idx },
+      signal,
+    );
+    if (live?.found) {
+      return { x: live.x, y: live.y, ...(looksCss ? { selector: rawId } : {}), label: live.label };
+    }
+  }
+
+  if (rawId || (roleProvided && nameProvided)) {
+    try {
+      const elementId = resolveToolElementRef(tab, input);
+      if (elementId) return { elementId };
+    } catch (err) {
+      // If accessible ref lookup missed a dynamic/clipped card on screen, fall back to live DOM lookup
+      if (err instanceof BrowserTargetChangedError && nameProvided) {
+        const live = await tab.agentDOM.locateLiveTarget(
+          {
+            text: String(input.name),
+            role: String(input.role),
+            index: idx,
+          },
+          signal,
+        );
+        if (live?.found) {
+          return { x: live.x, y: live.y, label: live.label };
+        }
+      }
+      throw err;
+    }
+  }
+
+  if (rawText || rawSelector) {
+    const live = await tab.agentDOM.locateLiveTarget(
+      {
+        ...(rawText ? { text: rawText } : {}),
+        ...(rawSelector ? { selector: rawSelector } : {}),
+        ...(roleProvided ? { role: String(input.role) } : {}),
+        ...(idx !== undefined ? { index: idx } : {}),
+      },
+      signal,
+    );
+    if (!live?.found) {
+      throw new BrowserTargetChangedError(
+        `No visible element matched ${rawSelector ? `selector ${JSON.stringify(rawSelector)}` : `text ${JSON.stringify(rawText)}`}.`,
+      );
+    }
+    return {
+      x: live.x,
+      y: live.y,
+      ...(rawSelector ? { selector: rawSelector } : {}),
+      label: live.label,
+    };
+  }
+
+  if (hasCoords) {
+    return { x: Number(input.x), y: Number(input.y) };
+  }
+
+  throw new Error("Target requires elementId, role+name, text, selector, or (x, y) coordinates.");
 }
 
 export class ToolExecutor {
@@ -2246,17 +2467,33 @@ export class ToolExecutor {
       if (name === "tab_click") {
         const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
         if (!resolved.ok) return { output: resolved.error, isError: true };
-        const elementId = resolveToolElementRef(resolved.tab, input);
-        if (elementId && (typeof input.x === "number" || typeof input.y === "number")) {
+        const hasTargetRef =
+          (typeof input.elementId === "string" && input.elementId.trim().length > 0) ||
+          (typeof input.role === "string" && typeof input.name === "string");
+        if (hasTargetRef && (typeof input.x === "number" || typeof input.y === "number")) {
           return { output: "Choose an accessible target or coordinates, not both.", isError: true };
         }
+        const target = await resolveFlexibleTabTarget(resolved.tab, input, signal);
+        const button =
+          input.button === "right" || input.button === "middle" ? input.button : "left";
+        const clickCount =
+          typeof input.clickCount === "number" && Number.isFinite(input.clickCount)
+            ? Math.max(1, Math.min(3, Math.round(input.clickCount)))
+            : input.doubleClick
+              ? 2
+              : 1;
+        const modifiers = parseModifierFlags(
+          Array.isArray(input.modifierKeys) ? (input.modifierKeys as string[]) : undefined,
+        );
+        const offsetX = typeof input.offsetX === "number" ? input.offsetX : 0;
+        const offsetY = typeof input.offsetY === "number" ? input.offsetY : 0;
         const commit = await this.verifyCommit(
           resolved.tab,
           {
             action: "click",
-            selector: elementId,
-            ...(typeof input.x === "number" ? { x: input.x } : {}),
-            ...(typeof input.y === "number" ? { y: input.y } : {}),
+            selector: target.elementId ?? target.selector,
+            ...(typeof target.x === "number" ? { x: target.x + offsetX } : {}),
+            ...(typeof target.y === "number" ? { y: target.y + offsetY } : {}),
           },
           sessionId,
           false,
@@ -2267,16 +2504,20 @@ export class ToolExecutor {
         }
         const expectedVersion =
           typeof input.expectedVersion === "number" ? input.expectedVersion : undefined;
-        const clickRes = elementId
-          ? await resolved.tab.agentDOM.clickElement(elementId, {
-              doubleClick: Boolean(input.doubleClick),
+        const clickRes = target.elementId
+          ? await resolved.tab.agentDOM.clickElement(target.elementId, {
+              button,
+              clickCount,
+              modifiers,
+              offsetX,
+              offsetY,
               expectedVersion,
               signal,
             })
           : await resolved.tab.agentDOM.clickAtAbsolute(
-              Number(input.x),
-              Number(input.y),
-              { doubleClick: Boolean(input.doubleClick), signal },
+              Number(target.x) + offsetX,
+              Number(target.y) + offsetY,
+              { button, clickCount, modifiers, signal },
             );
         if (clickRes.success && !resolved.tab.isInternalPage()) {
           const challengeHook = await this.evaluateChallengeHook(
@@ -2308,31 +2549,136 @@ export class ToolExecutor {
       if (name === "tab_hover") {
         const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
         if (!resolved.ok) return { output: resolved.error, isError: true };
-        const elementId = resolveToolElementRef(resolved.tab, input);
+        const target = await resolveFlexibleTabTarget(resolved.tab, input, signal);
         const res = await resolved.tab.agentDOM.hoverElement(
           {
-            elementId,
+            elementId: target.elementId,
             expectedVersion:
               typeof input.expectedVersion === "number" ? input.expectedVersion : undefined,
-            x: typeof input.x === "number" ? input.x : undefined,
-            y: typeof input.y === "number" ? input.y : undefined,
+            x: target.x,
+            y: target.y,
           },
           signal,
         );
         return { output: res.message, isError: !res.success };
       }
 
+      if (name === "tab_mouse") {
+        const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
+        if (!resolved.ok) return { output: resolved.error, isError: true };
+        const action = String(input.action || "click") as
+          | "move"
+          | "down"
+          | "up"
+          | "click"
+          | "dblclick"
+          | "triple_click"
+          | "right_click"
+          | "middle_click"
+          | "drag"
+          | "wheel";
+        const hasExplicitCoords = typeof input.x === "number" && typeof input.y === "number";
+        const hasLocator =
+          typeof input.elementId === "string" ||
+          typeof input.text === "string" ||
+          typeof input.selector === "string" ||
+          (typeof input.role === "string" && typeof input.name === "string");
+        let px = typeof input.x === "number" ? input.x : 0;
+        let py = typeof input.y === "number" ? input.y : 0;
+        let resolvedSel: string | undefined;
+        if (!hasExplicitCoords && hasLocator) {
+          const t = await resolveFlexibleTabTarget(resolved.tab, input, signal);
+          resolvedSel = t.elementId ?? t.selector;
+          if (t.elementId) {
+            const box = await resolved.tab.agentDOM.locateLiveTarget(
+              { selector: undefined, text: resolved.tab.agentDOM.getRef?.(t.elementId)?.name },
+              signal,
+            ).catch(() => null);
+            const entry = resolved.tab.agentDOM.getRef?.(t.elementId);
+            const cb = entry?.controlBox;
+            if (cb && cb.width > 0) {
+              px = Math.round(cb.x + cb.width / 2);
+              py = Math.round(cb.y + cb.height / 2);
+            } else if (box?.found) {
+              px = box.x;
+              py = box.y;
+            }
+          } else if (typeof t.x === "number" && typeof t.y === "number") {
+            px = t.x;
+            py = t.y;
+          }
+        }
+        let toX = typeof input.toX === "number" ? input.toX : px;
+        let toY = typeof input.toY === "number" ? input.toY : py;
+        if (action === "drag" && typeof input.targetElementId === "string" && input.targetElementId.trim()) {
+          const tgtRef = resolveToolElementRef(resolved.tab, input, true);
+          const tgtEntry = tgtRef ? resolved.tab.agentDOM.getRef?.(tgtRef) : undefined;
+          if (tgtEntry?.controlBox && tgtEntry.controlBox.width > 0) {
+            toX = Math.round(tgtEntry.controlBox.x + tgtEntry.controlBox.width / 2);
+            toY = Math.round(tgtEntry.controlBox.y + tgtEntry.controlBox.height / 2);
+          }
+        }
+
+        const isCommitAction = action !== "move" && action !== "wheel";
+        if (isCommitAction) {
+          const commit = await this.verifyCommit(
+            resolved.tab,
+            {
+              action: action === "drag" ? "drag" : "click",
+              selector: resolvedSel,
+              x: px,
+              y: py,
+            },
+            sessionId,
+            false,
+            { turnId: opts.turnId, toolCallId: opts.toolCallId, signal },
+          );
+          if (!commit.approved) {
+            return { output: String(commit.output), isError: true };
+          }
+        }
+        const modifiers = parseModifierFlags(
+          Array.isArray(input.modifierKeys) ? (input.modifierKeys as string[]) : undefined,
+        );
+        const res = await resolved.tab.agentDOM.performMouseAction({
+          action,
+          x: px,
+          y: py,
+          toX,
+          toY,
+          button:
+            input.button === "right" || input.button === "middle" ? input.button : "left",
+          modifiers,
+          deltaX: typeof input.deltaX === "number" ? input.deltaX : undefined,
+          deltaY: typeof input.deltaY === "number" ? input.deltaY : undefined,
+          steps: typeof input.steps === "number" ? input.steps : undefined,
+          signal,
+        });
+        return { output: res.message, isError: !res.success };
+      }
+
       if (name === "tab_type") {
         const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
         if (!resolved.ok) return { output: resolved.error, isError: true };
-        const elementId = resolveToolElementRef(resolved.tab, input);
+        const hasAnyTarget =
+          (typeof input.elementId === "string" && input.elementId.trim().length > 0) ||
+          (typeof input.role === "string" && typeof input.name === "string") ||
+          (typeof input.textTarget === "string" && input.textTarget.trim().length > 0) ||
+          (typeof input.selector === "string" && input.selector.trim().length > 0) ||
+          (typeof input.x === "number" && typeof input.y === "number");
+        const target = hasAnyTarget
+          ? await resolveFlexibleTabTarget(resolved.tab, input, signal, { textField: "textTarget" })
+          : {};
         const text = String(input.text ?? "");
+        const submit = Boolean(input.submit);
         const commit = await this.verifyCommit(
           resolved.tab,
           {
             action: "type",
-            selector: elementId,
-            text,
+            selector: target.elementId ?? target.selector,
+            ...(typeof target.x === "number" ? { x: target.x } : {}),
+            ...(typeof target.y === "number" ? { y: target.y } : {}),
+            text: submit ? `${text}\n` : text,
           },
           sessionId,
           false,
@@ -2342,16 +2688,21 @@ export class ToolExecutor {
           return { output: String(commit.output), isError: true };
         }
         const res = await resolved.tab.agentDOM.typeText(text, {
-          elementId,
+          elementId: target.elementId,
+          x: target.x,
+          y: target.y,
           expectedVersion:
             typeof input.expectedVersion === "number" ? input.expectedVersion : undefined,
           replace: Boolean(input.replace),
+          humanLike: typeof input.humanLike === "boolean" ? input.humanLike : true,
+          delayMs: typeof input.delayMs === "number" ? input.delayMs : undefined,
+          submit,
           signal,
         });
         if (res.success) {
           const targetEntry =
-            elementId
-              ? resolved.tab.agentDOM.getRef?.(elementId)
+            target.elementId
+              ? resolved.tab.agentDOM.getRef?.(target.elementId)
               : undefined;
           this.recordTypedInput(
             resolved.tab,
@@ -2461,8 +2812,14 @@ export class ToolExecutor {
         if (!commit.approved) {
           return { output: String(commit.output), isError: true };
         }
+        const modMask =
+          (typeof input.modifiers === "number" ? input.modifiers : 0) |
+          parseModifierFlags(Array.isArray(input.modifierKeys) ? (input.modifierKeys as string[]) : undefined);
         const res = await resolved.tab.agentDOM.pressKey(key, {
-          modifiers: typeof input.modifiers === "number" ? input.modifiers : undefined,
+          modifiers: modMask || undefined,
+          action:
+            input.action === "down" || input.action === "up" ? input.action : "press",
+          repeat: typeof input.repeat === "number" ? input.repeat : undefined,
           elementId,
           expectedVersion:
             typeof input.expectedVersion === "number" ? input.expectedVersion : undefined,
@@ -2539,6 +2896,127 @@ export class ToolExecutor {
           signal,
         });
         return { output: res.message, isError: !res.success };
+      }
+
+      if (name === "tab_interact_element") {
+        const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
+        if (!resolved.ok) return { output: resolved.error, isError: true };
+        const gesture = String(input.gesture || "click") as Parameters<
+          typeof resolved.tab.agentDOM.interactWithElement
+        >[0]["gesture"];
+        const targetKind =
+          input.targetKind === "scrollbar" || input.targetKind === "slider" || input.targetKind === "element"
+            ? input.targetKind
+            : undefined;
+        let resolvedElId: string | undefined;
+        let resolvedX = typeof input.x === "number" ? input.x : undefined;
+        let resolvedY = typeof input.y === "number" ? input.y : undefined;
+        const selector =
+          typeof input.selector === "string" && input.selector.trim() ? input.selector.trim() : undefined;
+        const text = typeof input.text === "string" && input.text.trim() ? input.text.trim() : undefined;
+
+        const hasRefInput =
+          (typeof input.elementId === "string" && input.elementId.trim().length > 0) ||
+          (typeof input.role === "string" && typeof input.name === "string");
+        if (hasRefInput) {
+          const flex = await resolveFlexibleTabTarget(resolved.tab, input, signal);
+          resolvedElId = flex.elementId;
+          if (resolvedX === undefined && typeof flex.x === "number") resolvedX = flex.x;
+          if (resolvedY === undefined && typeof flex.y === "number") resolvedY = flex.y;
+        }
+
+        const isScrollOnlyGesture =
+          (gesture === "drag_to_percent" || gesture === "double_click_and_drag" || gesture === "press_and_drag") &&
+          targetKind === "scrollbar";
+        if (!isScrollOnlyGesture) {
+          const commit = await this.verifyCommit(
+            resolved.tab,
+            {
+              action: gesture.includes("drag") ? "drag" : "click",
+              selector: resolvedElId ?? selector,
+              ...(resolvedX !== undefined ? { x: resolvedX } : {}),
+              ...(resolvedY !== undefined ? { y: resolvedY } : {}),
+            },
+            sessionId,
+            false,
+            { turnId: opts.turnId, toolCallId: opts.toolCallId, signal },
+          );
+          if (!commit.approved) {
+            return { output: String(commit.output), isError: true };
+          }
+        }
+
+        const modifiers = parseModifierFlags(
+          Array.isArray(input.modifierKeys) ? (input.modifierKeys as string[]) : undefined,
+        );
+        const res = await resolved.tab.agentDOM.interactWithElement({
+          gesture,
+          targetKind,
+          elementId: resolvedElId,
+          selector,
+          text,
+          x: resolvedX,
+          y: resolvedY,
+          targetElementId:
+            typeof input.targetElementId === "string" && input.targetElementId.trim()
+              ? input.targetElementId.trim()
+              : undefined,
+          toX: typeof input.toX === "number" ? input.toX : undefined,
+          toY: typeof input.toY === "number" ? input.toY : undefined,
+          dragByX: typeof input.dragByX === "number" ? input.dragByX : undefined,
+          dragByY: typeof input.dragByY === "number" ? input.dragByY : undefined,
+          toPercent: typeof input.toPercent === "number" ? input.toPercent : undefined,
+          axis: input.axis === "horizontal" ? "horizontal" : input.axis === "vertical" ? "vertical" : undefined,
+          holdMs: typeof input.holdMs === "number" ? input.holdMs : undefined,
+          modifiers,
+          steps: typeof input.steps === "number" ? input.steps : undefined,
+          expectedVersion:
+            typeof input.expectedVersion === "number" ? input.expectedVersion : undefined,
+          signal,
+        });
+        if (res.success && input.observe === true && !resolved.tab.isInternalPage()) {
+          const read = await resolved.tab.agentDOM.readPage(false, signal, { full: false });
+          const { diffOut } = this.syncAndFormatTabDiff(resolved.tab, read, false);
+          return {
+            output: `${res.message}\n\n${wrapUntrusted("page_diff", diffOut.text)}`,
+          };
+        }
+        return { output: res.message, isError: !res.success };
+      }
+
+      if (name === "tab_scroll_until") {
+        const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
+        if (!resolved.ok) return { output: resolved.error, isError: true };
+        const elementId = resolveToolElementRef(resolved.tab, input);
+        const res = await resolved.tab.agentDOM.scrollUntil({
+          matchText: typeof input.matchText === "string" ? input.matchText : undefined,
+          extractUntilText:
+            typeof input.extractUntilText === "string" ? input.extractUntilText : undefined,
+          startPercent: typeof input.startPercent === "number" ? input.startPercent : undefined,
+          direction:
+            input.direction === "up" ||
+            input.direction === "down" ||
+            input.direction === "left" ||
+            input.direction === "right"
+              ? input.direction
+              : undefined,
+          stepPx: typeof input.stepPx === "number" ? input.stepPx : undefined,
+          maxScrolls: typeof input.maxScrolls === "number" ? input.maxScrolls : undefined,
+          useScrollbarDrag: Boolean(input.useScrollbarDrag),
+          elementId,
+          selector:
+            typeof input.selector === "string" && input.selector.trim()
+              ? input.selector.trim()
+              : undefined,
+          caseSensitive: Boolean(input.caseSensitive),
+          signal,
+        });
+        return {
+          output: res.extractedText
+            ? `${res.message}\n\n${wrapUntrusted("document_excerpt", res.extractedText)}`
+            : res.message,
+          isError: !res.success,
+        };
       }
 
       if (name === "tab_download") {
@@ -3185,6 +3663,50 @@ export class ToolExecutor {
                 );
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
+              case "interact": {
+                const isRef = Boolean(step.selector && /^@?e\d+/i.test(step.selector));
+                const g = (step.gesture || "click") as Parameters<
+                  typeof activeTab.agentDOM.interactWithElement
+                >[0]["gesture"];
+                requireDomSuccess(
+                  await activeTab.agentDOM.interactWithElement({
+                    gesture: g,
+                    targetKind: step.targetKind,
+                    elementId: isRef ? step.selector : undefined,
+                    selector: step.selector && !isRef ? step.selector : undefined,
+                    text: step.text,
+                    x: step.x,
+                    y: step.y,
+                    targetElementId: step.targetSelector,
+                    toX: step.toX,
+                    toY: step.toY,
+                    dragByX: step.dragByX,
+                    dragByY: step.dragByY,
+                    toPercent: step.toPercent,
+                    axis: step.axis,
+                    holdMs: step.holdMs,
+                    signal: stepSig,
+                  }),
+                );
+                return { page: { url: activeTab.currentUrl, text: "" } };
+              }
+              case "scrollUntil": {
+                const sr = await activeTab.agentDOM.scrollUntil({
+                  matchText: step.matchText,
+                  extractUntilText: step.extractUntilText,
+                  startPercent: step.toPercent,
+                  maxScrolls: step.maxScrolls,
+                  useScrollbarDrag: step.useScrollbarDrag,
+                  selector: step.selector,
+                  signal: stepSig,
+                });
+                return {
+                  page: {
+                    url: activeTab.currentUrl,
+                    text: sr.extractedText || sr.message,
+                  },
+                };
+              }
               case "scroll": {
                 const isRefTarget = Boolean(step.selector && /^@e\d+/i.test(step.selector));
                 requireDomSuccess(
@@ -3315,6 +3837,17 @@ export class ToolExecutor {
           typeof input.selector === "string" && input.selector.trim()
             ? input.selector.trim()
             : undefined;
+        const text =
+          typeof input.text === "string" && input.text.trim()
+            ? input.text.trim()
+            : undefined;
+        const toEdge =
+          input.toEdge === "top" ||
+          input.toEdge === "bottom" ||
+          input.toEdge === "left" ||
+          input.toEdge === "right"
+            ? input.toEdge
+            : undefined;
         let dx = typeof input.deltaX === "number" ? input.deltaX : 0;
         let dy = typeof input.deltaY === "number" ? input.deltaY : 0;
         const dir = typeof input.direction === "string" ? input.direction : undefined;
@@ -3330,13 +3863,17 @@ export class ToolExecutor {
           dx = -amount;
         } else if (dir === "right") {
           dx = amount;
-        } else if (dx === 0 && dy === 0) {
+        } else if (dx === 0 && dy === 0 && !toEdge && !text) {
           dy = 400;
         }
         const res = await resolved.tab.agentDOM.scrollSmooth(dy, {
           deltaX: dx,
+          toEdge,
+          text,
           elementId,
           selector,
+          x: typeof input.x === "number" ? input.x : undefined,
+          y: typeof input.y === "number" ? input.y : undefined,
           signal,
         });
         return { output: res.message, isError: !res.success };

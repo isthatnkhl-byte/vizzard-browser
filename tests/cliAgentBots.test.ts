@@ -68,6 +68,7 @@ describe("CLI Agent Bot Options (Antigravity, Claude, Codex, Gemini, OpenCode, C
       "gemini-2.5-pro",
       "--effort",
       "high",
+      "--disable-slash-commands",
       "-p=",
     ]);
 
@@ -420,6 +421,132 @@ describe("CLI Agent Bot Options (Antigravity, Claude, Codex, Gemini, OpenCode, C
 
       expect(turn2.toolCalls).toEqual([]);
       expect(turn2.text).toContain("Opened Maps and found 4.6 rated dining spots.");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers from agy headless denied_actions and unsupported --effort errors instead of returning empty text", async () => {
+    expect(
+      extractCliStreamEvent(
+        JSON.stringify({
+          event: "step_update",
+          step_update: {
+            step_type: "tool",
+            state: "ERROR",
+            tool_name: "run_command",
+            tool_info: {
+              name: "run_command",
+              error: { type: "TOOL_ERROR", message: "headless permission denied" },
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      toolError: { toolName: "run_command", message: "headless permission denied" },
+    });
+
+    expect(
+      extractCliStreamEvent(
+        JSON.stringify({
+          event: "result",
+          result: {
+            status: "SUCCESS",
+            response: "",
+            denied_actions: [{ action: "command", display_name: "Bash" }],
+          },
+        }),
+      ),
+    ).toEqual({
+      finalResult: "",
+      deniedActions: ["Bash"],
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vizzard-agy-recovery-"));
+    const scriptPath = path.join(tmpDir, "mock-agy-recover.js");
+    const wrapperPath =
+      process.platform === "win32"
+        ? path.join(tmpDir, "mock-agy-recover.cmd")
+        : path.join(tmpDir, "mock-agy-recover.sh");
+
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "let buf = '';",
+        "const args = process.argv.slice(2);",
+        "process.stdin.on('data', (c) => { buf += c.toString(); });",
+        "process.stdin.on('end', () => {",
+        "  if (args.includes('--effort')) {",
+        "    process.stderr.write('invalid model selection (--model \"gemini-2.5-pro\" --effort \"high\"): --effort is not supported');",
+        "    process.exit(1);",
+        "  }",
+        "  let promptText = buf.trim();",
+        "  try { const parsed = JSON.parse(promptText); if (parsed?.message?.content) promptText = parsed.message.content; } catch {}",
+        "  if (promptText.includes('PERSIST_DENIED')) {",
+        "    process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ action: 'command', display_name: 'Bash' }] } }) + '\\n');",
+        "    process.stderr.write('jetski: no output produced — headless permission denied');",
+        "    process.exit(0);",
+        "  }",
+        "  if (!promptText.includes('[HEADLESS TOOL RECOVERY]')) {",
+        "    process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ERROR', tool_name: 'read_browser_page', tool_info: { name: 'read_browser_page', error: { type: 'TOOL_ERROR', message: 'auto-denied' } } } }) + '\\n');",
+        "    process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ action: 'browser', display_name: 'Read Page' }] } }) + '\\n');",
+        "    process.stderr.write('jetski: no output produced — headless permission denied');",
+        "    process.exit(0);",
+        "  }",
+        "  const reply = '```vizzard_tool_call\\n{\"name\":\"tab_read\",\"input\":{}}\\n```';",
+        "  process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: reply } }) + '\\n');",
+        "  process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: reply } }) + '\\n');",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+
+    if (process.platform === "win32") {
+      fs.writeFileSync(
+        wrapperPath,
+        `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`,
+        "utf8",
+      );
+    } else {
+      fs.writeFileSync(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, {
+        mode: 0o755,
+      });
+    }
+
+    try {
+      const host = new ClaudeAcpHost();
+      const recovered = await host.runPrompt({
+        agentProvider: "antigravity-cli",
+        executablePath: wrapperPath,
+        model: "gemini-2.5-pro",
+        effort: "high",
+        prompt: "Solve questions 10 to 20 on this telegram pdf",
+        tools: [
+          {
+            name: "tab_read",
+            description: "Read tab",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+      });
+      expect(recovered).toContain('"tab_read"');
+
+      await expect(
+        host.runPrompt({
+          agentProvider: "antigravity-cli",
+          executablePath: wrapperPath,
+          model: "gemini-2.5-pro",
+          effort: "off",
+          prompt: "PERSIST_DENIED",
+          tools: [
+            {
+              name: "tab_read",
+              description: "Read tab",
+              parameters: { type: "object", properties: {} },
+            },
+          ],
+        }),
+      ).rejects.toThrow(/denied in headless mode/i);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

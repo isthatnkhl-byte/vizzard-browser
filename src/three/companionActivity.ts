@@ -1,5 +1,5 @@
 import type { ChatLoopState, SubagentRunView, ToolCallLog } from '../../shared/types';
-import type { CompanionActivity, CompanionVariant } from './companionModels';
+import { normalizeCompanionVariant, type CompanionActivity, type CompanionVariant } from './companionModels';
 import { companionRendererPool } from './companionRendererPool';
 
 const SEARCH_TOOLS = new Set([
@@ -34,16 +34,6 @@ const READING_TOOLS = new Set([
 
 const COMPANION_STORAGE_KEY = 'vizzard:companionVariant';
 const COMPANION_CHANGE_EVENT = 'vizzard:companion-change';
-const VALID_VARIANTS = new Set<CompanionVariant>([
-  'mira',
-  'orin',
-  'koda',
-  'rhea',
-  'typist',
-  'vex',
-  'sit',
-  'custom',
-]);
 
 function classifyToolCallActivity(tool: ToolCallLog): CompanionActivity | null {
   const name = (tool.name || "").toLowerCase();
@@ -166,22 +156,13 @@ export function deriveSubagentCompanionActivity(sa: SubagentRunView): CompanionA
   return 'thinking';
 }
 
-const SUBAGENT_VARIANT_ROSTER: CompanionVariant[] = [
-  'mira',
-  'orin',
-  'koda',
-  'rhea',
-  'typist',
-  'vex',
-  'sit',
-];
+const SUBAGENT_VARIANT_ROSTER: CompanionVariant[] = ['koda'];
 
 export function pickSubagentCompanionVariant(
-  activeMainVariant: CompanionVariant,
-  subagentIndex: number,
+  _activeMainVariant: CompanionVariant,
+  _subagentIndex: number,
 ): CompanionVariant {
-  const candidates = SUBAGENT_VARIANT_ROSTER.filter((v) => v !== activeMainVariant);
-  return candidates[Math.abs(subagentIndex) % candidates.length] ?? 'orin';
+  return SUBAGENT_VARIANT_ROSTER[0];
 }
 
 export function formatCompanionActivityLabel(activity: CompanionActivity): string {
@@ -207,9 +188,21 @@ export function formatCompanionActivityLabel(activity: CompanionActivity): strin
 }
 
 const syncedBakedVariants = new Set<CompanionVariant>();
+let paintedMiraSyncBound = false;
 
 export function syncCompanionFramesToMain(variant: CompanionVariant): void {
   if (typeof window === 'undefined' || !window.vizzardAPI) return;
+  if (!paintedMiraSyncBound) {
+    paintedMiraSyncBound = true;
+    window.addEventListener('vizzard:painted-companion-ready', (e) => {
+      const v = (e as CustomEvent<{ variant?: CompanionVariant }>).detail?.variant;
+      if (v) {
+        const normalized = normalizeCompanionVariant(v);
+        syncedBakedVariants.delete(normalized);
+        syncCompanionFramesToMain(normalized);
+      }
+    });
+  }
   if (syncedBakedVariants.has(variant)) return;
   window.setTimeout(() => {
     try {
@@ -233,31 +226,34 @@ export function syncCompanionFramesToMain(variant: CompanionVariant): void {
 }
 
 export function getStoredCompanionVariant(): CompanionVariant {
-  if (typeof window === 'undefined') return 'mira';
+  if (typeof window === 'undefined') return 'koda';
   try {
-    const raw = window.localStorage.getItem(COMPANION_STORAGE_KEY) as CompanionVariant | null;
-    if (raw && VALID_VARIANTS.has(raw)) {
-      void window.vizzardAPI?.invoke('companion:set-active', { variant: raw }).catch(() => {});
-      syncCompanionFramesToMain(raw);
-      return raw;
+    const raw = window.localStorage.getItem(COMPANION_STORAGE_KEY);
+    const normalized = normalizeCompanionVariant(raw);
+    if (raw !== normalized) {
+      window.localStorage.setItem(COMPANION_STORAGE_KEY, normalized);
     }
+    void window.vizzardAPI?.invoke('companion:set-active', { variant: normalized }).catch(() => {});
+    syncCompanionFramesToMain(normalized);
+    return normalized;
   } catch {
     // Ignore storage access restrictions
   }
-  syncCompanionFramesToMain('mira');
-  return 'mira';
+  syncCompanionFramesToMain('koda');
+  return 'koda';
 }
 
 export function setStoredCompanionVariant(variant: CompanionVariant): void {
-  if (typeof window === 'undefined' || !VALID_VARIANTS.has(variant)) return;
+  if (typeof window === 'undefined') return;
+  const normalized = normalizeCompanionVariant(variant);
   try {
-    window.localStorage.setItem(COMPANION_STORAGE_KEY, variant);
+    window.localStorage.setItem(COMPANION_STORAGE_KEY, normalized);
   } catch {
     // Ignore storage errors
   }
-  void window.vizzardAPI?.invoke('companion:set-active', { variant }).catch(() => {});
-  syncCompanionFramesToMain(variant);
-  window.dispatchEvent(new CustomEvent(COMPANION_CHANGE_EVENT, { detail: variant }));
+  void window.vizzardAPI?.invoke('companion:set-active', { variant: normalized }).catch(() => {});
+  syncCompanionFramesToMain(normalized);
+  window.dispatchEvent(new CustomEvent(COMPANION_CHANGE_EVENT, { detail: normalized }));
 }
 
 export function subscribeCompanionVariant(
@@ -265,12 +261,12 @@ export function subscribeCompanionVariant(
 ): () => void {
   if (typeof window === 'undefined') return () => {};
   const onCustom = (e: Event) => {
-    const next = (e as CustomEvent<CompanionVariant>).detail;
-    if (next && VALID_VARIANTS.has(next)) listener(next);
+    const next = normalizeCompanionVariant((e as CustomEvent<string>).detail);
+    listener(next);
   };
   const onStorage = (e: StorageEvent) => {
-    if (e.key === COMPANION_STORAGE_KEY && e.newValue && VALID_VARIANTS.has(e.newValue as CompanionVariant)) {
-      listener(e.newValue as CompanionVariant);
+    if (e.key === COMPANION_STORAGE_KEY && e.newValue) {
+      listener(normalizeCompanionVariant(e.newValue));
     }
   };
   window.addEventListener(COMPANION_CHANGE_EVENT, onCustom);

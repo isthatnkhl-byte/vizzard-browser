@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BrowserWindow, BrowserWindowConstructorOptions, HandlerDetails, Session, WebContents } from "electron";
 import { enforceWebRtcPrivacyPolicy } from "../network/leakGuard";
+import { GOOGLE_AUTH_USER_AGENT, isGoogleAuthSignInUrl } from "./sessionManager";
 
 function resolveAppIconPath(): string | undefined {
   const candidate = path.resolve(__dirname, "../../../assets/vizzard.ico");
@@ -85,6 +86,7 @@ export function buildPopupBrowserWindowOptions(opts: {
 export function attachPopupWindowHandlers(
   childWindow: BrowserWindow,
   opts: {
+    initialUrl?: string;
     userAgent: string;
     session?: Session;
     webrtcStrict?: boolean;
@@ -99,8 +101,22 @@ export function attachPopupWindowHandlers(
     }
     const wc = childWindow.webContents;
     if (!wc || wc.isDestroyed()) return;
-    if (opts.userAgent && typeof wc.setUserAgent === "function") {
-      wc.setUserAgent(opts.userAgent);
+    const syncPopupUa = (targetUrl?: string) => {
+      if (typeof wc.setUserAgent !== "function") return;
+      const desired = targetUrl && isGoogleAuthSignInUrl(targetUrl) ? GOOGLE_AUTH_USER_AGENT : opts.userAgent;
+      if (desired) {
+        wc.setUserAgent(desired);
+      }
+    };
+    syncPopupUa(opts.initialUrl);
+    if (typeof wc.on === "function") {
+      wc.on("will-navigate", (_ev, navUrl) => syncPopupUa(navUrl));
+      wc.on("will-redirect", (_ev, navUrl, _inPlace, isMainFrame) => {
+        if (isMainFrame) syncPopupUa(navUrl);
+      });
+      wc.on("did-start-navigation", (_ev, navUrl, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace) syncPopupUa(navUrl);
+      });
     }
     if (typeof opts.webrtcStrict === "boolean") {
       enforceWebRtcPrivacyPolicy(wc, opts.webrtcStrict);

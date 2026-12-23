@@ -36,7 +36,12 @@ import {
   type WorkspaceFavorite,
   type SmtcState,
 } from "../shared/types";
+import {
+  buildCombinedSuggestions,
+  type SearchSuggestionItem,
+} from "../shared/searchSuggestions";
 import { AiSidebar } from "./components/AiSidebar";
+import { SuggestionList } from "./components/SuggestionList";
 import { CompanionSlot } from "./components/CompanionSlot";
 import {
   getStoredCompanionVariant,
@@ -77,6 +82,7 @@ import {
   IconLayoutMultiCols,
   IconLayoutRows,
   IconLeaf,
+  IconLock,
   IconMediaGrid,
   IconMoon,
   IconMusic,
@@ -87,6 +93,7 @@ import {
   IconPlus,
   IconPuzzle,
   IconReload,
+  IconSearch,
   IconSettings,
   IconShield,
   IconSidebar,
@@ -326,6 +333,7 @@ export const App: React.FC = () => {
       if (next) {
         setActiveDrawer(null);
         setShowSmtc(false);
+        setOmniboxFocused(false);
       }
       void api.invoke("window:set-fullscreen", { fullscreen: next });
       return next;
@@ -333,7 +341,11 @@ export const App: React.FC = () => {
   };
   const toggleFocusRef = useRef(toggleFocusMode);
   toggleFocusRef.current = toggleFocusMode;
-  const omniboxNotchRef = useRef<HTMLButtonElement | null>(null);
+  const [omniboxText, setOmniboxText] = useState("");
+  const [omniboxFocused, setOmniboxFocused] = useState(false);
+  const omniboxInputRef = useRef<HTMLInputElement | null>(null);
+  const [remoteSuggestions, setRemoteSuggestions] = useState<string[]>([]);
+  const [selectedSuggestIdx, setSelectedSuggestIdx] = useState(-1);
   const toolsNotchRef = useRef<HTMLButtonElement | null>(null);
   const activeTabIdRef = useRef<string | null>(null);
   activeTabIdRef.current = activeTabId;
@@ -480,20 +492,10 @@ export const App: React.FC = () => {
         lastSentViewportKeyRef.current = "";
         setRelayoutTick((n) => n + 1);
       } else if (cmd.kind === "focus-omnibox") {
-        const el = omniboxNotchRef.current;
-        const r = el?.getBoundingClientRect();
-        const anchorRect = r
-          ? {
-              x: Math.round(r.left),
-              y: Math.round(r.top),
-              width: Math.round(r.width),
-              height: Math.round(r.height),
-            }
-          : { x: 260, y: 36, width: 280, height: 28 };
-        void api.invoke("notch:omnibox-show", {
-          anchorRect,
-          focus: true,
-          selectAll: true,
+        setOmniboxFocused(true);
+        requestAnimationFrame(() => {
+          omniboxInputRef.current?.focus();
+          omniboxInputRef.current?.select();
         });
       } else if (cmd.kind === "open-drawer") {
         if (cmd.drawer) {
@@ -521,6 +523,45 @@ export const App: React.FC = () => {
       }
     };
 
+    let pendingDelta: {
+      sessionId: string;
+      messageId: string;
+      text: string;
+      thinkingText?: string;
+    } | null = null;
+    let deltaRafId: number | null = null;
+
+    const flushDelta = () => {
+      deltaRafId = null;
+      const delta = pendingDelta;
+      pendingDelta = null;
+      if (!delta) return;
+      setChat((prev) => {
+        if (prev.sessionId !== delta.sessionId) return prev;
+        const idx = prev.messages.findIndex((m) => m.id === delta.messageId);
+        if (idx === -1) return prev;
+        const target = prev.messages[idx]!;
+        if (
+          target.text === delta.text &&
+          target.thinkingText === delta.thinkingText
+        ) {
+          return prev;
+        }
+        const nextMessages = prev.messages.slice();
+        nextMessages[idx] = {
+          ...target,
+          text: delta.text,
+          ...(delta.thinkingText !== undefined
+            ? { thinkingText: delta.thinkingText }
+            : {}),
+        };
+        return {
+          ...prev,
+          messages: nextMessages,
+        };
+      });
+    };
+
     const unsubs = [
       api.subscribeState("tabs.state", applyTabs),
       api.subscribeState("settings.state", setSettings),
@@ -546,32 +587,19 @@ export const App: React.FC = () => {
       api.subscribeState("vpn.state", setVpnState),
       api.subscribeState("find.state", setFindState),
       api.subscribeState("extensions.state", (d) => setExtensions(d.extensions)),
-      api.subscribeState("chat.state", setChat),
+      api.subscribeState("chat.state", (nextChat) => {
+        pendingDelta = null;
+        if (deltaRafId !== null) {
+          cancelAnimationFrame(deltaRafId);
+          deltaRafId = null;
+        }
+        setChat(nextChat);
+      }),
       api.subscribeState("chat.delta", (delta) => {
-        setChat((prev) => {
-          if (prev.sessionId !== delta.sessionId) return prev;
-          const idx = prev.messages.findIndex((m) => m.id === delta.messageId);
-          if (idx === -1) return prev;
-          const target = prev.messages[idx]!;
-          if (
-            target.text === delta.text &&
-            target.thinkingText === delta.thinkingText
-          ) {
-            return prev;
-          }
-          const nextMessages = prev.messages.slice();
-          nextMessages[idx] = {
-            ...target,
-            text: delta.text,
-            ...(delta.thinkingText !== undefined
-              ? { thinkingText: delta.thinkingText }
-              : {}),
-          };
-          return {
-            ...prev,
-            messages: nextMessages,
-          };
-        });
+        pendingDelta = delta;
+        if (deltaRafId === null) {
+          deltaRafId = requestAnimationFrame(flushDelta);
+        }
       }),
       api.subscribeState("chat.userRequests", (d) => setUserRequests(d.requests)),
       api.subscribeState("window.state", applyWindowState),
@@ -605,7 +633,6 @@ export const App: React.FC = () => {
     const onGlobalPointerDownCollapseNotches = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest?.('[data-notch-trigger="true"]')) return;
-      void api.invoke("notch:omnibox-hide", {});
       void api.invoke("notch:tools-hide", {});
     };
     const onVisibilityChange = () => {
@@ -618,6 +645,11 @@ export const App: React.FC = () => {
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
+      if (deltaRafId !== null) {
+        cancelAnimationFrame(deltaRafId);
+        deltaRafId = null;
+      }
+      pendingDelta = null;
       window.removeEventListener("pointerdown", onGlobalPointerDownCollapseNotches, true);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       unsubs.forEach((u) => u());
@@ -839,6 +871,39 @@ export const App: React.FC = () => {
     [tabs, activeTabId],
   );
 
+  // Sync omnibox text with active tab when unfocused (keep New Tab clean for placeholder)
+  useEffect(() => {
+    if (!omniboxFocused) {
+      if (activeTab) {
+        setOmniboxText(activeTab.url === "vizzard://newtab" ? "" : activeTab.url);
+      } else {
+        setOmniboxText("");
+      }
+    }
+  }, [activeTab?.id, activeTab?.url, omniboxFocused]);
+
+  // Live remote search suggestions debounced cleanly
+  useEffect(() => {
+    setSelectedSuggestIdx(-1);
+    if (!omniboxFocused) {
+      setRemoteSuggestions([]);
+      return;
+    }
+    const q = omniboxText.trim();
+    if (!q || q.startsWith("vizzard://")) {
+      setRemoteSuggestions([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void api
+        .invoke("search:suggest", { query: q, engine: settings.searchEngine })
+        .then((res) => {
+          if (Array.isArray(res)) setRemoteSuggestions(res as string[]);
+        });
+    }, 160);
+    return () => clearTimeout(timer);
+  }, [omniboxText, omniboxFocused, settings.searchEngine]);
+
   const workspaceTabs = useMemo(
     () => tabs.filter((t) => t.workspaceId === activeWorkspaceId),
     [tabs, activeWorkspaceId],
@@ -859,6 +924,27 @@ export const App: React.FC = () => {
     return counts;
   }, [tabs]);
 
+  const combinedSuggestions = useMemo(
+    () =>
+      omniboxFocused
+        ? buildCombinedSuggestions({
+            query: omniboxText,
+            tabs: workspaceTabs,
+            activeTabId,
+            history,
+            bookmarks,
+            remoteSuggestions,
+            limit: 8,
+          })
+        : [],
+    [omniboxFocused, omniboxText, workspaceTabs, activeTabId, history, bookmarks, remoteSuggestions],
+  );
+
+  const isActiveBookmarked = useMemo(
+    () => Boolean(activeTab && bookmarks.some((b) => b.url === activeTab.url)),
+    [activeTab?.url, bookmarks],
+  );
+
   const groupedTabs = useMemo(
     () =>
       groupedTabIds
@@ -870,6 +956,7 @@ export const App: React.FC = () => {
 
   const lastSentViewportKeyRef = useRef<string>("");
   const isInternalRoute = Boolean(activeTab?.url.startsWith("vizzard://"));
+  const hasSuggestions = combinedSuggestions.length > 0;
   const isTopTabs = settings.tabLayout === "top";
   const updateBannerVisible = Boolean(
     (updateState.status === "available" &&
@@ -965,6 +1052,8 @@ export const App: React.FC = () => {
     groupRatios.row,
     activeDrawer,
     findState.visible,
+    hasSuggestions,
+    omniboxFocused,
     activeTab?.effectiveMode,
     isInternalRoute,
     hasActiveError,
@@ -1469,13 +1558,24 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSelectSuggestion = (item: SearchSuggestionItem) => {
+    setOmniboxFocused(false);
+    setRemoteSuggestions([]);
+    setSelectedSuggestIdx(-1);
+    if (item.kind === "tab" && item.tabId) {
+      void api.invoke("tabs:focus", { tabId: item.tabId });
+      return;
+    }
+    navigateActive(item.targetUrl || item.queryText);
+  };
+
   const isHtmlFullscreenActive = windowState.isHtmlFullscreen && windowState.isFullscreen;
   const hideChromeForFocus = isHtmlFullscreenActive || focusMode;
   const isIncognito = isIncognitoWorkspace(activeWorkspaceId);
 
   return (
     <div
-      className={`app-shell ${focusMode ? "focus-mode" : ""} ${isTopTabs ? "top-tabs" : ""}`}
+      className={`app-shell ${focusMode ? "focus-mode" : ""} ${isTopTabs ? "top-tabs" : ""} ${isHtmlFullscreenActive ? "html-fullscreen" : ""}`}
       data-incognito={isIncognito ? "true" : "false"}
     >
       {/* Chrome-inspired Unified Top Tab Strip + Draggable Window Header (when tabLayout === "top") */}
@@ -2900,57 +3000,152 @@ export const App: React.FC = () => {
             </div>
 
             <div className="nav-toolbar-center">
-              {(() => {
-                const rawUrl = activeTab?.url || "vizzard://newtab";
-                const rectOf = (el: HTMLButtonElement | null) => {
-                  const r = el?.getBoundingClientRect();
-                  return r
-                    ? {
-                        x: Math.round(r.left),
-                        y: Math.round(r.top),
-                        width: Math.round(r.width),
-                        height: Math.round(r.height),
-                      }
-                    : { x: 260, y: 36, width: 118, height: 16 };
-                };
-                return (
+              <div
+                className={`omnibox-orbit-ring ${omniboxFocused ? "editing" : ""} ${
+                  activeTab?.isLoading ? "loading" : ""
+                } ${
+                  activeTab &&
+                  !activeTab.url.startsWith("vizzard://") &&
+                  activeTab.url.startsWith("http://")
+                    ? "warn"
+                    : ""
+                }`}
+              >
+                <form
+                  className="omnibox-wrap"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (selectedSuggestIdx >= 0 && combinedSuggestions[selectedSuggestIdx]) {
+                      handleSelectSuggestion(combinedSuggestions[selectedSuggestIdx]);
+                    } else {
+                      navigateActive(omniboxText);
+                    }
+                  }}
+                >
                   <button
-                    ref={omniboxNotchRef}
                     type="button"
-                    data-notch-trigger="true"
-                    aria-label="Open Search & Address Bar"
-                    data-url={rawUrl}
-                    className={`omnibox-notch-pill ${activeTab?.isLoading ? "loading" : ""} ${
-                      activeTab &&
-                      !activeTab.url.startsWith("vizzard://") &&
-                      activeTab.url.startsWith("http://")
-                        ? "warn"
-                        : ""
+                    className={`omnibox-site-btn ${
+                      activeTab?.url.startsWith("https://")
+                        ? "secure"
+                        : activeTab &&
+                            !activeTab.url.startsWith("vizzard://") &&
+                            activeTab.url.startsWith("http://")
+                          ? "warn"
+                          : ""
                     }`}
-                    onMouseEnter={(e) => {
-                      void api.invoke("notch:omnibox-show", {
-                        anchorRect: rectOf(e.currentTarget),
-                        focus: false,
-                      });
-                    }}
-                    onMouseLeave={() => {
-                      void api.invoke("notch:omnibox-hover", { hovered: false });
-                    }}
+                    title={
+                      activeTab?.httpsUpgraded
+                        ? "Upgraded automatically to HTTPS (HTTPS-Only Mode) — Click for Site Permissions"
+                        : "Site Information & Permissions"
+                    }
                     onClick={(e) => {
-                      void api.invoke("notch:omnibox-show", {
-                        anchorRect: rectOf(e.currentTarget),
-                        focus: true,
-                        selectAll: true,
+                      const r = e.currentTarget.getBoundingClientRect();
+                      void api.invoke("siteinfo:open", {
+                        anchorRect: {
+                          x: Math.round(r.left),
+                          y: Math.round(r.top),
+                          width: Math.round(r.width),
+                          height: Math.round(r.height),
+                        },
                       });
                     }}
                   >
-                    <span className="omnibox-notch-pulse-left" />
-                    <span className="omnibox-notch-pulse-right" />
-                    <span className="omnibox-notch-handle" />
-                    {activeTab?.onionLocationUrl && <span className="omnibox-notch-onion" />}
+                    {activeTab?.url.startsWith("https://") ? (
+                      <IconLock size={13} />
+                    ) : (
+                      <IconSearch size={13} />
+                    )}
                   </button>
-                );
-              })()}
+                  <input
+                    ref={omniboxInputRef}
+                    className="omnibox-input"
+                    value={omniboxText}
+                    onFocus={(e) => {
+                      setOmniboxFocused(true);
+                      e.target.select();
+                    }}
+                    onBlur={() => {
+                      setTimeout(() => setOmniboxFocused(false), 110);
+                    }}
+                    onChange={(e) => setOmniboxText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Tab" && !e.shiftKey && !omniboxText.trim()) {
+                        e.preventDefault();
+                        setOmniboxFocused(false);
+                        setShowAiSidebar(true);
+                        window.dispatchEvent(new CustomEvent("vizzard:focus-chat-input"));
+                        return;
+                      }
+                      if (combinedSuggestions.length === 0) return;
+                      if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        setSelectedSuggestIdx((i) => (i + 1) % combinedSuggestions.length);
+                      } else if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        setSelectedSuggestIdx((i) =>
+                          i <= 0 ? combinedSuggestions.length - 1 : i - 1,
+                        );
+                      } else if (e.key === "Escape") {
+                        setOmniboxFocused(false);
+                        setSelectedSuggestIdx(-1);
+                        omniboxInputRef.current?.blur();
+                      }
+                    }}
+                    placeholder="Search or enter URL..."
+                  />
+                  {!omniboxText.trim() && (
+                    <button
+                      type="button"
+                      className="omnibox-tab-hint"
+                      title="Jump to AI Companion Chat (Tab)"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setOmniboxFocused(false);
+                        setShowAiSidebar(true);
+                        window.dispatchEvent(new CustomEvent("vizzard:focus-chat-input"));
+                      }}
+                    >
+                      <kbd>⇥ Tab</kbd>
+                      <span>to chat</span>
+                    </button>
+                  )}
+                  {activeTab && activeTab.onionLocationUrl && (
+                    <button
+                      type="button"
+                      className="onion-available-btn"
+                      disabled={vpnBusy}
+                      title={`Open private Onion mirror over Tor: ${activeTab.onionLocationUrl}`}
+                      onClick={async () => {
+                        setVpnBusy(true);
+                        try {
+                          await api.invoke("tabs:open-onion-location", { tabId: activeTab.id });
+                        } catch (err) {
+                          setVpnNote(formatVpnError(err));
+                        } finally {
+                          setVpnBusy(false);
+                        }
+                      }}
+                    >
+                      .onion
+                    </button>
+                  )}
+                  {activeTab && !isInternalRoute && (
+                    <button
+                      type="button"
+                      className={`omnibox-star-btn ${isActiveBookmarked ? "starred" : ""}`}
+                      title={isActiveBookmarked ? "Remove Bookmark" : "Bookmark This Page"}
+                      onClick={() =>
+                        void api.invoke("bookmarks:toggle", {
+                          url: activeTab.url,
+                          title: activeTab.title || activeTab.url,
+                        })
+                      }
+                    >
+                      <IconStar size={13} filled={isActiveBookmarked} />
+                    </button>
+                  )}
+                </form>
+              </div>
             </div>
 
             <div className="nav-toolbar-right">
@@ -3008,6 +3203,16 @@ export const App: React.FC = () => {
           )}
 
           {/* Non-overlapping Chrome Drawers (automatically resize WebContentsView cleanly) */}
+
+          {!hideChromeForFocus && combinedSuggestions.length > 0 && omniboxFocused && (
+            <div className="drawer-band">
+              <SuggestionList
+                items={combinedSuggestions}
+                selectedIndex={selectedSuggestIdx}
+                onSelect={handleSelectSuggestion}
+              />
+            </div>
+          )}
 
           {!hideChromeForFocus && showSmtc && (
             <SmtcController

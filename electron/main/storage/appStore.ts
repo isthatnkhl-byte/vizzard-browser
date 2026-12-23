@@ -93,6 +93,12 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   mechanicalKeySounds: true,
   tabLayout: "left",
   adblockAllowedHosts: [],
+  voice: {
+    replyMode: "voice_only",
+    voice: "auto",
+    rate: 1.0,
+    autoSend: true,
+  },
   networkConfig: {
     proxyMode: "direct",
     proxyRules: "",
@@ -140,6 +146,10 @@ function cloneSettings(
       raw?.websiteZoom && typeof raw.websiteZoom === "object"
         ? { ...raw.websiteZoom }
         : {},
+    voice: {
+      ...DEFAULT_SETTINGS.voice!,
+      ...(raw?.voice ?? {}),
+    },
     ai: {
       ...DEFAULT_SETTINGS.ai,
       ...(aiRaw ?? {}),

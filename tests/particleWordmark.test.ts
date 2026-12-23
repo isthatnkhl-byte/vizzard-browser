@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { sampleParticlesFromRgba } from "../src/components/ParticleWordmark";
+import {
+  buildSearchWrapParticles,
+  sampleParticlesFromRgba,
+  SEARCH_TRAIL_PARTICLE_COUNT,
+  SEARCH_WRAP_PARTICLE_COUNT
+} from "../src/components/ParticleWordmark";
 
 describe("ParticleWordmark depth particle sampling", () => {
   it("extracts luminous non-transparent pixels with depth factors and normalized coordinates", () => {
@@ -59,5 +64,28 @@ describe("ParticleWordmark depth particle sampling", () => {
   it("returns empty array for invalid or empty buffers", () => {
     expect(sampleParticlesFromRgba(new Uint8ClampedArray(0), 0, 0)).toEqual([]);
     expect(sampleParticlesFromRgba(new Uint8ClampedArray(16), 2, 2)).toEqual([]);
+  });
+
+  it("builds tapered lowercase-a trail and thin perimeter search wrap particles", () => {
+    const particles = buildSearchWrapParticles({
+      logoWidth: 900,
+      logoHeight: 243,
+      searchLeft: 10,
+      searchTop: 263,
+      searchWidth: 880,
+      searchHeight: 56
+    });
+    expect(particles).toHaveLength(SEARCH_TRAIL_PARTICLE_COUNT + SEARCH_WRAP_PARTICLE_COUNT);
+
+    // Trail begins near the lowercase "a" right-side stem and tapers down to thinner dots on search wrap.
+    const trailStart = particles[0];
+    const trailEnd = particles[SEARCH_TRAIL_PARTICLE_COUNT - 1];
+    expect(trailStart.nx).toBeCloseTo(0.6243, 1);
+    expect(trailStart.ny).toBeCloseTo(0.7188, 1);
+    expect(trailStart.size).toBeGreaterThan(trailEnd.size);
+
+    const wrapSample = particles[SEARCH_TRAIL_PARTICLE_COUNT + 50];
+    expect(wrapSample.size).toBeGreaterThanOrEqual(1.3);
+    expect(wrapSample.size).toBeLessThanOrEqual(2.6);
   });
 });

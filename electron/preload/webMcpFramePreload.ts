@@ -1,7 +1,7 @@
 import { ipcRenderer, webFrame } from "electron";
 
 // Minimal WebMCP subframe preload: exposes zero IPC channels or Node APIs;
-// synchronously installs `document.modelContext` / `navigator.modelContext` before frame scripts run.
+// synchronously installs `document.modelContext` / `navigator.modelContext` where permitted.
 try {
   const url = typeof location !== "undefined" ? location.href : "";
   if (url && !url.startsWith("vizzard://")) {

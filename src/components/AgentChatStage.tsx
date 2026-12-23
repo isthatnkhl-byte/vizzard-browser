@@ -40,6 +40,7 @@ import { AppMentionComposerPopup, applyAtMention, detectAtMention, useConnectedM
 import { EffortSelectPill, ModelPresetSelect } from "./AiModelControls";
 import { CompanionProfileModal } from "./CompanionProfileModal";
 import { CompanionSlot } from "./CompanionSlot";
+import { useVoiceConversation, VoiceMicButton, VoiceReplyToggle } from "./VoiceControls";
 import { COMPANION_PRESETS, type CompanionVariant } from "../three/companionModels";
 import {
   deriveCompanionActivity,
@@ -350,10 +351,13 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
     }
   }, [chat.messages.length, requests.length, isEmpty]);
 
-  const submitPrompt = (rawText?: string) => {
+  const submitPrompt = (rawText?: string, fromVoice = false) => {
     const clean = (rawText ?? draft).trim();
     const attached = attachments.length > 0 ? [...attachments] : undefined;
     if (!clean && !attached) return;
+    if (!fromVoice) {
+      voice.notifyTextSubmit();
+    }
     if (!rawText) setDraft("");
     if (isRunning && clean) {
       onSteer(clean);
@@ -370,6 +374,30 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
     onSend(clean ? `${modePrefix}${clean}` : "", targetTab?.id ?? null, attached);
     if (attached) clearAttachments();
   };
+
+  const handleVoiceTranscript = useCallback(
+    (text: string, shouldAutoSend: boolean) => {
+      const clean = text.trim();
+      if (!clean) return;
+      if (shouldAutoSend) {
+        submitPrompt(clean, true);
+        return;
+      }
+      setDraft((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean));
+      requestAnimationFrame(() => {
+        (isEmpty ? introTextareaRef : dockTextareaRef).current?.focus();
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [attachments, clearAttachments, isEmpty, isRunning, studioMode, targetTab?.id],
+  );
+
+  const voice = useVoiceConversation({
+    chat,
+    settings,
+    onUpdateSettings,
+    onTranscribedText: handleVoiceTranscript,
+  });
 
   const handleSaveVaultLogin = async (requestId: string) => {
     setSavablePrompts((prev) =>
@@ -610,6 +638,14 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                   }}
                 />
               )}
+              {voice.error && (
+                <div className="voice-error-banner" role="alert">
+                  <span>{voice.error}</span>
+                  <button type="button" onClick={voice.clearError} title="Dismiss">
+                    ×
+                  </button>
+                </div>
+              )}
               <textarea
                 ref={introTextareaRef}
                 className="studio-textarea"
@@ -688,6 +724,8 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                     })
                   }
                 />
+                <VoiceMicButton voice={voice} />
+                <VoiceReplyToggle voice={voice} />
               </div>
 
               <button
@@ -833,6 +871,14 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
               }}
             >
               <AttachmentBadgeList attachments={attachments} onRemove={removeAttachment} />
+              {voice.error && (
+                <div className="voice-error-banner" role="alert">
+                  <span>{voice.error}</span>
+                  <button type="button" onClick={voice.clearError} title="Dismiss">
+                    ×
+                  </button>
+                </div>
+              )}
 
               <div className="mention-composer-anchor">
                 {slashMatch && (
@@ -904,6 +950,8 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                     })
                   }
                 />
+                <VoiceMicButton voice={voice} compact />
+                <VoiceReplyToggle voice={voice} compact />
                 {webTabs.length > 0 && (
                   <span className="studio-dock-target">
                     Page: {(targetTab?.title || targetTab?.url || "None").slice(0, 28)}

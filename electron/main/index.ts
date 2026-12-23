@@ -32,6 +32,7 @@ import {
   type SitePermissionKind,
 } from "../../shared/types";
 import { createVizzardApplication, createDesktopShellState, type DesktopShellState } from "./composition";
+import { VizzardSpeechProvider } from "./providers/speechProvider";
 import { ingestAttachmentPaths } from "./agent/attachments";
 import { AdblockEngine, KNOWN_ADBLOCK_EXTENSIONS } from "./browser/adblockEngine";
 import { AppUpdater } from "./browser/appUpdater";
@@ -73,6 +74,7 @@ import {
   flushTouchedWorkspaceSessions,
   getIncognitoSession,
   getWorkspaceSession,
+  isProtectedIdentityHost,
 } from "./browser/sessionManager";
 import { SiteInfoPopoverController } from "./browser/siteInfoPopover";
 import {
@@ -119,6 +121,7 @@ import { fetchSearchSuggestions } from "./browser/urlUtils";
 import { IpcGatekeeper } from "./ipc/ipcGatekeeper";
 import { BrowserControlMcpServer } from "./mcp/browserControlServer";
 import { McpManager } from "./mcp/mcpManager";
+import { launchSystemBrowserOAuth } from "./mcp/systemBrowserOAuth";
 import { SmtcService } from "./smtc/smtcService";
 import { freeVizzardStorage, inspectVizzardDiskUsage } from "./storage/storageInspector";
 import { shouldUseStrictWebRtc } from "./network/leakGuard";
@@ -306,80 +309,18 @@ function createAppWindow(shellState: DesktopShellState): void {
   ipc.registerHandlers();
   let runtimeVault: import("./ports/vault").VaultPort | null = null;
   let isVpnActiveRef: () => boolean = () => false;
-  let activeAuthPopup: BrowserWindow | null = null;
+  const focusMainWindowAfterOAuth = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  };
   const openMcpAuthPopup = async (authUrl: string, signal?: AbortSignal): Promise<void> => {
-    let parsed: URL;
-    try {
-      parsed = new URL(authUrl);
-    } catch {
-      throw new Error("The MCP authorization server returned an invalid sign-in URL.");
-    }
-    const isLocal = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]";
-    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal)) {
-      throw new Error("The MCP sign-in URL must use HTTPS.");
-    }
-    if (activeAuthPopup && !activeAuthPopup.isDestroyed()) {
-      activeAuthPopup.close();
-      activeAuthPopup = null;
-    }
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      await shell.openExternal(authUrl);
-      return;
-    }
-    const popup = new BrowserWindow({
-      width: 540,
-      height: 740,
-      minWidth: 420,
-      minHeight: 540,
-      title: `Sign in — ${parsed.hostname} — Vizzard`,
-      parent: mainWindow,
-      autoHideMenuBar: true,
-      backgroundColor: "#111216",
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
+    await launchSystemBrowserOAuth(authUrl, {
+      openExternal: (url) => shell.openExternal(url),
+      signal,
     });
-    activeAuthPopup = popup;
-    const cleanup = () => {
-      signal?.removeEventListener("abort", onAbort);
-      if (activeAuthPopup === popup) activeAuthPopup = null;
-    };
-    const onAbort = () => {
-      cleanup();
-      if (!popup.isDestroyed()) popup.close();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    popup.webContents.setWindowOpenHandler(({ url: childUrl }) => {
-      try {
-        const u = new URL(childUrl);
-        if (u.protocol === "https:") {
-          void popup.loadURL(childUrl);
-        }
-      } catch {
-        // Ignore malformed popup targets
-      }
-      return { action: "deny" };
-    });
-    let callbackSeen = false;
-    popup.webContents.on("did-navigate", (_event, navUrl) => {
-      if (navUrl.startsWith("http://127.0.0.1:") && navUrl.includes("/oauth/callback")) {
-        callbackSeen = true;
-        setTimeout(() => {
-          if (!popup.isDestroyed()) popup.close();
-        }, 450);
-      }
-    });
-    popup.on("closed", () => {
-      cleanup();
-      if (!callbackSeen && !signal?.aborted) {
-        setTimeout(() => {
-          mcpManager?.cancelPendingOAuth();
-        }, 350);
-      }
-    });
-    await popup.loadURL(parsed.href);
   };
   const mcpManager = IS_INCOGNITO_PROCESS
     ? undefined
@@ -389,6 +330,7 @@ function createAppWindow(shellState: DesktopShellState): void {
           return runtimeVault;
         },
         openAuthorizationUrl: openMcpAuthPopup,
+        onOAuthCallbackCompleted: focusMainWindowAfterOAuth,
         onStateChanged: () => {
           void mcpManager?.listConnections()
             .then((connections) => ipc.publishState("mcp.connections", { connections, updatedAt: Date.now() }))
@@ -409,6 +351,8 @@ function createAppWindow(shellState: DesktopShellState): void {
   });
   runtimeVault = appRuntime.vault;
   const { store, vault, docStudioStore, userRequests } = appRuntime;
+  const speechProvider = new VizzardSpeechProvider(() => store.getSettings().ai);
+  appRuntime.registerTeardown("speech.dispose", () => speechProvider.dispose());
   const fileReaderRecentStore = new FileReaderRecentStore(app.getPath("userData"));
   let browserControlMcpServer: BrowserControlMcpServer | null = null;
   shellState.activeRuntimeShutdown = () => appRuntime.shutdown(5_000);
@@ -475,7 +419,7 @@ function createAppWindow(shellState: DesktopShellState): void {
           responseHeaders: {
             ...details.responseHeaders,
             "Content-Security-Policy": [
-              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; font-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self';",
+              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https: http:; font-src 'self' data:; connect-src 'self' blob: https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self';",
             ],
           },
         });
@@ -2213,10 +2157,6 @@ function createAppWindow(shellState: DesktopShellState): void {
     return await appRuntime.integrations.removeServer(payload.id);
   });
   ipc.handle("mcp:connections-cancel", () => {
-    if (activeAuthPopup && !activeAuthPopup.isDestroyed()) {
-      activeAuthPopup.close();
-      activeAuthPopup = null;
-    }
     const cancelled = appRuntime.integrations?.cancelPendingOAuth?.() ?? 0;
     return { cancelled };
   });
@@ -3727,10 +3667,12 @@ function createAppWindow(shellState: DesktopShellState): void {
     try {
       const topUrl = event.sender?.getURL?.() || "";
       const frameUrl = event.senderFrame?.url || topUrl;
-      event.returnValue =
-        topUrl.startsWith("vizzard://") || frameUrl.startsWith("vizzard://")
-          ? ""
-          : WEBMCP_PAGE_BRIDGE_SCRIPT;
+      const skip =
+        topUrl.startsWith("vizzard://") ||
+        frameUrl.startsWith("vizzard://") ||
+        isProtectedIdentityHost(topUrl) ||
+        isProtectedIdentityHost(frameUrl);
+      event.returnValue = skip ? "" : WEBMCP_PAGE_BRIDGE_SCRIPT;
     } catch {
       event.returnValue = "";
     }
@@ -5234,6 +5176,38 @@ function createAppWindow(shellState: DesktopShellState): void {
     tabPool.setCompanionFrames(p.variant, p.frames);
     return { ok: true };
   });
+  ipc.handle("speech:status", async () => {
+    return await speechProvider.getStatus();
+  });
+  ipc.handle("speech:transcribe", async (p) => {
+    const startedAt = Date.now();
+    const rawB64 = String(p.audioBase64 || "").trim();
+    if (!rawB64) {
+      throw new Error("Empty audio payload.");
+    }
+    const bytes = Buffer.from(rawB64, "base64");
+    const text = await speechProvider.transcribe(
+      { bytes, mimeType: p.mimeType || "audio/wav", name: p.fileName || "speech.wav" },
+      p.mimeType || "audio/wav",
+    );
+    return {
+      text,
+      engine: speechProvider.getLastEngines().sttEngine,
+      durationMs: Date.now() - startedAt,
+    };
+  });
+  ipc.handle("speech:synthesize", async (p) => {
+    const voiceCfg = store.getSettings().voice;
+    const out = await speechProvider.synthesize(p.text, {
+      voice: p.voice ?? voiceCfg?.voice ?? "auto",
+      rate: p.rate ?? voiceCfg?.rate ?? 1.0,
+    });
+    return {
+      audioBase64: out.bytes.toString("base64"),
+      mimeType: out.mimeType,
+      engine: out.engine ?? speechProvider.getLastEngines().ttsEngine,
+    };
+  });
   tabPool.setOverlayCallbacks({
     onTakeOver: (tabId) => {
       void (async () => {
@@ -5680,6 +5654,13 @@ function runMainProcess(): void {
     app.quit();
     return;
   }
+
+  // Strip Electron/Vizzard from global UA fallback before any session/worker initializes
+  const cleanFallbackUa = normalizeUserAgentHeader(app.userAgentFallback);
+  if (cleanFallbackUa) {
+    app.userAgentFallback = cleanFallbackUa;
+  }
+  app.commandLine.appendSwitch("disable-blink-features", "AutomationControlled");
 
   // ── Chromium flags ─────────────────────────────────────────────────────
   // Network / DNS Resiliency: Map Spotify web app and UI asset hosts to verified

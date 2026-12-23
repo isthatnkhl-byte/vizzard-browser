@@ -83,84 +83,257 @@ export function sampleParticlesFromRgba(
   return out;
 }
 
+export interface SearchWrapLayout {
+  logoWidth: number;
+  logoHeight: number;
+  searchLeft: number;
+  searchTop: number;
+  searchWidth: number;
+  searchHeight: number;
+  cornerRadius?: number;
+  trailStartNormX?: number;
+  trailStartNormY?: number;
+}
+
+export const SEARCH_TRAIL_PARTICLE_COUNT = 280;
+export const SEARCH_WRAP_PARTICLE_COUNT = 920;
+
+function detHash(seedA: number, seedB: number): number {
+  const h = Math.sin(seedA * 17.31 + seedB * 43.17) * 43758.5453;
+  return h - Math.floor(h);
+}
+
+/**
+ * Generate the tapered particle flourish descending from lowercase "a"'s right-side stem
+ * down into a slim, crisp particle perimeter wrapping the homepage search bar.
+ */
+export function buildSearchWrapParticles(layout: SearchWrapLayout): SampledParticle[] {
+  const {
+    logoWidth,
+    logoHeight,
+    searchLeft,
+    searchTop,
+    searchWidth,
+    searchHeight,
+    cornerRadius = 13,
+    trailStartNormX = 0.6243,
+    trailStartNormY = 0.7188
+  } = layout;
+  if (logoWidth < 40 || logoHeight < 20 || searchWidth < 40 || searchHeight < 20) {
+    return [];
+  }
+
+  const out: SampledParticle[] = [];
+  const ax = logoWidth * trailStartNormX;
+  const ay = logoHeight * trailStartNormY;
+  const sy = Math.max(ay + 12, searchTop);
+  const r = Math.min(cornerRadius, searchWidth * 0.25, searchHeight * 0.48);
+  const entryX = Math.min(
+    searchLeft + searchWidth - r - 12,
+    ax + Math.max(18, logoWidth * 0.028)
+  );
+
+  const cubic = (t: number, p0: number, p1: number, p2: number, p3: number): number => {
+    const u = 1 - t;
+    return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3;
+  };
+
+  for (let k = 0; k < SEARCH_TRAIL_PARTICLE_COUNT; k += 1) {
+    const t = k / Math.max(1, SEARCH_TRAIL_PARTICLE_COUNT - 1);
+    const bx = cubic(t, ax, ax - 5, ax + 4, entryX);
+    const by = cubic(t, ay, ay + (sy - ay) * 0.46, sy, sy);
+    // Thicker exiting lowercase "a", tapering smoothly into the thin perimeter line.
+    const spread = (1 - Math.pow(t, 0.55)) * 9.5 + 1.15;
+    const hA = detHash(k + 1, 1.9);
+    const hB = detHash(k + 1, 7.3);
+    const hC = detHash(k + 1, 13.7);
+    const ang = hA * Math.PI * 2;
+    const rad = Math.sqrt(hB) * spread;
+    const px = bx + Math.cos(ang) * rad;
+    const py = by + Math.sin(ang) * rad * 0.55;
+    const lumNorm =
+      hC < 0.18
+        ? 0.84 + 0.12 * hA
+        : (1 - t) * (0.42 + 0.24 * hC) + t * (0.34 + 0.24 * hC);
+    const size = Number(((1 - Math.pow(t, 0.65)) * 2.1 + 1.45 + hC * 0.7).toFixed(2));
+    const lumByte = Math.min(255, Math.round(lumNorm * 255));
+
+    out.push({
+      nx: px / logoWidth,
+      ny: py / logoHeight,
+      z: Number((0.72 + lumNorm * 0.24 + hB * 0.08).toFixed(3)),
+      r: lumByte,
+      g: lumByte,
+      b: lumByte,
+      lum: lumNorm,
+      size,
+      phase: hA * Math.PI * 2
+    });
+  }
+
+  const straightW = Math.max(0, searchWidth - 2 * r);
+  const straightH = Math.max(0, searchHeight - 2 * r);
+  const cornerLen = Math.PI * 0.5 * r;
+  const perim = Math.max(1, 2 * straightW + 2 * straightH + 4 * cornerLen);
+
+  const pointOnRect = (d: number): [number, number] => {
+    let rem = ((d % perim) + perim) % perim;
+    if (rem < straightW) return [searchLeft + r + rem, searchTop];
+    rem -= straightW;
+    if (rem < cornerLen) {
+      const a = -Math.PI / 2 + (rem / cornerLen) * (Math.PI / 2);
+      return [searchLeft + searchWidth - r + Math.cos(a) * r, searchTop + r + Math.sin(a) * r];
+    }
+    rem -= cornerLen;
+    if (rem < straightH) return [searchLeft + searchWidth, searchTop + r + rem];
+    rem -= straightH;
+    if (rem < cornerLen) {
+      const a = (rem / cornerLen) * (Math.PI / 2);
+      return [
+        searchLeft + searchWidth - r + Math.cos(a) * r,
+        searchTop + searchHeight - r + Math.sin(a) * r
+      ];
+    }
+    rem -= cornerLen;
+    if (rem < straightW) return [searchLeft + searchWidth - r - rem, searchTop + searchHeight];
+    rem -= straightW;
+    if (rem < cornerLen) {
+      const a = Math.PI / 2 + (rem / cornerLen) * (Math.PI / 2);
+      return [searchLeft + r + Math.cos(a) * r, searchTop + searchHeight - r + Math.sin(a) * r];
+    }
+    rem -= cornerLen;
+    if (rem < straightH) return [searchLeft, searchTop + searchHeight - r - rem];
+    rem -= straightH;
+    const a = Math.PI + (rem / cornerLen) * (Math.PI / 2);
+    return [searchLeft + r + Math.cos(a) * r, searchTop + r + Math.sin(a) * r];
+  };
+
+  for (let k = 0; k < SEARCH_WRAP_PARTICLE_COUNT; k += 1) {
+    const dist = (k / SEARCH_WRAP_PARTICLE_COUNT) * perim;
+    const [rx, ry] = pointOnRect(dist);
+    const hA = detHash(k + 501, 4.1);
+    const hB = detHash(k + 501, 9.7);
+    const jitter = (hA - 0.5) * 2.1;
+    const px = rx + Math.cos(hB * Math.PI * 2) * jitter;
+    const py = ry + Math.sin(hB * Math.PI * 2) * jitter;
+    const lumNorm = hB < 0.18 ? 0.84 + 0.12 * hA : 0.36 + 0.26 * hA;
+    const size = Number((1.4 + hA * 1.05).toFixed(2));
+    const lumByte = Math.min(255, Math.round(lumNorm * 255));
+
+    out.push({
+      nx: px / logoWidth,
+      ny: py / logoHeight,
+      z: Number((0.81 + lumNorm * 0.1).toFixed(3)),
+      r: lumByte,
+      g: lumByte,
+      b: lumByte,
+      lum: lumNorm,
+      size,
+      phase: hA * Math.PI * 2
+    });
+  }
+
+  return out;
+}
+
 const VERTEX_SHADER = `
   attribute float aSize;
   attribute float aEnergy;
+  attribute float aPhase;
+  attribute float aNormX;
   attribute vec3 aColor;
   uniform float uPixelRatio;
   uniform float uCamDist;
   varying vec3 vColor;
   varying float vEnergy;
+  varying float vPhase;
+  varying float vNormX;
 
   void main() {
     vColor = aColor;
     vEnergy = aEnergy;
+    vPhase = aPhase;
+    vNormX = aNormX;
     vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
     float perspective = uCamDist / max(90.0, -mvPosition.z);
-    gl_PointSize = clamp(aSize * uPixelRatio * perspective * (0.98 + aEnergy * 0.48), 1.4, 24.0);
+    gl_PointSize = clamp(aSize * uPixelRatio * perspective * (0.94 + aEnergy * 0.32), 1.3, 18.0);
     gl_Position = projectionMatrix * mvPosition;
   }
 `;
 
 const FRAGMENT_SHADER = `
   uniform vec3 uAccentColor;
+  uniform vec3 uSecondaryColor;
   uniform float uIsLight;
   varying vec3 vColor;
   varying float vEnergy;
+  varying float vPhase;
+  varying float vNormX;
 
   void main() {
     vec2 uv = gl_PointCoord - vec2(0.5);
     float d = length(uv);
     if (d > 0.5) discard;
 
-    float core = smoothstep(0.48, 0.12, d);
-    float hotCenter = smoothstep(0.26, 0.0, d);
+    // Sharp discrete circular dots without additive washout between white & theme colors.
+    float dotMask = smoothstep(0.50, 0.30, d);
     float luma = clamp(dot(vColor, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
-    float midRamp = smoothstep(0.12, 0.74, luma);
-    float whiteHot = pow(smoothstep(0.56, 0.96, luma), 1.3);
+    float bodyRamp = smoothstep(0.10, 0.72, luma);
+    float isWhiteOutliner = smoothstep(0.75, 0.82, luma);
 
     if (uIsLight > 0.5) {
-      vec3 deepInk = mix(uAccentColor * 0.55, uAccentColor * 0.2, midRamp);
-      vec3 edgeAccent = uAccentColor * 1.15;
-      vec3 dotCol = mix(edgeAccent, deepInk, clamp(0.45 + 0.55 * midRamp, 0.0, 1.0));
-      vec3 glint = mix(dotCol, uAccentColor * 1.3 + vec3(0.18), hotCenter * (0.25 + vEnergy * 0.4));
-      float alpha = clamp((core * 0.9 + hotCenter * 0.35) * (0.88 + vEnergy * 0.14), 0.0, 1.0);
-      gl_FragColor = vec4(glint, alpha);
+      vec3 deepAccent = uAccentColor * (0.48 + 0.44 * bodyRamp);
+      vec3 inkHighlight = mix(uAccentColor * 0.22, vec3(0.06, 0.09, 0.14), 0.72);
+      vec3 finalCol = mix(deepAccent, inkHighlight, isWhiteOutliner);
+      float hoverLift = vEnergy * 0.16 * (1.0 - isWhiteOutliner);
+      finalCol = mix(finalCol, uAccentColor * 1.15, hoverLift);
+      float alpha = clamp(dotMask * mix(0.84 + 0.14 * bodyRamp, 0.96, isWhiteOutliner), 0.0, 1.0);
+      gl_FragColor = vec4(finalCol, alpha);
     } else {
-      vec3 shadowTint = uAccentColor * (0.26 + 0.92 * midRamp);
-      vec3 vividMid = max(shadowTint, uAccentColor * (0.85 + 0.5 * midRamp));
-      vec3 peakWhite = mix(uAccentColor, vec3(1.0, 1.0, 1.0), 0.9);
-      float highlightMix = clamp(whiteHot * 0.88 + hotCenter * (0.34 + vEnergy * 0.42), 0.0, 1.0);
-      vec3 finalColor = mix(vividMid, peakWhite, highlightMix);
-      float alpha = (core * 0.86 + hotCenter * 0.52) * (0.84 + 0.2 * midRamp + vEnergy * 0.24);
-      gl_FragColor = vec4(finalColor * alpha, alpha);
+      // Pure saturated theme accent dots (no secondary-hue bleed or milky white centers)
+      // strictly separated from crisp pure white outliner/highlight dots.
+      vec3 pureTheme = uAccentColor * (0.64 + 0.48 * bodyRamp);
+      pureTheme += uAccentColor * (vEnergy * 0.18);
+      vec3 finalCol = mix(pureTheme, vec3(1.0, 1.0, 1.0), isWhiteOutliner);
+      float alpha = clamp(
+        dotMask * mix(0.74 + 0.24 * bodyRamp + vEnergy * 0.12, 0.98, isWhiteOutliner),
+        0.0,
+        1.0
+      );
+      gl_FragColor = vec4(finalCol, alpha);
     }
   }
 `;
 
 const FIELD_FOV_DEG = 38;
 const BLEED_X = 140;
-const BLEED_Y = 100;
+const BASE_BLEED_Y = 100;
 
 export const ParticleWordmark: React.FC<{
   src: string;
   alt?: string;
   accentHex?: string;
+  secondaryHex?: string;
   theme?: "dark" | "light";
+  wrapTargetRef?: React.RefObject<HTMLDivElement | null>;
 }> = ({
   src,
-  alt = "Browzzer",
+  alt = "Vizzard",
   accentHex = "#10b981",
-  theme = "dark"
+  secondaryHex = "#38bdf8",
+  theme = "dark",
+  wrapTargetRef
 }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const materialRef = useRef<THREE.ShaderMaterial | null>(null);
   const accentRef = useRef(accentHex);
+  const secondaryRef = useRef(secondaryHex);
   const themeRef = useRef(theme);
   const [webglReady, setWebglReady] = useState(false);
 
   accentRef.current = accentHex;
+  secondaryRef.current = secondaryHex;
   themeRef.current = theme;
 
   useEffect(() => {
@@ -171,14 +344,18 @@ export const ParticleWordmark: React.FC<{
     } catch {
       // Keep existing uniform on malformed color
     }
+    try {
+      (mat.uniforms.uSecondaryColor.value as THREE.Color).set(secondaryHex);
+    } catch {
+      // Keep existing uniform on malformed color
+    }
     const isLight = theme === "light";
     mat.uniforms.uIsLight.value = isLight ? 1 : 0;
-    const targetBlending = isLight ? THREE.NormalBlending : THREE.AdditiveBlending;
-    if (mat.blending !== targetBlending) {
-      mat.blending = targetBlending;
+    if (mat.blending !== THREE.NormalBlending) {
+      mat.blending = THREE.NormalBlending;
       mat.needsUpdate = true;
     }
-  }, [accentHex, theme]);
+  }, [accentHex, secondaryHex, theme]);
 
   useEffect(() => {
     const wrap = wrapRef.current;
@@ -195,12 +372,16 @@ export const ParticleWordmark: React.FC<{
     let material: THREE.ShaderMaterial | null = null;
     let resizeObserver: ResizeObserver | null = null;
 
+    let wordmarkCount = 0;
     let count = 0;
     let boxW = Math.max(320, wrap.clientWidth || 680);
     let boxH = Math.max(100, wrap.clientHeight || 200);
+    let bleedY = BASE_BLEED_Y;
+    let wrapExtendBottom = 0;
     let canvasW = boxW + BLEED_X * 2;
-    let canvasH = boxH + BLEED_Y * 2;
+    let canvasH = boxH + bleedY * 2;
     let camDist = (canvasH * 0.5) / Math.tan(THREE.MathUtils.degToRad(FIELD_FOV_DEG * 0.5));
+    let normXAttr: THREE.BufferAttribute | null = null;
 
     // Typed physics arrays populated after decoding the wordmark PNG.
     let homeX = new Float32Array(0);
@@ -265,12 +446,38 @@ export const ParticleWordmark: React.FC<{
     const cloudGroup = new THREE.Group();
     scene.add(cloudGroup);
 
-    const recomputeHomePositions = () => {
+    const recomputeHomePositions = (logoRect?: DOMRect) => {
       if (count === 0) return;
+      const lr = logoRect ?? wrap.getBoundingClientRect();
+      const targetEl = wrapTargetRef?.current;
+      if (count > wordmarkCount && targetEl && lr.width >= 40 && lr.height >= 20) {
+        const sr = targetEl.getBoundingClientRect();
+        if (sr.width >= 40 && sr.height >= 20) {
+          const wrapParticles = buildSearchWrapParticles({
+            logoWidth: lr.width,
+            logoHeight: lr.height,
+            searchLeft: sr.left - lr.left,
+            searchTop: sr.top - lr.top,
+            searchWidth: sr.width,
+            searchHeight: sr.height
+          });
+          const limit = Math.min(wrapParticles.length, count - wordmarkCount);
+          for (let k = 0; k < limit; k += 1) {
+            const idx = wordmarkCount + k;
+            normX[idx] = wrapParticles[k].nx;
+            normY[idx] = wrapParticles[k].ny;
+          }
+          if (normXAttr) {
+            normXAttr.needsUpdate = true;
+          }
+        }
+      }
+
       for (let i = 0; i < count; i += 1) {
+        const isWrap = i >= wordmarkCount;
         const hx = (normX[i] - 0.5) * boxW;
         const hy = (0.5 - normY[i]) * boxH;
-        const hz = (zDepthArr[i] - 0.85) * 64;
+        const hz = (zDepthArr[i] - 0.85) * (isWrap ? 18 : 64);
         homeX[i] = hx;
         homeY[i] = hy;
         homeZ[i] = hz;
@@ -282,8 +489,23 @@ export const ParticleWordmark: React.FC<{
       if (rect.width < 40 || rect.height < 20) return;
       boxW = rect.width;
       boxH = rect.height;
+
+      let neededBleedY = BASE_BLEED_Y;
+      wrapExtendBottom = 0;
+      const targetEl = wrapTargetRef?.current;
+      if (targetEl) {
+        const sr = targetEl.getBoundingClientRect();
+        if (sr.width >= 40 && sr.height >= 20) {
+          wrapExtendBottom = Math.max(0, Math.ceil(sr.bottom - rect.bottom));
+          neededBleedY = Math.max(BASE_BLEED_Y, wrapExtendBottom + 56);
+        }
+      }
+      bleedY = neededBleedY;
+      host.style.top = `-${bleedY}px`;
+      host.style.height = `${boxH + bleedY * 2}px`;
+
       canvasW = boxW + BLEED_X * 2;
-      canvasH = boxH + BLEED_Y * 2;
+      canvasH = boxH + bleedY * 2;
       camDist = (canvasH * 0.5) / Math.tan(THREE.MathUtils.degToRad(FIELD_FOV_DEG * 0.5));
 
       camera.aspect = canvasW / canvasH;
@@ -293,7 +515,7 @@ export const ParticleWordmark: React.FC<{
       if (material) {
         material.uniforms.uCamDist.value = camDist;
       }
-      recomputeHomePositions();
+      recomputeHomePositions(rect);
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -305,7 +527,9 @@ export const ParticleWordmark: React.FC<{
       const wy = -(e.clientY - cy);
 
       const insideField =
-        Math.abs(wx) <= rect.width * 0.66 && Math.abs(wy) <= rect.height * 0.92;
+        Math.abs(wx) <= rect.width * 0.66 &&
+        wy <= rect.height * 0.92 &&
+        wy >= -(rect.height * 0.92 + wrapExtendBottom);
 
       if (insideField) {
         const dx = pointer.active ? wx - pointer.x : 0;
@@ -339,7 +563,11 @@ export const ParticleWordmark: React.FC<{
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(syncMetrics);
       resizeObserver.observe(wrap);
+      if (wrapTargetRef?.current) {
+        resizeObserver.observe(wrapTargetRef.current);
+      }
     }
+    window.addEventListener("resize", syncMetrics, { passive: true });
 
     const img = new Image();
     img.crossOrigin = "anonymous";
@@ -357,9 +585,70 @@ export const ParticleWordmark: React.FC<{
 
       octx.drawImage(img, 0, 0, sampleW, sampleH);
       const imageData = octx.getImageData(0, 0, sampleW, sampleH);
-      const sampled = sampleParticlesFromRgba(imageData.data, sampleW, sampleH, 7800);
-      if (sampled.length === 0) return;
+      const pix = imageData.data;
+      const wordmarkSampled = sampleParticlesFromRgba(pix, sampleW, sampleH, 6800);
+      if (wordmarkSampled.length === 0) return;
 
+      // Keep outer silhouette / perimeter dust strictly pure theme-colored (no white edge bleed),
+      // leaving crisp white highlight particles exclusively on the inner letterform contour.
+      const isOpaqueAt = (px: number, py: number): boolean =>
+        px >= 0 &&
+        px < sampleW &&
+        py >= 0 &&
+        py < sampleH &&
+        pix[(py * sampleW + px) * 4 + 3] > 120;
+
+      for (let i = 0; i < wordmarkSampled.length; i += 1) {
+        const p = wordmarkSampled[i];
+        const px = Math.round(p.nx * sampleW);
+        const py = Math.round(p.ny * sampleH);
+        const innerCore =
+          isOpaqueAt(px - 2, py) &&
+          isOpaqueAt(px + 2, py) &&
+          isOpaqueAt(px, py - 2) &&
+          isOpaqueAt(px, py + 2);
+        const randA = detHash(i + 1, px * 0.73 + 1.1);
+        const randB = detHash(i + 1, py * 1.17 + 3.7);
+        const randC = detHash(i + 1, px * 0.41 + py * 0.93);
+
+        // Break stride scanline grid and softly feather outer edges like the original Browzzer wordmark.
+        const spreadPx = innerCore ? 2.4 : 4.2;
+        p.nx = (px + (randA - 0.5) * spreadPx) / sampleW;
+        p.ny = (py + (randB - 0.5) * spreadPx * 0.85) / sampleH;
+
+        const isWhite = innerCore && randC < 0.3;
+        const lumNorm = isWhite
+          ? 0.85 + 0.14 * randA
+          : innerCore
+            ? 0.34 + 0.3 * randB
+            : 0.24 + 0.28 * randB;
+        const lumByte = Math.round(lumNorm * 255);
+        p.r = lumByte;
+        p.g = lumByte;
+        p.b = lumByte;
+        p.lum = lumNorm;
+        p.size = Number((isWhite ? 2.2 + 1.5 * randB : 1.7 + 1.7 * randB).toFixed(2));
+      }
+
+      wordmarkCount = wordmarkSampled.length;
+      let extraSampled: SampledParticle[] = [];
+      const targetEl = wrapTargetRef?.current;
+      if (targetEl) {
+        const lr = wrap.getBoundingClientRect();
+        const sr = targetEl.getBoundingClientRect();
+        if (lr.width >= 40 && lr.height >= 20 && sr.width >= 40 && sr.height >= 20) {
+          extraSampled = buildSearchWrapParticles({
+            logoWidth: lr.width,
+            logoHeight: lr.height,
+            searchLeft: sr.left - lr.left,
+            searchTop: sr.top - lr.top,
+            searchWidth: sr.width,
+            searchHeight: sr.height
+          });
+        }
+      }
+
+      const sampled = wordmarkSampled.concat(extraSampled);
       count = sampled.length;
       homeX = new Float32Array(count);
       homeY = new Float32Array(count);
@@ -381,6 +670,7 @@ export const ParticleWordmark: React.FC<{
 
       for (let i = 0; i < count; i += 1) {
         const p = sampled[i];
+        const isWrap = i >= wordmarkCount;
         normX[i] = p.nx;
         normY[i] = p.ny;
         zDepthArr[i] = p.z;
@@ -393,16 +683,16 @@ export const ParticleWordmark: React.FC<{
 
         const hx = (p.nx - 0.5) * boxW;
         const hy = (0.5 - p.ny) * boxH;
-        const hz = (p.z - 0.85) * 64;
+        const hz = (p.z - 0.85) * (isWrap ? 18 : 64);
 
         homeX[i] = hx;
         homeY[i] = hy;
         homeZ[i] = hz;
 
         // Subtle entrance coalesce from diffused 3D cloud into razor-sharp typography.
-        posArr[i * 3] = hx + Math.cos(p.phase) * 18;
-        posArr[i * 3 + 1] = hy + Math.sin(p.phase) * 14;
-        posArr[i * 3 + 2] = hz + (p.z - 0.9) * 52;
+        posArr[i * 3] = hx + Math.cos(p.phase) * (isWrap ? 10 : 18);
+        posArr[i * 3 + 1] = hy + Math.sin(p.phase) * (isWrap ? 8 : 14);
+        posArr[i * 3 + 2] = hz + (p.z - 0.9) * (isWrap ? 22 : 52);
       }
 
       geometry = new THREE.BufferGeometry();
@@ -410,17 +700,27 @@ export const ParticleWordmark: React.FC<{
       posAttr.setUsage(THREE.DynamicDrawUsage);
       const energyAttr = new THREE.BufferAttribute(energyArr, 1);
       energyAttr.setUsage(THREE.DynamicDrawUsage);
+      normXAttr = new THREE.BufferAttribute(normX, 1);
+      normXAttr.setUsage(THREE.DynamicDrawUsage);
 
       geometry.setAttribute("position", posAttr);
       geometry.setAttribute("aColor", new THREE.BufferAttribute(colors, 3));
       geometry.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
       geometry.setAttribute("aEnergy", energyAttr);
+      geometry.setAttribute("aPhase", new THREE.BufferAttribute(phaseArr, 1));
+      geometry.setAttribute("aNormX", normXAttr);
 
       const initialAccent = new THREE.Color("#10b981");
       try {
         initialAccent.set(accentRef.current);
       } catch {
         // Fallback to emerald
+      }
+      const initialSecondary = new THREE.Color("#38bdf8");
+      try {
+        initialSecondary.set(secondaryRef.current);
+      } catch {
+        // Fallback to cyan
       }
       const isLightInit = themeRef.current === "light";
 
@@ -429,13 +729,14 @@ export const ParticleWordmark: React.FC<{
           uPixelRatio: { value: dpr },
           uCamDist: { value: camDist },
           uAccentColor: { value: initialAccent },
+          uSecondaryColor: { value: initialSecondary },
           uIsLight: { value: isLightInit ? 1 : 0 }
         },
         vertexShader: VERTEX_SHADER,
         fragmentShader: FRAGMENT_SHADER,
         transparent: true,
         depthWrite: false,
-        blending: isLightInit ? THREE.NormalBlending : THREE.AdditiveBlending
+        blending: THREE.NormalBlending
       });
       materialRef.current = material;
 
@@ -453,9 +754,9 @@ export const ParticleWordmark: React.FC<{
         t += 0.016;
         pointer.speed *= 0.85;
 
-        // Gentle 3D depth parallax tilt toward pointer across the logo stage.
-        const targetRotY = pointer.ndcX * 0.095;
-        const targetRotX = -pointer.ndcY * 0.068;
+        // Gentle 3D depth parallax tilt toward pointer across the hero lockup.
+        const targetRotY = pointer.ndcX * (count > wordmarkCount ? 0.042 : 0.085);
+        const targetRotX = -pointer.ndcY * (count > wordmarkCount ? 0.03 : 0.06);
         cloudGroup.rotation.y += (targetRotY - cloudGroup.rotation.y) * 0.07;
         cloudGroup.rotation.x += (targetRotX - cloudGroup.rotation.x) * 0.07;
 
@@ -480,11 +781,13 @@ export const ParticleWordmark: React.FC<{
           let vy = velY[i];
           let vz = velZ[i];
 
-          // Subtle continuous internal circulation and depth wave keeping typography sharp.
+          // Subtle continuous internal circulation and depth wave keeping typography & wrap sharp.
+          const isWrap = i >= wordmarkCount;
+          const idleScale = isWrap ? 0.24 : 1;
           const wave = Math.sin(t * 1.35 - flowPhase);
-          const orbitX = Math.cos(t * 1.1 + phase) * 0.85 + Math.cos(t * 0.8 - flowPhase) * 0.4;
-          const orbitY = Math.sin(t * 1.0 + phase * 1.1) * 0.72 + wave * 0.55;
-          const orbitZ = Math.sin(t * 1.25 + phase * 0.9 - flowPhase * 0.6) * 6.5;
+          const orbitX = (Math.cos(t * 1.1 + phase) * 0.85 + Math.cos(t * 0.8 - flowPhase) * 0.4) * idleScale;
+          const orbitY = (Math.sin(t * 1.0 + phase * 1.1) * 0.72 + wave * 0.55) * idleScale;
+          const orbitZ = Math.sin(t * 1.25 + phase * 0.9 - flowPhase * 0.6) * (isWrap ? 1.8 : 6.5);
 
           const idleX = orbitX * depth;
           const idleY = orbitY * depth;
@@ -574,6 +877,7 @@ export const ParticleWordmark: React.FC<{
       if (!document.hidden) {
         rafId = window.requestAnimationFrame(animate);
       }
+      window.requestAnimationFrame(() => syncMetrics());
     };
 
     img.onload = initParticlesFromImage;
@@ -594,6 +898,7 @@ export const ParticleWordmark: React.FC<{
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerleave", onPointerLeave);
       window.removeEventListener("blur", onPointerLeave);
+      window.removeEventListener("resize", syncMetrics);
       resizeObserver?.disconnect();
       materialRef.current = null;
       geometry?.dispose();

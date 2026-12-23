@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webFrame } from "electron";
+import { ipcRenderer, webFrame } from "electron";
 
 // 0. Per-session Anti-Fingerprinting Shield & W3C WebMCP bridge injected synchronously into Main World before page scripts parse.
 try {
@@ -18,11 +18,6 @@ try {
 } catch {
   // Ignore if main handler is unavailable
 }
-
-// Web-tab preload: intentionally exposes zero main-process privileges or raw IPC.
-contextBridge.exposeInMainWorld("__vizzardWebTab", {
-  isManagedWebTab: true,
-});
 
 // Notify main process when user clicks/taps inside any frame of a managed web tab
 // so floating chrome popovers/notches collapse cleanly without needing blur transitions.

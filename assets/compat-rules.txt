@@ -52,6 +52,15 @@
 /pixel.gif$image
 ! Safe Audio/Video Streaming, Media CDN & OAuth / Payment Exemptions
 @@||accounts.google.com^
+@@||accounts.youtube.com^
+@@||myaccount.google.com^
+@@||apis.google.com^
+@@||ssl.gstatic.com^
+@@||www.gstatic.com^
+@@||waa-pa.clients6.google.com^
+@@||jnn-pa.googleapis.com^
+@@||csp.withgoogle.com^
+@@||ogs.google.com^
 @@||challenges.cloudflare.com^
 @@||js.stripe.com^
 @@||checkout.stripe.com^

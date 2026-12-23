@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
+import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const { configureHostResolverMock } = vi.hoisted(() => ({
@@ -25,7 +26,12 @@ import { attachPopupWindowHandlers } from "../electron/main/browser/popupHelper"
 import {
   applyGlobalDohConfig,
   applyWorkspaceProxy,
+  buildChromeUserAgentDataShimScript,
   ensureSessionHooks,
+  GOOGLE_AUTH_USER_AGENT,
+  isGoogleAuthSignInUrl,
+  isProtectedIdentityHost,
+  normalizeClientHintsHeader,
   resolveDohHostResolverConfig,
 } from "../electron/main/browser/sessionManager";
 import {
@@ -426,5 +432,125 @@ describe("Phase 1 Deep Audit: Kill Switch, Leak Guards, WebRTC & Session Boundar
     expect(hookResult.requestHeaders?.["Accept-Language"]).toBe("en-US,en;q=0.9");
     expect(hookResult.requestHeaders?.Referer).toBe("https://docs.sensitive.org/");
     expect(hookResult.requestHeaders?.["Sec-GPC"]).toBe("1");
+  });
+
+  it("normalizes Sec-CH-UA client hints, navigator.userAgentData shim, and identity-provider protections", async () => {
+    expect(
+      normalizeClientHintsHeader(
+        "sec-ch-ua",
+        '"Not:A-Brand";v="8", "Chromium";v="156"',
+        "156.0.8078.129",
+      ),
+    ).toBe('"Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156"');
+
+    expect(
+      normalizeClientHintsHeader(
+        "sec-ch-ua-full-version-list",
+        '"Not:A-Brand";v="8.0.0.0", "Chromium";v="156.0.8078.129"',
+        "156.0.8078.129",
+      ),
+    ).toBe('"Not:A-Brand";v="8.0.0.0", "Chromium";v="156.0.8078.129", "Google Chrome";v="156.0.8078.129"');
+
+    expect(
+      normalizeClientHintsHeader(
+        "sec-ch-ua",
+        '"Chromium";v="134", "Electron";v="35", "Vizzard";v="1.5.4"',
+        "134.0.0.0",
+      ),
+    ).toBe('"Chromium";v="134", "Google Chrome";v="134"');
+
+    expect(isProtectedIdentityHost("https://accounts.google.com/v3/signin/identifier")).toBe(true);
+    expect(isProtectedIdentityHost("https://myaccount.google.com/")).toBe(true);
+    expect(isProtectedIdentityHost("https://example.com/")).toBe(false);
+
+    class FakeNavigatorUAData {
+      get brands() {
+        return [
+          { brand: "Not:A-Brand", version: "8" },
+          { brand: "Chromium", version: "156" },
+        ];
+      }
+      toJSON() {
+        return { brands: this.brands, mobile: false, platform: "Windows" };
+      }
+      async getHighEntropyValues() {
+        return {
+          brands: this.brands,
+          fullVersionList: [
+            { brand: "Not:A-Brand", version: "8.0.0.0" },
+            { brand: "Chromium", version: "156.0.8078.129" },
+          ],
+          uaFullVersion: "156.0.8078.129",
+        };
+      }
+    }
+    const fakeUad = new FakeNavigatorUAData();
+    const sandbox: Record<string, unknown> = {
+      NavigatorUAData: FakeNavigatorUAData,
+      navigator: {
+        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/156.0.8078.129 Safari/537.36",
+        userAgentData: fakeUad,
+      },
+    };
+    sandbox.window = sandbox;
+    vm.runInNewContext(buildChromeUserAgentDataShimScript("156.0.8078.129"), sandbox);
+
+    expect(fakeUad.brands.some((b) => b.brand === "Google Chrome" && b.version === "156")).toBe(true);
+    expect(fakeUad.toJSON().brands.some((b) => b.brand === "Google Chrome")).toBe(true);
+    const hi = await fakeUad.getHighEntropyValues();
+    expect(
+      hi.fullVersionList.some((b) => b.brand === "Google Chrome" && b.version === "156.0.8078.129"),
+    ).toBe(true);
+
+    const dir = makeTempDir();
+    const adblock = new AdblockEngine({
+      enabled: true,
+      initialBlockedTotal: 0,
+      exceptedSites: [],
+      dataDir: dir,
+      deferHeavyLoad: true,
+      onChanged: vi.fn(),
+    });
+    const ses = makeFakeSession();
+    ensureSessionHooks(ses as unknown as Session, {
+      adblock,
+      uiShellWcId: 1,
+      normalizeUserAgent: (ua) => ua.replace(/\s*Electron\/[\d.]+/gi, "").trim(),
+      getVpnMode: () => "off",
+      onDownload: vi.fn(),
+    });
+
+    const chResult = ses.fireBeforeSendHeaders({
+      url: "https://example.com/app",
+      requestHeaders: {
+        "User-Agent": "Mozilla/5.0 Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36",
+        "Sec-CH-UA": '"Not:A-Brand";v="8", "Chromium";v="156"',
+        "Sec-CH-UA-Full-Version-List": '"Not:A-Brand";v="8.0.0.0", "Chromium";v="156.0.8078.129"',
+      },
+    }) as { requestHeaders?: Record<string, string> };
+
+    expect(chResult.requestHeaders?.["User-Agent"]).toBe(
+      "Mozilla/5.0 Chrome/156.0.8078.129 Safari/537.36",
+    );
+    expect(chResult.requestHeaders?.["Sec-CH-UA"]).toContain('"Google Chrome";v="156"');
+    expect(chResult.requestHeaders?.["Sec-CH-UA-Full-Version-List"]).toContain(
+      '"Google Chrome";v="156.0.8078.129"',
+    );
+
+    // Google Sign-In uses Firefox-compat User-Agent and strips sec-ch-ua headers cleanly
+    expect(isGoogleAuthSignInUrl("https://accounts.google.com/v3/signin/identifier")).toBe(true);
+    expect(isGoogleAuthSignInUrl("https://example.com/")).toBe(false);
+    const googleAuthHeaders = ses.fireBeforeSendHeaders({
+      url: "https://accounts.google.com/v3/signin/identifier",
+      requestHeaders: {
+        "User-Agent": "Mozilla/5.0 Chrome/156.0.8078.129 Safari/537.36",
+        "Sec-CH-UA": '"Chromium";v="156"',
+        "Sec-CH-UA-Platform": '"Windows"',
+      },
+    }) as { requestHeaders?: Record<string, string> };
+
+    expect(googleAuthHeaders.requestHeaders?.["User-Agent"]).toBe(GOOGLE_AUTH_USER_AGENT);
+    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA"]).toBeUndefined();
+    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA-Platform"]).toBeUndefined();
   });
 });

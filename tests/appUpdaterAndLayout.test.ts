@@ -167,24 +167,33 @@ describe("In-App GitHub Updater & Top/Left Tab Layout", () => {
     );
   });
 
-  it("renders floating top notch chrome and left-middle bookmark strips by default", () => {
+  it("renders inline glowing search nav, edge-rounded tab viewport, tools notch, and left-middle bookmark strips", () => {
     const appSource = fs.readFileSync(path.resolve("src/App.tsx"), "utf8");
+    const cssSource = fs.readFileSync(path.resolve("src/styles/app.css"), "utf8");
+    const tabManagerSource = fs.readFileSync(
+      path.resolve("electron/main/browser/tabManager.ts"),
+      "utf8",
+    );
     const appStoreSource = fs.readFileSync(path.resolve("electron/main/storage/appStore.ts"), "utf8");
     const overlaySource = fs.readFileSync(
       path.resolve("electron/main/browser/topNotchOverlays.ts"),
       "utf8",
     );
 
-    expect(appSource).toContain("omnibox-notch-pill");
-    expect(appSource).toContain("omnibox-notch-handle");
+    expect(appSource).not.toContain("omnibox-notch-pill");
+    expect(appSource).not.toContain("omnibox-notch-pulse-left");
+    expect(appSource).toContain("omnibox-orbit-ring");
+    expect(appSource).toContain("omnibox-wrap");
+    expect(appSource).toContain("omnibox-tab-hint");
+    expect(cssSource).toContain("@keyframes omniboxNeonOrbit");
+    expect(cssSource).toMatch(/\.viewport-pane\s*\{[^}]*border-radius:\s*14px/);
+    expect(tabManagerSource).toContain("setBorderRadius");
     expect(appSource).toContain('data-notch-trigger="true"');
     expect(appSource).toContain("tools-notch-pill");
     expect(appSource).toContain("rail-bookmarks-strip");
     expect(appSource).toContain("ws-bookmarks-section");
     expect(appSource).not.toContain('className="bookmarks-bar"');
-    expect(appSource).not.toContain("omnibox-notch-text");
     expect(appStoreSource).toMatch(/showBookmarksBar:\s*true/);
-    expect(overlaySource).toContain("OmniboxNotchController");
     expect(overlaySource).toContain("ToolsNotchController");
     expect(overlaySource).toContain("getCursorScreenPoint");
     expect(appSource.replace(/\r\n/g, "\n")).toContain(

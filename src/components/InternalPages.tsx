@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   buildCombinedSuggestions,
   type SearchSuggestionItem,
@@ -26,6 +26,8 @@ import {
   type ImportResult,
   type InstalledWebApp,
   type ProfileStateSnapshot,
+  type SpeechReplyMode,
+  type SpeechStatusResult,
   type TabSnapshot,
   type UpdateState,
   type UserRequestAnswer,
@@ -62,7 +64,7 @@ import {
   IconUser,
   SiteLogo,
 } from "./Icons";
-import browzzerWordmark from "../assets/browzzer-wordmark.png";
+import vizzardWordmark from "../assets/vizzard-wordmark.png";
 import { AgentChatStage } from "./AgentChatStage";
 import { DocumentStudio } from "./DocumentStudio";
 import { FileReaderPreviewer } from "./FileReaderPreviewer";
@@ -349,13 +351,18 @@ export function resolveHubSectionForTab(
   return initial;
 }
 
-const ACCENTS: Array<{ id: BrowserSettings["accentPreset"]; label: string; hex: string }> = [
-  { id: "violet", label: "Violet", hex: "#8b5cf6" },
-  { id: "cobalt", label: "Cobalt", hex: "#3b82f6" },
-  { id: "emerald", label: "Emerald", hex: "#10b981" },
-  { id: "indigo", label: "Indigo", hex: "#6366f1" },
-  { id: "amber", label: "Amber", hex: "#f59e0b" },
-  { id: "rose", label: "Rose", hex: "#ec4899" },
+const ACCENTS: Array<{
+  id: BrowserSettings["accentPreset"];
+  label: string;
+  hex: string;
+  secondaryHex: string;
+}> = [
+  { id: "violet", label: "Violet", hex: "#8b5cf6", secondaryHex: "#c084fc" },
+  { id: "cobalt", label: "Cobalt", hex: "#3b82f6", secondaryHex: "#38bdf8" },
+  { id: "emerald", label: "Emerald", hex: "#10b981", secondaryHex: "#00e5ff" },
+  { id: "indigo", label: "Indigo", hex: "#6366f1", secondaryHex: "#a855f7" },
+  { id: "amber", label: "Amber", hex: "#f59e0b", secondaryHex: "#fb7185" },
+  { id: "rose", label: "Rose", hex: "#ec4899", secondaryHex: "#c084fc" },
 ];
 
 function formatUrlParts(rawUrl: string): { host: string; path: string; badge: string } {
@@ -510,6 +517,8 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
   const [extInstallMsg, setExtInstallMsg] = useState<string>("");
   const [appUrlInput, setAppUrlInput] = useState<string>("");
   const [appNameInput, setAppNameInput] = useState<string>("");
+  const heroLockupRef = useRef<HTMLDivElement | null>(null);
+  const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const [newtabPanel, setNewtabPanel] = useState<null | "pin" | "customize">(null);
   const [newtabWidgets, setNewtabWidgets] = useState<{
     pulse: boolean;
@@ -558,6 +567,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
   const [browserMcpError, setBrowserMcpError] = useState<string>("");
   const [browserMcpTokenVisible, setBrowserMcpTokenVisible] = useState<boolean>(false);
   const [browserMcpCopied, setBrowserMcpCopied] = useState<string>("");
+  const [speechStatus, setSpeechStatus] = useState<SpeechStatusResult | null>(null);
   const [mcpConnections, setMcpConnections] = useState<McpConnectionSummaryUi[]>([]);
   const [keepOutRules, setKeepOutRules] = useState<Array<{ id: string; pattern: string; kind: string; note: string; strict?: boolean }>>([]);
   const [keepOutPatternDraft, setKeepOutPatternDraft] = useState<string>("");
@@ -641,6 +651,14 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
           setBrowserMcpError(error instanceof Error ? error.message : "Could not read MCP status.");
         }
       });
+    void api
+      .invoke("speech:status", {})
+      .then((raw) => {
+        if (!cancelled && raw && typeof raw === "object") {
+          setSpeechStatus(raw as SpeechStatusResult);
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -2039,6 +2057,96 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                     onChange={(next) =>
                       onUpdateSettings({
                         ai: { ...settings.ai, rateLimiterEnabled: next },
+                      })
+                    }
+                  />
+                </SettingsRow>
+              </SettingsGroup>
+
+              <SettingsGroup title="Voice Mode & Spoken Replies">
+                <SettingsRow
+                  title="Read Replies Aloud"
+                  description={
+                    speechStatus
+                      ? `STT: ${speechStatus.sttEngine} · TTS: ${speechStatus.ttsEngine}`
+                      : "Hold mic to dictate and auto-speak companion replies with live lip-sync."
+                  }
+                >
+                  <select
+                    className="field-select settings-control-field"
+                    value={settings.voice?.replyMode ?? "voice_only"}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        voice: {
+                          replyMode: e.target.value as SpeechReplyMode,
+                          voice: settings.voice?.voice ?? "auto",
+                          rate: settings.voice?.rate ?? 1.0,
+                          autoSend: settings.voice?.autoSend ?? true,
+                        },
+                      })
+                    }
+                  >
+                    <option value="voice_only">Auto on voice prompts</option>
+                    <option value="always">Always speak replies</option>
+                    <option value="off">Muted (STT only)</option>
+                  </select>
+                </SettingsRow>
+                <SettingsRow title="Companion Voice" description="Neural voice (when OpenAI key is set) or installed OS voice.">
+                  <select
+                    className="field-select settings-control-field"
+                    value={settings.voice?.voice ?? "auto"}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        voice: {
+                          replyMode: settings.voice?.replyMode ?? "voice_only",
+                          voice: e.target.value,
+                          rate: settings.voice?.rate ?? 1.0,
+                          autoSend: settings.voice?.autoSend ?? true,
+                        },
+                      })
+                    }
+                  >
+                    <option value="auto">Auto (Ava Neural Female · Edge)</option>
+                    {(speechStatus?.voices ?? []).map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
+                </SettingsRow>
+                <SettingsRow title="Speaking Speed" description="Playback cadence for spoken replies.">
+                  <select
+                    className="field-select settings-control-field"
+                    value={String(settings.voice?.rate ?? 1.0)}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        voice: {
+                          replyMode: settings.voice?.replyMode ?? "voice_only",
+                          voice: settings.voice?.voice ?? "auto",
+                          rate: Number(e.target.value) || 1.0,
+                          autoSend: settings.voice?.autoSend ?? true,
+                        },
+                      })
+                    }
+                  >
+                    <option value="0.85">0.85x (Relaxed)</option>
+                    <option value="1">1.0x (Normal)</option>
+                    <option value="1.15">1.15x (Crisp)</option>
+                    <option value="1.3">1.3x (Fast)</option>
+                  </select>
+                </SettingsRow>
+                <SettingsRow title="Auto-Send Push-to-Talk" description="Submit transcribed voice prompts immediately on release.">
+                  <SettingsSwitch
+                    label="Auto-send voice transcripts"
+                    checked={settings.voice?.autoSend !== false}
+                    onChange={(next) =>
+                      onUpdateSettings({
+                        voice: {
+                          replyMode: settings.voice?.replyMode ?? "voice_only",
+                          voice: settings.voice?.voice ?? "auto",
+                          rate: settings.voice?.rate ?? 1.0,
+                          autoSend: next,
+                        },
                       })
                     }
                   />
@@ -4214,21 +4322,28 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
         )}
 
         <main className="uxp-main">
-          <ParticleWordmark
-            src={browzzerWordmark}
-            alt="Browzzer"
-            accentHex={ACCENTS.find((a) => a.id === settings.accentPreset)?.hex ?? "#10b981"}
-            theme={settings.theme}
-          />
+          {(() => {
+            const activeAccentMeta = ACCENTS.find((a) => a.id === settings.accentPreset) ?? ACCENTS[2]!;
+            return (
+              <div ref={heroLockupRef} className="uxp-hero-lockup">
+                <ParticleWordmark
+                  src={vizzardWordmark}
+                  alt="Vizzard"
+                  accentHex={activeAccentMeta.hex}
+                  secondaryHex={activeAccentMeta.secondaryHex}
+                  theme={settings.theme}
+                  wrapTargetRef={searchWrapRef}
+                />
 
-          <div
-            className="uxp-search-wrap"
-            onPointerMove={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              e.currentTarget.style.setProperty("--mx", `${Math.round(e.clientX - r.left)}px`);
-              e.currentTarget.style.setProperty("--my", `${Math.round(e.clientY - r.top)}px`);
-            }}
-          >
+                <div
+                  ref={searchWrapRef}
+                  className="uxp-search-wrap"
+                  onPointerMove={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    e.currentTarget.style.setProperty("--mx", `${Math.round(e.clientX - r.left)}px`);
+                    e.currentTarget.style.setProperty("--my", `${Math.round(e.clientY - r.top)}px`);
+                  }}
+                >
             <div className="uxp-search-neon-ring">
               <div className="uxp-search-cursor-glow" aria-hidden="true" />
               <form
@@ -4296,6 +4411,9 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
               </div>
             )}
           </div>
+              </div>
+            );
+          })()}
 
           {newtabWidgets.pulse && (
             <section className="uxp-pulse-strip" aria-label="Privacy and connection summary">
@@ -4455,7 +4573,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
 
         <footer className="uxp-footer">
           <span>
-            {updateState?.currentVersion ? `vizzard v${updateState.currentVersion}` : "vizzard v1.5.4"}
+            {updateState?.currentVersion ? `vizzard v${updateState.currentVersion}` : "vizzard v1.5.5"}
           </span>
           <button
             type="button"

@@ -118,6 +118,8 @@ export const MUTATING_TAB_STEPS = new Set([
   "tab_check",
   "tab_uncheck",
   "tab_drag",
+  "tab_interact_element",
+  "tab_mouse",
   "tab_press_key",
   "tab_press",
   "tab_back",
@@ -233,7 +235,10 @@ const SUBAGENT_SCREENSHOT_REFRESH_TOOLS = new Set([
   "tab_select",
   "tab_check",
   "tab_drag",
+  "tab_interact_element",
+  "tab_mouse",
   "tab_scroll",
+  "tab_scroll_until",
   "tab_press_key",
   "tab_wait",
   "run_workflow_script",
@@ -254,7 +259,10 @@ const SUBAGENT_TAB_TOOLS = new Set([
   "tab_select",
   "tab_check",
   "tab_drag",
+  "tab_interact_element",
+  "tab_mouse",
   "tab_scroll",
+  "tab_scroll_until",
   "tab_press_key",
   "tab_wait",
   "tab_evaluate",
@@ -863,6 +871,8 @@ export class AiAgentLoop {
         return "Capturing tab preview";
       case "tab_click":
       case "tab_hover":
+      case "tab_mouse":
+      case "tab_interact_element":
         return "Clicking on page";
       case "tab_type":
       case "tab_edit_text":
@@ -870,6 +880,7 @@ export class AiAgentLoop {
       case "tab_check":
         return "Interacting with form";
       case "tab_scroll":
+      case "tab_scroll_until":
         return "Scrolling page";
       case "tab_run":
       case "tab_webmcp_call":
@@ -1671,7 +1682,7 @@ export class AiAgentLoop {
           }
         };
         const now = Date.now();
-        if (forceImmediate || lastStreamPush === 0 || now - lastStreamPush >= 18) {
+        if (forceImmediate || lastStreamPush === 0 || now - lastStreamPush >= 32) {
           if (trailingStreamTimer) {
             clearTimeout(trailingStreamTimer);
             trailingStreamTimer = null;
@@ -1681,7 +1692,7 @@ export class AiAgentLoop {
           trailingStreamTimer = setTimeout(() => {
             trailingStreamTimer = null;
             flushNow();
-          }, 18);
+          }, 32);
         }
       };
 
@@ -1907,12 +1918,15 @@ export class AiAgentLoop {
           "tab_find_by_text",
           "tab_click",
           "tab_hover",
+          "tab_mouse",
           "tab_type",
           "tab_edit_text",
           "tab_select",
           "tab_check",
           "tab_drag",
+          "tab_interact_element",
           "tab_scroll",
+          "tab_scroll_until",
           "tab_press_key",
           "tab_run",
           "run_workflow_script",
@@ -1936,7 +1950,7 @@ export class AiAgentLoop {
                 ? "typing"
                 : tc.name === "tab_read" || tc.name === "tab_snapshot" || tc.name === "tab_screenshot" || tc.name === "fetch_content"
                   ? "reading"
-                  : tc.name === "tab_click" || tc.name === "tab_select" || tc.name === "tab_check"
+                  : tc.name === "tab_click" || tc.name === "tab_mouse" || tc.name === "tab_interact_element" || tc.name === "tab_select" || tc.name === "tab_check"
                     ? "clicking"
                     : "idle";
           this.tabPool.setCompanionActivity?.(cursorAct, reqTabId);
@@ -2120,13 +2134,16 @@ export class AiAgentLoop {
             "tab_focus",
             "tab_click",
             "tab_hover",
+            "tab_mouse",
             "tab_type",
             "tab_edit_text",
             "tab_select",
             "tab_check",
             "tab_uncheck",
             "tab_drag",
+            "tab_interact_element",
             "tab_scroll",
+            "tab_scroll_until",
             "tab_press_key",
             "tab_press",
             "tab_back",
@@ -2225,10 +2242,13 @@ export class AiAgentLoop {
           "tab_read",
           "tab_diff",
           "tab_click",
+          "tab_mouse",
           "tab_type",
           "tab_edit_text",
           "tab_select",
           "tab_scroll",
+          "tab_scroll_until",
+          "tab_interact_element",
           "tab_run",
           "tab_navigate",
           "tab_open",
