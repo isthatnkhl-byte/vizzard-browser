@@ -16,7 +16,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Vizzard Setup & Uninstaller")]
 [assembly: AssemblyProduct("Vizzard")]
-[assembly: AssemblyVersion("1.5.5.0")]
+[assembly: AssemblyVersion("1.5.6.0")]
 
 namespace VizzardInstaller
 {
@@ -91,71 +91,72 @@ namespace VizzardInstaller
             var panel = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 86,
+                Height = 92,
                 BackColor = HeaderBg,
             };
             panel.Paint += (s, e) =>
             {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                var rect = new RectangleF(20, 17, 50, 50);
-                using (var path = RoundedRect(rect, 11))
+                e.Graphics.SmoothingMode = SmoothingMode.HighQuality;
+                var rect = new RectangleF(20, 20, 52, 52);
+                using (var path = RoundedRect(rect, 12))
                 using (var fill = new SolidBrush(HeaderBg))
-                using (var pen = new Pen(BorderCream, 1.4f))
+                using (var pen = new Pen(BorderCream, 1.5f))
                 {
                     e.Graphics.FillPath(fill, path);
                     e.Graphics.DrawPath(pen, path);
                 }
 
-                string[] glyph = {
-                    "##...##......",
-                    "##...##......",
-                    "##...##......",
-                    ".##.##.......",
-                    ".##.##..#####",
-                    ".##.##....##.",
-                    "..###....##..",
-                    "..###...##...",
-                    "...#....#####"
-                };
-                using (var blk = new SolidBrush(Ink))
+                // Crisp anti-aliased vector Vz monogram (zero pixelated/cropped edges at any DPI)
+                using (var vPen = new Pen(Ink, 3.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                using (var zPen = new Pen(Ink, 2.7f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
                 {
-                    float cw = 32f / 13f;
-                    float ch = 26f / 9f;
-                    for (int r = 0; r < glyph.Length; r++)
+                    e.Graphics.DrawLines(vPen, new[]
                     {
-                        for (int c = 0; c < glyph[r].Length; c++)
-                        {
-                            if (glyph[r][c] == '#')
-                            {
-                                e.Graphics.FillRectangle(blk, 29f + c * cw, 29f + r * ch, cw + 0.35f, ch + 0.35f);
-                            }
-                        }
-                    }
+                        new PointF(31.5f, 34.5f),
+                        new PointF(38.5f, 56.5f),
+                        new PointF(45.5f, 34.5f),
+                    });
+                    e.Graphics.DrawLines(zPen, new[]
+                    {
+                        new PointF(48.5f, 44.5f),
+                        new PointF(59.5f, 44.5f),
+                        new PointF(48.5f, 56.5f),
+                        new PointF(60.0f, 56.5f),
+                    });
                 }
+
                 using (var div = new Pen(DividerCream, 1))
                 {
                     e.Graphics.DrawLine(div, 0, panel.Height - 1, panel.Width, panel.Height - 1);
                 }
             };
 
-            panel.Controls.Add(new Label
+            var titleLbl = new Label
             {
                 Text = title,
-                Location = new Point(84, 18),
+                Location = new Point(86, 16),
                 AutoSize = true,
-                Font = new Font("Segoe UI Semibold", 15f, FontStyle.Bold),
+                UseMnemonic = false,
+                Font = new Font("Segoe UI Semibold", 14.5f, FontStyle.Bold),
                 ForeColor = Ink,
                 BackColor = Color.Transparent,
-            });
-            panel.Controls.Add(new Label
+            };
+            var subLbl = new Label
             {
                 Text = subtitle,
-                Location = new Point(85, 48),
-                Size = new Size(515, 24),
+                Location = new Point(87, 46),
+                Size = new Size(490, 38),
+                UseMnemonic = false,
                 Font = new Font("Segoe UI", 9f),
                 ForeColor = SubInk,
                 BackColor = Color.Transparent,
-            });
+            };
+            panel.SizeChanged += (s, e) =>
+            {
+                subLbl.Size = new Size(Math.Max(220, panel.ClientSize.Width - 106), 38);
+            };
+            panel.Controls.Add(titleLbl);
+            panel.Controls.Add(subLbl);
             return panel;
         }
     }
@@ -165,7 +166,7 @@ namespace VizzardInstaller
         private const string DefaultDownloadUrl =
             "https://github.com/isthatnkhl-byte/vizzard-browser/releases/latest/download/Vizzard-win32-x64.zip";
         private const string AppDisplayName = "Vizzard";
-        private const string AppVersion = "1.5.5";
+        private const string AppVersion = "1.5.6";
 
         private Panel headerPanel;
         private Panel optionsPanel;
@@ -194,7 +195,7 @@ namespace VizzardInstaller
         public SetupForm()
         {
             Text = "Vizzard Setup";
-            ClientSize = new Size(620, 480);
+            ClientSize = new Size(650, 492);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -215,8 +216,8 @@ namespace VizzardInstaller
         {
             optionsPanel = new Panel
             {
-                Location = new Point(0, 86),
-                Size = new Size(620, 394),
+                Location = new Point(0, 92),
+                Size = new Size(650, 400),
                 BackColor = BrandChrome.BodyBg,
             };
 
@@ -237,7 +238,7 @@ namespace VizzardInstaller
             pathBox = new TextBox
             {
                 Location = new Point(24, 46),
-                Size = new Size(462, 26),
+                Size = new Size(492, 26),
                 Text = defaultInstallDir,
                 Font = new Font("Segoe UI", 9.5f),
             };
@@ -245,7 +246,7 @@ namespace VizzardInstaller
             browseBtn = new Button
             {
                 Text = "Browse...",
-                Location = new Point(496, 44),
+                Location = new Point(526, 44),
                 Size = new Size(100, 28),
                 FlatStyle = FlatStyle.System,
                 Cursor = Cursors.Hand,
@@ -273,6 +274,7 @@ namespace VizzardInstaller
                 Text = "Setup preferences & permissions:",
                 Location = new Point(24, 92),
                 AutoSize = true,
+                UseMnemonic = false,
                 Font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(24, 24, 27),
             };
@@ -281,7 +283,8 @@ namespace VizzardInstaller
             {
                 Text = "Create a Desktop shortcut icon for Vizzard",
                 Location = new Point(26, 120),
-                Size = new Size(560, 24),
+                Size = new Size(596, 24),
+                UseMnemonic = false,
                 Checked = true,
             };
 
@@ -289,7 +292,8 @@ namespace VizzardInstaller
             {
                 Text = "Create a Start Menu shortcut and register in Windows Installed Apps",
                 Location = new Point(26, 148),
-                Size = new Size(560, 24),
+                Size = new Size(596, 24),
+                UseMnemonic = false,
                 Checked = true,
             };
 
@@ -297,7 +301,8 @@ namespace VizzardInstaller
             {
                 Text = "Grant browser permissions & register links/files (http, https, .html, .pdf)",
                 Location = new Point(26, 176),
-                Size = new Size(560, 24),
+                Size = new Size(596, 24),
+                UseMnemonic = false,
                 Checked = true,
             };
 
@@ -305,7 +310,8 @@ namespace VizzardInstaller
             {
                 Text = "Start Vizzard automatically when installation finishes",
                 Location = new Point(26, 204),
-                Size = new Size(560, 24),
+                Size = new Size(596, 24),
+                UseMnemonic = false,
                 Checked = true,
             };
 
@@ -313,7 +319,8 @@ namespace VizzardInstaller
             {
                 Text = "Installer will download the latest Vizzard package automatically (~140 MB).",
                 Location = new Point(24, 248),
-                Size = new Size(572, 22),
+                Size = new Size(602, 22),
+                UseMnemonic = false,
                 Font = new Font("Segoe UI", 8.8f),
                 ForeColor = Color.FromArgb(85, 85, 92),
             };
@@ -331,7 +338,7 @@ namespace VizzardInstaller
             installBtn = new Button
             {
                 Text = "Install Vizzard",
-                Location = new Point(436, 334),
+                Location = new Point(466, 334),
                 Size = new Size(160, 38),
                 BackColor = BrandChrome.Ink,
                 ForeColor = BrandChrome.HeaderBg,
@@ -355,8 +362,8 @@ namespace VizzardInstaller
         {
             progressPanel = new Panel
             {
-                Location = new Point(0, 86),
-                Size = new Size(620, 394),
+                Location = new Point(0, 92),
+                Size = new Size(650, 400),
                 BackColor = BrandChrome.BodyBg,
                 Visible = false,
             };
@@ -365,7 +372,7 @@ namespace VizzardInstaller
             {
                 Text = "Preparing installation...",
                 Location = new Point(24, 20),
-                Size = new Size(572, 26),
+                Size = new Size(602, 26),
                 Font = new Font("Segoe UI Semibold", 11.5f, FontStyle.Bold),
                 ForeColor = BrandChrome.Ink,
             };
@@ -374,7 +381,7 @@ namespace VizzardInstaller
             {
                 Text = "Please keep this window open while Vizzard and its dependencies install.",
                 Location = new Point(24, 48),
-                Size = new Size(572, 20),
+                Size = new Size(602, 20),
                 Font = new Font("Segoe UI", 9f),
                 ForeColor = Color.FromArgb(82, 82, 91),
             };
@@ -382,7 +389,7 @@ namespace VizzardInstaller
             progressBar = new ProgressBar
             {
                 Location = new Point(24, 76),
-                Size = new Size(572, 22),
+                Size = new Size(602, 22),
                 Minimum = 0,
                 Maximum = 100,
                 Style = ProgressBarStyle.Continuous,
@@ -391,7 +398,7 @@ namespace VizzardInstaller
             logBox = new TextBox
             {
                 Location = new Point(24, 112),
-                Size = new Size(572, 208),
+                Size = new Size(602, 208),
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
@@ -404,7 +411,7 @@ namespace VizzardInstaller
             actionDoneBtn = new Button
             {
                 Text = "Launch Vizzard",
-                Location = new Point(342, 336),
+                Location = new Point(372, 336),
                 Size = new Size(146, 36),
                 BackColor = BrandChrome.Ink,
                 ForeColor = BrandChrome.HeaderBg,
@@ -419,7 +426,7 @@ namespace VizzardInstaller
             closeBtn = new Button
             {
                 Text = "Cancel",
-                Location = new Point(498, 336),
+                Location = new Point(528, 336),
                 Size = new Size(98, 36),
                 FlatStyle = FlatStyle.Standard,
                 Cursor = Cursors.Hand,
@@ -855,7 +862,7 @@ namespace VizzardInstaller
             logFilePath = logPath;
 
             Text = "Updating Vizzard";
-            ClientSize = new Size(460, 178);
+            ClientSize = new Size(600, 198);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             ControlBox = false;
             MaximizeBox = false;
@@ -871,23 +878,25 @@ namespace VizzardInstaller
             statusLbl = new Label
             {
                 Text = "Waiting for Vizzard to close...",
-                Location = new Point(22, 100),
-                Size = new Size(416, 22),
+                Location = new Point(22, 108),
+                Size = new Size(556, 22),
+                UseMnemonic = false,
                 Font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold),
                 ForeColor = BrandChrome.Ink,
             };
             subLbl = new Label
             {
                 Text = installDir,
-                Location = new Point(22, 122),
-                Size = new Size(416, 18),
+                Location = new Point(22, 132),
+                Size = new Size(556, 18),
+                UseMnemonic = false,
                 Font = new Font("Segoe UI", 8.5f),
                 ForeColor = BrandChrome.SubInk,
             };
             bar = new ProgressBar
             {
-                Location = new Point(22, 144),
-                Size = new Size(416, 18),
+                Location = new Point(22, 158),
+                Size = new Size(556, 18),
                 Minimum = 0,
                 Maximum = 100,
                 Style = ProgressBarStyle.Continuous,
@@ -1104,7 +1113,7 @@ namespace VizzardInstaller
         {
             installDir = ResolveInstallDir(targetInstallDir);
             Text = "Uninstall Vizzard";
-            ClientSize = new Size(620, 500);
+            ClientSize = new Size(650, 512);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1154,8 +1163,8 @@ namespace VizzardInstaller
         {
             optionsPanel = new Panel
             {
-                Location = new Point(0, 86),
-                Size = new Size(620, 414),
+                Location = new Point(0, 92),
+                Size = new Size(650, 420),
                 BackColor = BrandChrome.BodyBg,
             };
 
@@ -1172,7 +1181,8 @@ namespace VizzardInstaller
             {
                 Text = installDir,
                 Location = new Point(24, 42),
-                Size = new Size(572, 22),
+                Size = new Size(602, 22),
+                UseMnemonic = false,
                 Font = new Font("Consolas", 8.8f),
                 ForeColor = BrandChrome.SubInk,
             };
@@ -1190,7 +1200,8 @@ namespace VizzardInstaller
             {
                 Text = "Delete browser caches, cookies, site logins & workspace disk data",
                 Location = new Point(26, 108),
-                Size = new Size(566, 24),
+                Size = new Size(596, 24),
+                UseMnemonic = false,
                 Checked = true,
             };
 
@@ -1198,7 +1209,8 @@ namespace VizzardInstaller
             {
                 Text = "Delete browsing history & Browse Time usage stats",
                 Location = new Point(26, 138),
-                Size = new Size(566, 24),
+                Size = new Size(596, 24),
+                UseMnemonic = false,
                 Checked = false,
             };
 
@@ -1206,7 +1218,8 @@ namespace VizzardInstaller
             {
                 Text = "Delete saved bookmarks, favorites, saved sessions & open tabs",
                 Location = new Point(26, 168),
-                Size = new Size(566, 24),
+                Size = new Size(596, 24),
+                UseMnemonic = false,
                 Checked = false,
             };
 
@@ -1214,7 +1227,8 @@ namespace VizzardInstaller
             {
                 Text = "Delete encrypted passwords & 2FA authenticator vault",
                 Location = new Point(26, 198),
-                Size = new Size(566, 24),
+                Size = new Size(596, 24),
+                UseMnemonic = false,
                 Checked = false,
             };
 
@@ -1222,7 +1236,8 @@ namespace VizzardInstaller
             {
                 Text = "Delete all remaining settings, extensions & entire Vizzard AppData profile",
                 Location = new Point(26, 228),
-                Size = new Size(566, 24),
+                Size = new Size(596, 24),
+                UseMnemonic = false,
                 Checked = false,
             };
             chkAllProfileData.CheckedChanged += (s, e) =>
@@ -1274,7 +1289,7 @@ namespace VizzardInstaller
             {
                 Text = "Unchecked personal items stay safely backed up in AppData if you reinstall later.",
                 Location = new Point(24, 308),
-                Size = new Size(572, 22),
+                Size = new Size(602, 22),
                 Font = new Font("Segoe UI", 8.8f),
                 ForeColor = Color.FromArgb(95, 92, 86),
             };
@@ -1282,7 +1297,7 @@ namespace VizzardInstaller
             uninstallBtn = new Button
             {
                 Text = "Uninstall Vizzard",
-                Location = new Point(324, 354),
+                Location = new Point(354, 354),
                 Size = new Size(164, 38),
                 BackColor = BrandChrome.DangerBg,
                 ForeColor = Color.White,
@@ -1296,7 +1311,7 @@ namespace VizzardInstaller
             cancelBtn = new Button
             {
                 Text = "Cancel",
-                Location = new Point(498, 354),
+                Location = new Point(528, 354),
                 Size = new Size(98, 38),
                 FlatStyle = FlatStyle.Standard,
                 Cursor = Cursors.Hand,
@@ -1316,8 +1331,8 @@ namespace VizzardInstaller
         {
             progressPanel = new Panel
             {
-                Location = new Point(0, 86),
-                Size = new Size(620, 414),
+                Location = new Point(0, 92),
+                Size = new Size(650, 420),
                 BackColor = BrandChrome.BodyBg,
                 Visible = false,
             };
@@ -1326,7 +1341,7 @@ namespace VizzardInstaller
             {
                 Text = "Uninstalling Vizzard...",
                 Location = new Point(24, 20),
-                Size = new Size(572, 26),
+                Size = new Size(602, 26),
                 Font = new Font("Segoe UI Semibold", 11.5f, FontStyle.Bold),
                 ForeColor = BrandChrome.Ink,
             };
@@ -1335,7 +1350,7 @@ namespace VizzardInstaller
             {
                 Text = "Removing shortcuts, application files, and selected browser data.",
                 Location = new Point(24, 48),
-                Size = new Size(572, 20),
+                Size = new Size(602, 20),
                 Font = new Font("Segoe UI", 9f),
                 ForeColor = Color.FromArgb(82, 82, 91),
             };
@@ -1343,7 +1358,7 @@ namespace VizzardInstaller
             progressBar = new ProgressBar
             {
                 Location = new Point(24, 76),
-                Size = new Size(572, 22),
+                Size = new Size(602, 22),
                 Minimum = 0,
                 Maximum = 100,
                 Style = ProgressBarStyle.Continuous,
@@ -1352,7 +1367,7 @@ namespace VizzardInstaller
             logBox = new TextBox
             {
                 Location = new Point(24, 112),
-                Size = new Size(572, 226),
+                Size = new Size(602, 226),
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
@@ -1365,7 +1380,7 @@ namespace VizzardInstaller
             finishBtn = new Button
             {
                 Text = "Finish",
-                Location = new Point(476, 354),
+                Location = new Point(506, 354),
                 Size = new Size(120, 38),
                 BackColor = BrandChrome.Ink,
                 ForeColor = BrandChrome.HeaderBg,

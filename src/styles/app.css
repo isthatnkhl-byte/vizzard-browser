@@ -5507,13 +5507,13 @@ body.is-resizing-panes * {
 .uxp-main {
   flex: 1;
   width: 100%;
-  max-width: 880px;
+  max-width: 920px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 24px;
-  padding: 24px 0;
+  padding: 20px 0;
 }
 
 .uxp-hero-lockup {
@@ -5521,16 +5521,17 @@ body.is-resizing-panes * {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  align-items: center;
+  gap: 20px;
 }
 
 .uxp-logo-wrap {
-  width: min(92vw, 980px);
-  max-width: 980px;
+  width: min(92vw, 920px);
+  max-width: 920px;
   align-self: center;
-  margin: 0 auto -4px;
-  aspect-ratio: 3.7 / 1;
-  max-height: 265px;
+  margin: 0 auto -6px;
+  aspect-ratio: 3.25 / 1;
+  max-height: 290px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -5598,7 +5599,9 @@ body.is-resizing-panes * {
 
 .uxp-search-wrap {
   width: 100%;
+  max-width: 880px;
   position: relative;
+  z-index: 2;
   --mx: 50%;
   --my: 50%;
 }
@@ -5608,11 +5611,20 @@ body.is-resizing-panes * {
   isolation: isolate;
   padding: 1px;
   border-radius: 13px;
-  background: rgba(var(--accent-rgb), 0.14);
+  background: conic-gradient(
+    from var(--uxp-neon-angle),
+    rgba(var(--accent-rgb), 0.14) 0deg,
+    rgba(var(--accent-rgb), 0.26) 115deg,
+    var(--accent) 160deg,
+    var(--accent-secondary) 184deg,
+    rgba(var(--accent-rgb), 0.24) 225deg,
+    rgba(var(--accent-rgb), 0.14) 360deg
+  );
+  animation: uxpNeonOrbit 5.2s linear infinite;
   box-shadow:
-    0 0 28px -14px rgba(var(--accent-rgb), 0.35),
-    0 0 12px -8px rgba(var(--accent-secondary-rgb), 0.18);
-  transition: box-shadow 180ms ease, background 180ms ease;
+    0 0 34px -10px rgba(var(--accent-rgb), 0.48),
+    0 0 16px -6px rgba(var(--accent-secondary-rgb), 0.26);
+  transition: box-shadow 180ms ease;
 }
 
 .uxp-search-neon-ring::before {
@@ -5624,24 +5636,29 @@ body.is-resizing-panes * {
     from var(--uxp-neon-angle),
     transparent 0deg,
     transparent 125deg,
-    rgba(var(--accent-rgb), 0.24) 168deg,
-    rgba(var(--accent-secondary-rgb), 0.18) 188deg,
+    rgba(var(--accent-rgb), 0.42) 168deg,
+    rgba(var(--accent-secondary-rgb), 0.32) 188deg,
     transparent 230deg,
     transparent 360deg
   );
-  animation: uxpNeonOrbit 6.4s linear infinite;
+  animation: uxpNeonOrbit 5.2s linear infinite;
   filter: blur(14px);
-  opacity: 0.42;
+  opacity: 0.82;
   pointer-events: none;
   z-index: -1;
 }
 
 .uxp-search-neon-ring:hover,
 .uxp-search-neon-ring:focus-within {
-  background: rgba(var(--accent-rgb), 0.22);
+  animation-duration: 3.1s;
   box-shadow:
-    0 0 42px -10px rgba(var(--accent-rgb), 0.56),
-    0 0 20px -6px rgba(var(--accent-secondary-rgb), 0.32);
+    0 0 56px -8px rgba(var(--accent-rgb), 0.72),
+    0 0 28px -4px rgba(var(--accent-secondary-rgb), 0.42);
+}
+
+.uxp-search-neon-ring:hover::before,
+.uxp-search-neon-ring:focus-within::before {
+  animation-duration: 3.1s;
 }
 
 .uxp-search-cursor-glow {
@@ -5794,6 +5811,7 @@ body.is-resizing-panes * {
 .uxp-suggest-panel {
   background: var(--uxp-surface-bg);
   border-color: rgba(var(--accent-rgb), 0.35);
+  z-index: 20;
 }
 
 .uxp-section {

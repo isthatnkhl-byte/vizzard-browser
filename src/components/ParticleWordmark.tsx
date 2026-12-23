@@ -373,7 +373,12 @@ export const ParticleWordmark: React.FC<{
     let resizeObserver: ResizeObserver | null = null;
 
     let wordmarkCount = 0;
+    let trailCount = 0;
     let count = 0;
+    let wrapOffset = 0;
+    let wrapCount = 0;
+    let trailAnchorX = 0.6243;
+    let trailAnchorY = 0.7188;
     let boxW = Math.max(320, wrap.clientWidth || 680);
     let boxH = Math.max(100, wrap.clientHeight || 200);
     let bleedY = BASE_BLEED_Y;
@@ -382,6 +387,12 @@ export const ParticleWordmark: React.FC<{
     let canvasH = boxH + bleedY * 2;
     let camDist = (canvasH * 0.5) / Math.tan(THREE.MathUtils.degToRad(FIELD_FOV_DEG * 0.5));
     let normXAttr: THREE.BufferAttribute | null = null;
+    let wrapGeometry: THREE.BufferGeometry | null = null;
+    let wrapPosAttr: THREE.BufferAttribute | null = null;
+    let wrapPosArr = new Float32Array(0);
+    let wrapNormX = new Float32Array(0);
+    let wrapNormY = new Float32Array(0);
+    let wrapNormXAttr: THREE.BufferAttribute | null = null;
 
     // Typed physics arrays populated after decoding the wordmark PNG.
     let homeX = new Float32Array(0);
@@ -447,37 +458,49 @@ export const ParticleWordmark: React.FC<{
     scene.add(cloudGroup);
 
     const recomputeHomePositions = (logoRect?: DOMRect) => {
-      if (count === 0) return;
       const lr = logoRect ?? wrap.getBoundingClientRect();
       const targetEl = wrapTargetRef?.current;
-      if (count > wordmarkCount && targetEl && lr.width >= 40 && lr.height >= 20) {
+      if ((trailCount > 0 || wrapCount > 0) && targetEl && lr.width >= 40 && lr.height >= 20) {
         const sr = targetEl.getBoundingClientRect();
         if (sr.width >= 40 && sr.height >= 20) {
-          const wrapParticles = buildSearchWrapParticles({
+          const allWrap = buildSearchWrapParticles({
             logoWidth: lr.width,
             logoHeight: lr.height,
             searchLeft: sr.left - lr.left,
             searchTop: sr.top - lr.top,
             searchWidth: sr.width,
-            searchHeight: sr.height
+            searchHeight: sr.height,
+            trailStartNormX: trailAnchorX,
+            trailStartNormY: trailAnchorY
           });
-          const limit = Math.min(wrapParticles.length, count - wordmarkCount);
-          for (let k = 0; k < limit; k += 1) {
+          const tLim = Math.min(trailCount, allWrap.length);
+          for (let k = 0; k < tLim; k += 1) {
             const idx = wordmarkCount + k;
-            normX[idx] = wrapParticles[k].nx;
-            normY[idx] = wrapParticles[k].ny;
+            normX[idx] = allWrap[k].nx;
+            normY[idx] = allWrap[k].ny;
           }
-          if (normXAttr) {
-            normXAttr.needsUpdate = true;
+          if (normXAttr) normXAttr.needsUpdate = true;
+
+          const wLim = Math.min(wrapCount, Math.max(0, allWrap.length - wrapOffset));
+          for (let k = 0; k < wLim; k += 1) {
+            const src = allWrap[wrapOffset + k];
+            wrapNormX[k] = src.nx;
+            wrapNormY[k] = src.ny;
+            wrapPosArr[k * 3] = (src.nx - 0.5) * boxW;
+            wrapPosArr[k * 3 + 1] = (0.5 - src.ny) * boxH;
+            wrapPosArr[k * 3 + 2] = 0;
           }
+          if (wrapPosAttr) wrapPosAttr.needsUpdate = true;
+          if (wrapNormXAttr) wrapNormXAttr.needsUpdate = true;
         }
       }
 
+      if (count === 0) return;
       for (let i = 0; i < count; i += 1) {
-        const isWrap = i >= wordmarkCount;
+        const isTrail = i >= wordmarkCount;
         const hx = (normX[i] - 0.5) * boxW;
         const hy = (0.5 - normY[i]) * boxH;
-        const hz = (zDepthArr[i] - 0.85) * (isWrap ? 18 : 64);
+        const hz = (zDepthArr[i] - 0.85) * (isTrail ? 22 : 64);
         homeX[i] = hx;
         homeY[i] = hy;
         homeZ[i] = hz;
@@ -526,10 +549,7 @@ export const ParticleWordmark: React.FC<{
       const wx = e.clientX - cx;
       const wy = -(e.clientY - cy);
 
-      const insideField =
-        Math.abs(wx) <= rect.width * 0.66 &&
-        wy <= rect.height * 0.92 &&
-        wy >= -(rect.height * 0.92 + wrapExtendBottom);
+      const insideField = Math.abs(wx) <= rect.width * 0.62 && Math.abs(wy) <= rect.height * 0.78;
 
       if (insideField) {
         const dx = pointer.active ? wx - pointer.x : 0;
@@ -575,8 +595,8 @@ export const ParticleWordmark: React.FC<{
     const initParticlesFromImage = () => {
       if (cancelled || !renderer || initializedParticles) return;
       initializedParticles = true;
-      const sampleW = 360;
-      const sampleH = Math.max(48, Math.round((img.height / Math.max(1, img.width)) * sampleW));
+      const sampleW = 400;
+      const sampleH = Math.max(54, Math.round((img.height / Math.max(1, img.width)) * sampleW));
       const off = document.createElement("canvas");
       off.width = sampleW;
       off.height = sampleH;
@@ -589,45 +609,75 @@ export const ParticleWordmark: React.FC<{
       const wordmarkSampled = sampleParticlesFromRgba(pix, sampleW, sampleH, 6800);
       if (wordmarkSampled.length === 0) return;
 
-      // Keep outer silhouette / perimeter dust strictly pure theme-colored (no white edge bleed),
-      // leaving crisp white highlight particles exclusively on the inner letterform contour.
+      // Measure actual opaque ink horizontal bounds so italic wordmark sits visually dead-center & larger.
+      let minX = sampleW;
+      let maxX = 0;
+      for (let y = 0; y < sampleH; y += 1) {
+        for (let x = 0; x < sampleW; x += 1) {
+          if (pix[(y * sampleW + x) * 4 + 3] > 36) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+          }
+        }
+      }
+      const inkCenterNorm = ((minX + maxX) * 0.5) / sampleW;
+      const expandScale = 1.07;
+      const opticalCenterX = 0.486;
+      const transformNormX = (nx: number) => opticalCenterX + (nx - inkCenterNorm) * expandScale;
+      const transformNormY = (ny: number) => 0.5 + (ny - 0.5) * expandScale;
+      trailAnchorX = transformNormX(0.6243);
+      trailAnchorY = transformNormY(0.7188);
+
+      // Written letter interior = pure rich theme color; outside perimeter contour = crisp white outliners.
       const isOpaqueAt = (px: number, py: number): boolean =>
         px >= 0 &&
         px < sampleW &&
         py >= 0 &&
         py < sampleH &&
-        pix[(py * sampleW + px) * 4 + 3] > 120;
+        pix[(py * sampleW + px) * 4 + 3] > 110;
 
       for (let i = 0; i < wordmarkSampled.length; i += 1) {
         const p = wordmarkSampled[i];
         const px = Math.round(p.nx * sampleW);
         const py = Math.round(p.ny * sampleH);
-        const innerCore =
-          isOpaqueAt(px - 2, py) &&
-          isOpaqueAt(px + 2, py) &&
-          isOpaqueAt(px, py - 2) &&
-          isOpaqueAt(px, py + 2);
+        const rawNx = p.nx;
+        const rawNy = p.ny;
+        const deepInside =
+          isOpaqueAt(px - 3, py) &&
+          isOpaqueAt(px + 3, py) &&
+          isOpaqueAt(px, py - 3) &&
+          isOpaqueAt(px, py + 3);
+        const nearATrail = Math.abs(rawNx - 0.6243) < 0.018 && rawNy > 0.67;
+        const nearEdge = !deepInside && !nearATrail;
+
         const randA = detHash(i + 1, px * 0.73 + 1.1);
         const randB = detHash(i + 1, py * 1.17 + 3.7);
         const randC = detHash(i + 1, px * 0.41 + py * 0.93);
 
-        // Break stride scanline grid and softly feather outer edges like the original Browzzer wordmark.
-        const spreadPx = innerCore ? 2.4 : 4.2;
-        p.nx = (px + (randA - 0.5) * spreadPx) / sampleW;
-        p.ny = (py + (randB - 0.5) * spreadPx * 0.85) / sampleH;
+        const spreadPx = nearEdge ? 2.2 : 2.8;
+        let outX = 0;
+        let outY = 0;
+        if (nearEdge) {
+          if (!isOpaqueAt(px - 2, py)) outX -= 1.4;
+          if (!isOpaqueAt(px + 2, py)) outX += 1.4;
+          if (!isOpaqueAt(px, py - 2)) outY -= 1.4;
+          if (!isOpaqueAt(px, py + 2)) outY += 1.4;
+        }
+        p.nx = transformNormX((px + outX + (randA - 0.5) * spreadPx) / sampleW);
+        p.ny = transformNormY((py + outY + (randB - 0.5) * spreadPx * 0.85) / sampleH);
 
-        const isWhite = innerCore && randC < 0.3;
+        const isWhite = nearEdge && randC < 0.74;
         const lumNorm = isWhite
-          ? 0.85 + 0.14 * randA
-          : innerCore
-            ? 0.34 + 0.3 * randB
-            : 0.24 + 0.28 * randB;
+          ? 0.88 + 0.11 * randA
+          : nearEdge
+            ? 0.34 + 0.24 * randB
+            : 0.36 + 0.32 * randB;
         const lumByte = Math.round(lumNorm * 255);
         p.r = lumByte;
         p.g = lumByte;
         p.b = lumByte;
         p.lum = lumNorm;
-        p.size = Number((isWhite ? 2.2 + 1.5 * randB : 1.7 + 1.7 * randB).toFixed(2));
+        p.size = Number((isWhite ? 2.0 + 1.0 * randB : nearEdge ? 1.5 + 1.2 * randB : 1.9 + 1.6 * randB).toFixed(2));
       }
 
       wordmarkCount = wordmarkSampled.length;
@@ -643,12 +693,20 @@ export const ParticleWordmark: React.FC<{
             searchLeft: sr.left - lr.left,
             searchTop: sr.top - lr.top,
             searchWidth: sr.width,
-            searchHeight: sr.height
+            searchHeight: sr.height,
+            trailStartNormX: trailAnchorX,
+            trailStartNormY: trailAnchorY
           });
         }
       }
 
-      const sampled = wordmarkSampled.concat(extraSampled);
+      const trailSlice = extraSampled.slice(0, SEARCH_TRAIL_PARTICLE_COUNT);
+      const wrapSlice = extraSampled.slice(SEARCH_TRAIL_PARTICLE_COUNT);
+      trailCount = trailSlice.length;
+      wrapOffset = trailCount;
+      wrapCount = wrapSlice.length;
+
+      const sampled = wordmarkSampled.concat(trailSlice);
       count = sampled.length;
       homeX = new Float32Array(count);
       homeY = new Float32Array(count);
@@ -666,11 +724,19 @@ export const ParticleWordmark: React.FC<{
       const colors = new Float32Array(count * 3);
       const sizes = new Float32Array(count);
 
+      wrapPosArr = new Float32Array(wrapCount * 3);
+      wrapNormX = new Float32Array(wrapCount);
+      wrapNormY = new Float32Array(wrapCount);
+      const wrapColors = new Float32Array(wrapCount * 3);
+      const wrapSizes = new Float32Array(wrapCount);
+      const wrapEnergies = new Float32Array(wrapCount);
+      const wrapPhases = new Float32Array(wrapCount);
+
       syncMetrics();
 
       for (let i = 0; i < count; i += 1) {
         const p = sampled[i];
-        const isWrap = i >= wordmarkCount;
+        const isTrail = i >= wordmarkCount;
         normX[i] = p.nx;
         normY[i] = p.ny;
         zDepthArr[i] = p.z;
@@ -683,16 +749,31 @@ export const ParticleWordmark: React.FC<{
 
         const hx = (p.nx - 0.5) * boxW;
         const hy = (0.5 - p.ny) * boxH;
-        const hz = (p.z - 0.85) * (isWrap ? 18 : 64);
+        const hz = (p.z - 0.85) * (isTrail ? 22 : 64);
 
         homeX[i] = hx;
         homeY[i] = hy;
         homeZ[i] = hz;
 
-        // Subtle entrance coalesce from diffused 3D cloud into razor-sharp typography.
-        posArr[i * 3] = hx + Math.cos(p.phase) * (isWrap ? 10 : 18);
-        posArr[i * 3 + 1] = hy + Math.sin(p.phase) * (isWrap ? 8 : 14);
-        posArr[i * 3 + 2] = hz + (p.z - 0.9) * (isWrap ? 22 : 52);
+        const coalesceScale = isTrail ? 0.45 : 1;
+        posArr[i * 3] = hx + Math.cos(p.phase) * 18 * coalesceScale;
+        posArr[i * 3 + 1] = hy + Math.sin(p.phase) * 14 * coalesceScale;
+        posArr[i * 3 + 2] = hz + (p.z - 0.9) * 52 * coalesceScale;
+      }
+
+      for (let k = 0; k < wrapCount; k += 1) {
+        const p = wrapSlice[k];
+        wrapNormX[k] = p.nx;
+        wrapNormY[k] = p.ny;
+        wrapPosArr[k * 3] = (p.nx - 0.5) * boxW;
+        wrapPosArr[k * 3 + 1] = (0.5 - p.ny) * boxH;
+        wrapPosArr[k * 3 + 2] = 0;
+        wrapColors[k * 3] = p.r / 255;
+        wrapColors[k * 3 + 1] = p.g / 255;
+        wrapColors[k * 3 + 2] = p.b / 255;
+        wrapSizes[k] = p.size;
+        wrapPhases[k] = p.phase;
+        wrapEnergies[k] = 0.08;
       }
 
       geometry = new THREE.BufferGeometry();
@@ -742,6 +823,24 @@ export const ParticleWordmark: React.FC<{
 
       const points = new THREE.Points(geometry, material);
       cloudGroup.add(points);
+
+      // Stationary still search-bar perimeter particles live directly in unrotated scene space.
+      if (wrapCount > 0) {
+        wrapGeometry = new THREE.BufferGeometry();
+        wrapPosAttr = new THREE.BufferAttribute(wrapPosArr, 3);
+        wrapPosAttr.setUsage(THREE.DynamicDrawUsage);
+        wrapNormXAttr = new THREE.BufferAttribute(wrapNormX, 1);
+        wrapNormXAttr.setUsage(THREE.DynamicDrawUsage);
+        wrapGeometry.setAttribute("position", wrapPosAttr);
+        wrapGeometry.setAttribute("aColor", new THREE.BufferAttribute(wrapColors, 3));
+        wrapGeometry.setAttribute("aSize", new THREE.BufferAttribute(wrapSizes, 1));
+        wrapGeometry.setAttribute("aEnergy", new THREE.BufferAttribute(wrapEnergies, 1));
+        wrapGeometry.setAttribute("aPhase", new THREE.BufferAttribute(wrapPhases, 1));
+        wrapGeometry.setAttribute("aNormX", wrapNormXAttr);
+        const staticWrapPoints = new THREE.Points(wrapGeometry, material);
+        scene.add(staticWrapPoints);
+      }
+
       setWebglReady(true);
 
       let t = 0;
@@ -754,9 +853,9 @@ export const ParticleWordmark: React.FC<{
         t += 0.016;
         pointer.speed *= 0.85;
 
-        // Gentle 3D depth parallax tilt toward pointer across the hero lockup.
-        const targetRotY = pointer.ndcX * (count > wordmarkCount ? 0.042 : 0.085);
-        const targetRotX = -pointer.ndcY * (count > wordmarkCount ? 0.03 : 0.06);
+        // Gentle 3D depth parallax tilt toward pointer across the Vizzard wordmark.
+        const targetRotY = pointer.ndcX * 0.055;
+        const targetRotX = -pointer.ndcY * 0.038;
         cloudGroup.rotation.y += (targetRotY - cloudGroup.rotation.y) * 0.07;
         cloudGroup.rotation.x += (targetRotX - cloudGroup.rotation.x) * 0.07;
 
@@ -781,13 +880,15 @@ export const ParticleWordmark: React.FC<{
           let vy = velY[i];
           let vz = velZ[i];
 
-          // Subtle continuous internal circulation and depth wave keeping typography & wrap sharp.
-          const isWrap = i >= wordmarkCount;
-          const idleScale = isWrap ? 0.24 : 1;
+          // Anchor the bottom tip of lowercase "a"'s trail smoothly onto the still search bar rim.
+          const isTrail = i >= wordmarkCount;
+          const trailT = isTrail && trailCount > 1 ? (i - wordmarkCount) / (trailCount - 1) : 0;
+          const motionWeight = isTrail ? 1 - trailT : 1;
+
           const wave = Math.sin(t * 1.35 - flowPhase);
-          const orbitX = (Math.cos(t * 1.1 + phase) * 0.85 + Math.cos(t * 0.8 - flowPhase) * 0.4) * idleScale;
-          const orbitY = (Math.sin(t * 1.0 + phase * 1.1) * 0.72 + wave * 0.55) * idleScale;
-          const orbitZ = Math.sin(t * 1.25 + phase * 0.9 - flowPhase * 0.6) * (isWrap ? 1.8 : 6.5);
+          const orbitX = (Math.cos(t * 1.1 + phase) * 0.85 + Math.cos(t * 0.8 - flowPhase) * 0.4) * motionWeight;
+          const orbitY = (Math.sin(t * 1.0 + phase * 1.1) * 0.72 + wave * 0.55) * motionWeight;
+          const orbitZ = Math.sin(t * 1.25 + phase * 0.9 - flowPhase * 0.6) * 6.5 * motionWeight;
 
           const idleX = orbitX * depth;
           const idleY = orbitY * depth;
@@ -902,6 +1003,7 @@ export const ParticleWordmark: React.FC<{
       resizeObserver?.disconnect();
       materialRef.current = null;
       geometry?.dispose();
+      wrapGeometry?.dispose();
       material?.dispose();
       renderer?.dispose();
       host.replaceChildren();
