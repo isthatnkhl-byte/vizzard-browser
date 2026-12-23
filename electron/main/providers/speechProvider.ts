@@ -108,6 +108,7 @@ function runPowerShell(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
       {
+        stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         env: { ...process.env, ...extraEnv },
       },

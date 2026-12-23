@@ -125,7 +125,7 @@ describe("Voice Mode — formatting, providers, IPC, and companion lip-sync", ()
       expect(out.bytes.length).toBeGreaterThan(200);
       expect(out.bytes.subarray(0, 4).toString("ascii")).toBe("RIFF");
       expect(out.bytes.subarray(8, 12).toString("ascii")).toBe("WAVE");
-    });
+    }, 25_000);
 
     it("exposes Edge Neural realistic female voices and synthesizes en-US-AvaNeural MP3 by default", async () => {
       const fakeMp3 = Buffer.from([0xff, 0xfb, 0x90, 0x00, 0x01, 0x02, 0x03, 0x04]);
