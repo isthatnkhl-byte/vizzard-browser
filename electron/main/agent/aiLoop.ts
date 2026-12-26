@@ -98,6 +98,15 @@ import {
   type ToolExecutor,
   wrapUntrusted,
 } from "./toolExecutor";
+import {
+  buildActiveTools,
+  detectToolGroupsForPrompt,
+  formatLoadedToolResult,
+  getToolGroupForName,
+  parseRequestedToolGroups,
+  type LazyToolGroupId,
+} from "./toolGroups";
+import { ActionLocatorCacheStore } from "./actionCache";
 import { WorkflowScriptsStore } from "./workflowScripts";
 import {
   CoordinatorHandoffGuard,
@@ -212,6 +221,7 @@ const READ_ONLY_TURN_TOOLS = new Set([
   "fetch_content",
   "external_mcp_servers",
   "external_mcp_tools",
+  "load_tools",
   "task",
   "send_message",
 ]);
@@ -370,6 +380,8 @@ export class AiAgentLoop {
   private readonly integrations?: McpIntegrationPort;
   private readonly keepOutStore?: KeepOutStore;
   private readonly workflowScripts: WorkflowScriptsStore;
+  private readonly actionCache: ActionLocatorCacheStore;
+  private readonly loadedToolGroups = new Set<LazyToolGroupId>();
   private readonly hydratedMcpServers = new Set<string>();
   private readonly recallMemory?: (
     query: string,
@@ -471,8 +483,10 @@ export class AiAgentLoop {
     this.contextOutput = createContextOutput(join(baseDataDir, "outputs"));
     this.checkpoints = new SessionCheckpointStore(join(baseDataDir, "sessions"));
     this.workflowScripts = new WorkflowScriptsStore({ database: opts.database });
+    this.actionCache = new ActionLocatorCacheStore({ database: opts.database });
     this.toolExecutor.configureRuntimeAdapters?.({
       workflowScripts: this.workflowScripts,
+      actionCache: this.actionCache,
       runSubagents: (req) => this.runDelegatedSubagents(req),
     });
   }
@@ -518,6 +532,13 @@ export class AiAgentLoop {
 
     for (let step = 0; step < MAX_AGENT_STEPS; step++) {
       ctx.signal.throwIfAborted();
+      const stepTaskTools = buildActiveTools({
+        baseTools: AGENT_TOOL_DEFINITIONS,
+        externalTools: EXTERNAL_MCP_TOOL_DEFINITIONS,
+        loadedGroups: this.loadedToolGroups,
+        hasExternalMcp: taskCtxPrompt.hasExternalMcp,
+        includeLoadTool: true,
+      });
       const { turns: pruned } = pruneRecentImages(closeInterruptedConversationTurns(scratch));
       const reply = await this.callProvider(
         ai,
@@ -527,7 +548,7 @@ export class AiAgentLoop {
         pruned,
         ctx.signal,
         {
-          tools: taskCtxPrompt.turnTools,
+          tools: stepTaskTools,
           stableCache: taskCtxPrompt.stableCache,
           moveOwnerFirst: taskCtxPrompt.moveOwnerFirst,
         },
@@ -565,18 +586,30 @@ export class AiAgentLoop {
         reply.toolCalls.map(async (tc) => {
           let out: { output: string; isError?: boolean };
           try {
-            out = await stepAdmissions.run((sig) =>
-              this.toolExecutor.execute({
-                toolCallId: tc.id,
-                sessionId: ctx.sessionId,
-                name: tc.name,
-                input: tc.input,
-                turnId: ctx.turnId,
-                threadId: ctx.threadId,
-                flattenPresentationOnRetry: progress.rejected(tc.name),
-                signal: sig,
-              }),
-            );
+            if (tc.name === "load_tools") {
+              const requested = parseRequestedToolGroups(tc.input);
+              const res = formatLoadedToolResult(requested, {
+                allTools: [...AGENT_TOOL_DEFINITIONS, ...EXTERNAL_MCP_TOOL_DEFINITIONS],
+                hasExternalMcp: taskCtxPrompt.hasExternalMcp,
+              });
+              for (const g of res.loaded) this.loadedToolGroups.add(g);
+              out = { output: res.output };
+            } else {
+              const lazyGroup = getToolGroupForName(tc.name);
+              if (lazyGroup) this.loadedToolGroups.add(lazyGroup);
+              out = await stepAdmissions.run((sig) =>
+                this.toolExecutor.execute({
+                  toolCallId: tc.id,
+                  sessionId: ctx.sessionId,
+                  name: tc.name,
+                  input: tc.input,
+                  turnId: ctx.turnId,
+                  threadId: ctx.threadId,
+                  flattenPresentationOnRetry: progress.rejected(tc.name),
+                  signal: sig,
+                }),
+              );
+            }
           } catch (err) {
             out = {
               output: err instanceof Error ? err.message : String(err),
@@ -1059,6 +1092,7 @@ export class AiAgentLoop {
     this.lastCachedProvider = undefined;
     this.lastCachedModel = undefined;
     this.coordinatorGuard.markReplied();
+    this.loadedToolGroups.clear();
     this.toolExecutor.clearCache();
     this.syncCurrentSessionSnapshot("idle");
     this.publish();
@@ -1090,6 +1124,7 @@ export class AiAgentLoop {
     this.lastCachedProvider = undefined;
     this.lastCachedModel = undefined;
     this.coordinatorGuard.markReplied();
+    this.loadedToolGroups.clear();
     this.toolExecutor.clearCache();
     this.syncCurrentSessionSnapshot("idle");
     this.publish();
@@ -1133,6 +1168,7 @@ export class AiAgentLoop {
     this.lastCachedProvider = undefined;
     this.lastCachedModel = undefined;
     this.coordinatorGuard.markReplied();
+    this.loadedToolGroups.clear();
     this.toolExecutor.clearCache();
     this.publish();
   }
@@ -1929,6 +1965,7 @@ export class AiAgentLoop {
           "tab_scroll_until",
           "tab_press_key",
           "tab_run",
+          "tab_webmcp_call",
           "run_workflow_script",
         ].includes(tc.name);
         if (isBrowserTabAction) {
@@ -1978,8 +2015,19 @@ export class AiAgentLoop {
         }
         try {
           this.coordinatorGuard.assertToolAllowed(tc.name);
-          out = await stepAdmissions.run(async (admittedSignal) => {
-            const res = await this.toolExecutor.execute({
+          if (tc.name === "load_tools") {
+            const requested = parseRequestedToolGroups(tc.input);
+            const loadedRes = formatLoadedToolResult(requested, {
+              allTools: [...AGENT_TOOL_DEFINITIONS, ...EXTERNAL_MCP_TOOL_DEFINITIONS],
+              hasExternalMcp: ctx.hasExternalMcp,
+            });
+            for (const g of loadedRes.loaded) this.loadedToolGroups.add(g);
+            out = { output: loadedRes.output };
+          } else {
+            const lazyGroup = getToolGroupForName(tc.name);
+            if (lazyGroup) this.loadedToolGroups.add(lazyGroup);
+            out = await stepAdmissions.run(async (admittedSignal) => {
+              const res = await this.toolExecutor.execute({
               toolCallId: tc.id,
               sessionId: this.sessionId,
               name: tc.name,
@@ -2061,6 +2109,7 @@ export class AiAgentLoop {
             });
             return res;
           });
+          }
           if (
             tc.name === "task" &&
             !out.isError &&
@@ -2323,15 +2372,25 @@ export class AiAgentLoop {
    */
   private async collectMcpSnapshot(): Promise<{
     turnTools: AgentToolDefinition[];
+    hasExternalMcp: boolean;
+    externalServerNames: string[];
     mcpServers?: PromptContextInput["mcpServers"];
     connectedApps?: PromptContextInput["connectedApps"];
   }> {
     if (!this.integrations?.listConnections) {
-      return { turnTools: AGENT_TOOL_DEFINITIONS };
+      return {
+        turnTools: AGENT_TOOL_DEFINITIONS,
+        hasExternalMcp: false,
+        externalServerNames: [],
+      };
     }
     const connections = await this.integrations.listConnections().catch(() => []);
     if (!connections.length) {
-      return { turnTools: AGENT_TOOL_DEFINITIONS };
+      return {
+        turnTools: AGENT_TOOL_DEFINITIONS,
+        hasExternalMcp: false,
+        externalServerNames: [],
+      };
     }
 
     const hydratedEntries = await Promise.all(
@@ -2388,6 +2447,8 @@ export class AiAgentLoop {
 
     return {
       turnTools: [...AGENT_TOOL_DEFINITIONS, ...EXTERNAL_MCP_TOOL_DEFINITIONS],
+      hasExternalMcp: true,
+      externalServerNames: connections.map((c) => c.name),
       mcpServers,
       connectedApps,
     };
@@ -2415,6 +2476,7 @@ export class AiAgentLoop {
     dynamicSystemSuffix: string;
     activeScreenshotBase64?: string;
     turnTools: AgentToolDefinition[];
+    hasExternalMcp: boolean;
     stableCache?: { owner?: string; stable?: string[] };
     moveOwnerFirst?: boolean;
     commitMemory?: () => void;
@@ -2457,7 +2519,9 @@ export class AiAgentLoop {
         ? this.recallMemory(rawPrompt, this.sessionId, signal).catch(() => null)
         : Promise.resolve(null),
       this.collectMcpSnapshot(),
-      activeTabForRead ? activeTabForRead.agentDOM.readPage(true, signal).catch(() => null) : Promise.resolve(null),
+      activeTabForRead
+        ? activeTabForRead.agentDOM.readPage("auto", signal, { promptHint: rawPrompt }).catch(() => null)
+        : Promise.resolve(null),
     ]);
 
     const taskEntries: PromptTaskEntry[] = taskRecords.map((t) => ({
@@ -2552,18 +2616,35 @@ export class AiAgentLoop {
     if (activeTabForRead && activeRead) {
       activeScreenshotBase64 = activeRead.screenshotBase64;
       dynamicParts.push(
-        `<active_tab tabId="${activeTabForRead.id}" url="${redactSensitiveUrlParams(activeRead.url)}">\n` +
+        `<active_tab tabId="${activeTabForRead.id}" url="${redactSensitiveUrlParams(activeRead.url)}" viewport="${activeRead.viewport.width}x${activeRead.viewport.height}">\n` +
           wrapUntrusted("focused_element", JSON.stringify(activeRead.focusedElement ?? null)) +
           `\n</active_tab>`,
       );
     }
+
+    if (stepNum === 0 && rawPrompt.trim()) {
+      for (const group of detectToolGroupsForPrompt(rawPrompt, {
+        hasExternalMcp: mcpSnap.hasExternalMcp,
+        externalServerNames: mcpSnap.externalServerNames,
+      })) {
+        this.loadedToolGroups.add(group);
+      }
+    }
+    const activeTurnTools = buildActiveTools({
+      baseTools: AGENT_TOOL_DEFINITIONS,
+      externalTools: EXTERNAL_MCP_TOOL_DEFINITIONS,
+      loadedGroups: this.loadedToolGroups,
+      hasExternalMcp: mcpSnap.hasExternalMcp,
+      includeLoadTool: true,
+    });
 
     return {
       systemText: layer1System,
       ownerContextText: layer2Owner,
       dynamicSystemSuffix: dynamicParts.join("\n"),
       activeScreenshotBase64,
-      turnTools: mcpSnap.turnTools,
+      turnTools: activeTurnTools,
+      hasExternalMcp: mcpSnap.hasExternalMcp,
       stableCache,
       moveOwnerFirst,
       commitMemory: preparedMemory?.commit,
@@ -2988,31 +3069,47 @@ export class AiAgentLoop {
 
       const mcpSnap = await this.collectMcpSnapshot().catch(() => ({
         turnTools: AGENT_TOOL_DEFINITIONS,
+        hasExternalMcp: false,
+        externalServerNames: [] as string[],
         mcpServers: undefined,
         connectedApps: undefined,
       }));
       const coordinatorExcluded = new Set(["delegate_subagents", "send_message", "task"]);
-      const allTools = mcpSnap.turnTools.filter((t) => !coordinatorExcluded.has(t.name));
-      const allowedTools = task.readOnly
-        ? allTools.filter((t) =>
-            [
-              "tab_list",
-              "tab_read",
-              "tab_diff",
-              "tab_screenshot",
-              "tab_read_markdown",
-              "tab_find_by_text",
-              "tab_scroll",
-              "tab_wait",
-              "web_search",
-              "fetch_content",
-              "external_mcp_servers",
-              "external_mcp_tools",
-              "external_mcp_call",
-              "list_workflow_scripts",
-            ].includes(t.name),
-          )
-        : allTools;
+      const workerLoadedGroups = new Set<LazyToolGroupId>(
+        detectToolGroupsForPrompt(task.goal, {
+          hasExternalMcp: mcpSnap.hasExternalMcp,
+          externalServerNames: mcpSnap.externalServerNames,
+        }),
+      );
+      const readOnlyAllowedSet = new Set([
+        "tab_list",
+        "tab_read",
+        "tab_diff",
+        "tab_screenshot",
+        "tab_read_markdown",
+        "tab_find_by_text",
+        "tab_scroll",
+        "tab_wait",
+        "web_search",
+        "fetch_content",
+        "external_mcp_servers",
+        "external_mcp_tools",
+        "external_mcp_call",
+        "list_workflow_scripts",
+      ]);
+      const getWorkerTools = () =>
+        task.readOnly
+          ? mcpSnap.turnTools.filter(
+              (t) => !coordinatorExcluded.has(t.name) && readOnlyAllowedSet.has(t.name),
+            )
+          : buildActiveTools({
+              baseTools: AGENT_TOOL_DEFINITIONS,
+              externalTools: EXTERNAL_MCP_TOOL_DEFINITIONS,
+              loadedGroups: workerLoadedGroups,
+              hasExternalMcp: mcpSnap.hasExternalMcp,
+              includeLoadTool: true,
+              excludeNames: coordinatorExcluded,
+            });
 
       const workerSystem = [
         `You are an isolated Vizzard subagent assigned role "${task.role}" (worker session "${branch.id}").`,
@@ -3058,7 +3155,7 @@ export class AiAgentLoop {
             undefined,
             turns,
             workerSignal,
-            { tools: allowedTools },
+            { tools: getWorkerTools() },
           );
 
           if (!reply.toolCalls.length) {
@@ -3106,17 +3203,32 @@ export class AiAgentLoop {
             reply.toolCalls.map(async (tc, cIdx) => {
               let out: { output: string; isError?: boolean; screenshotBase64?: string };
               try {
-                out = await stepAdmissions.run(async (admittedSignal) =>
-                  this.toolExecutor.execute({
-                    toolCallId: tc.id,
-                    sessionId: workerSessionId,
-                    name: tc.name,
-                    input: tc.input,
-                    turnId: req.turnId,
-                    threadId: rootThreadId,
-                    signal: admittedSignal,
-                  }),
-                );
+                if (!task.readOnly && tc.name === "load_tools") {
+                  const requested = parseRequestedToolGroups(tc.input);
+                  const loadedRes = formatLoadedToolResult(requested, {
+                    allTools: [...AGENT_TOOL_DEFINITIONS, ...EXTERNAL_MCP_TOOL_DEFINITIONS],
+                    hasExternalMcp: mcpSnap.hasExternalMcp,
+                    excludeNames: coordinatorExcluded,
+                  });
+                  for (const g of loadedRes.loaded) workerLoadedGroups.add(g);
+                  out = { output: loadedRes.output };
+                } else {
+                  if (!task.readOnly) {
+                    const lazyGroup = getToolGroupForName(tc.name);
+                    if (lazyGroup) workerLoadedGroups.add(lazyGroup);
+                  }
+                  out = await stepAdmissions.run(async (admittedSignal) =>
+                    this.toolExecutor.execute({
+                      toolCallId: tc.id,
+                      sessionId: workerSessionId,
+                      name: tc.name,
+                      input: tc.input,
+                      turnId: req.turnId,
+                      threadId: rootThreadId,
+                      signal: admittedSignal,
+                    }),
+                  );
+                }
               } catch (err) {
                 if (err instanceof AdmissionPausedError) {
                   out = { output: err.message, isError: true };

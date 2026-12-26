@@ -951,19 +951,118 @@ export function formatGroupTitle(run: ActionGroupRun, tabs?: TabSnapshot[]): str
   }
 }
 
+const ActionGroupDetails: React.FC<{
+  items: ToolCallLog[];
+  tabs?: TabSnapshot[];
+  onFocusTab?: (tabId?: string, url?: string) => void;
+}> = ({ items, tabs, onFocusTab }) => (
+  <div className="action-detail-list">
+    {items.map((tc) => {
+      const tcUrl = extractUrlFromTool(tc);
+      const tcTabId = extractTabIdFromTool(tc);
+      const tcTab = findMatchingTab(tabs, tcTabId, tcUrl);
+      const formattedAction = formatToolActionDisplay(tc, tabs);
+      const searchItems = tc.name === "web_search" ? parseWebSearchOutput(tc.output) : [];
+      const cleanedOutput = tc.output ? stripUntrustedEnvelope(tc.output) : "";
+
+      return (
+        <div key={tc.id} className="action-detail-item">
+          <div className="action-detail-head">
+            <span className="action-detail-title">
+              {(tcTab?.faviconUrl || tcUrl) && (
+                <SiteLogo faviconUrl={tcTab?.faviconUrl} pageUrl={tcUrl} size={12} />
+              )}
+              <span className="action-detail-verb">{formattedAction.label}</span>
+              {formattedAction.targetPill && (
+                <span className="action-target-pill" title={formattedAction.targetPill}>
+                  {formattedAction.targetPill}
+                </span>
+              )}
+            </span>
+            <span className="action-detail-meta">
+              <span className={`action-detail-status status-${tc.status}`}>
+                {tc.status === "complete"
+                  ? "Done"
+                  : tc.status === "running"
+                    ? "Running"
+                    : tc.status === "error"
+                      ? "Failed"
+                      : tc.status}
+                {tc.finishedAt && tc.startedAt
+                  ? ` · ${formatDurationSeconds(tc.finishedAt - tc.startedAt)}`
+                  : ""}
+              </span>
+              {onFocusTab && (tcTab?.id || tcTabId || tcUrl) && (
+                <button
+                  type="button"
+                  className="action-redirect-btn compact"
+                  title={tcTab?.id || tcTabId ? "Switch to tab" : "Open link in tab"}
+                  aria-label="Redirect to tab"
+                  onClick={() => onFocusTab(tcTab?.id ?? tcTabId, tcTab?.url ?? tcUrl)}
+                >
+                  <IconExternalLink size={11} />
+                </button>
+              )}
+            </span>
+          </div>
+          {searchItems.length > 0 ? (
+            <div className="trace-search-list">
+              {searchItems.map((sr) => (
+                <button
+                  key={sr.url}
+                  type="button"
+                  className="trace-search-item"
+                  onClick={() => onFocusTab?.(findMatchingTab(tabs, undefined, sr.url)?.id, sr.url)}
+                >
+                  <span className="trace-search-item-head">
+                    <SiteLogo
+                      faviconUrl={findMatchingTab(tabs, undefined, sr.url)?.faviconUrl}
+                      pageUrl={sr.url}
+                      size={12}
+                    />
+                    <strong>{sr.title}</strong>
+                    <IconExternalLink size={11} />
+                  </span>
+                  {sr.snippet && <span className="trace-search-snippet">{sr.snippet}</span>}
+                </button>
+              ))}
+            </div>
+          ) : cleanedOutput ? (
+            <pre className="trace-detail-output">{cleanedOutput}</pre>
+          ) : (
+            <div className="trace-detail-empty">
+              {tc.status === "running" ? "Step in progress" : "No output returned"}
+            </div>
+          )}
+        </div>
+      );
+    })}
+  </div>
+);
+
 export const ExecutionTraceMatrix: React.FC<{
   toolCalls: ToolCallLog[];
   compact?: boolean;
   tabs?: TabSnapshot[];
   onFocusTab?: (tabId?: string, url?: string) => void;
-}> = ({ toolCalls, compact = false, tabs, onFocusTab }) => {
-  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  expandedKeys?: Record<string, boolean>;
+  onToggleExpand?: (runKey: string) => void;
+}> = ({ toolCalls, compact = false, tabs, onFocusTab, expandedKeys, onToggleExpand }) => {
+  const [localExpandedKeys, setLocalExpandedKeys] = useState<Record<string, boolean>>({});
+  const effectiveExpanded = expandedKeys ?? localExpandedKeys;
+  const toggleRunKey = (key: string) => {
+    if (onToggleExpand) {
+      onToggleExpand(key);
+    } else {
+      setLocalExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+    }
+  };
   const runs = groupToolCallsChronologically(toolCalls);
 
   return (
     <div className={`action-timeline ${compact ? "compact" : ""}`}>
       {runs.map((run) => {
-        const isOpen = expandedKey === run.key;
+        const isOpen = Boolean(effectiveExpanded[run.key]);
         const count = run.items.length;
         const matchedRunTab = findMatchingTab(tabs, run.primaryTabId, run.primaryUrl);
         const redirectTabId = matchedRunTab?.id ?? run.primaryTabId;
@@ -975,8 +1074,8 @@ export const ExecutionTraceMatrix: React.FC<{
             <div className="action-timeline-header">
               <button
                 type="button"
-                className="action-timeline-row"
-                onClick={() => setExpandedKey((prev) => (prev === run.key ? null : run.key))}
+                className={`action-timeline-row ${isOpen ? "is-open" : ""}`}
+                onClick={() => toggleRunKey(run.key)}
               >
                 {run.urls.length > 0 ? (
                   <span className="action-site-stack" aria-hidden="true">
@@ -986,9 +1085,9 @@ export const ExecutionTraceMatrix: React.FC<{
                         <span
                           key={u}
                           className="action-site-tile"
-                          style={idx > 0 ? { marginLeft: -8 } : undefined}
+                          style={idx > 0 ? { marginLeft: -6 } : undefined}
                         >
-                          <SiteLogo faviconUrl={t?.faviconUrl} pageUrl={u} size={14} />
+                          <SiteLogo faviconUrl={t?.faviconUrl} pageUrl={u} size={12} />
                         </span>
                       );
                     })}
@@ -996,17 +1095,20 @@ export const ExecutionTraceMatrix: React.FC<{
                 ) : (
                   <span className="action-icon-tile" aria-hidden="true">
                     {run.category === "search" ? (
-                      <IconSearch size={15} />
+                      <IconSearch size={12} />
                     ) : run.category === "create" ? (
-                      <IconFileText size={15} />
+                      <IconFileText size={12} />
                     ) : (
-                      <IconTerminal size={15} />
+                      <IconTerminal size={12} />
                     )}
-                    {count > 1 && <span className="action-count-tag">{count}</span>}
                   </span>
                 )}
 
                 <span className="action-row-title">{formatGroupTitle(run, tabs)}</span>
+                {count > 1 && <span className="trace-group-count">{count}</span>}
+                <span className={`agent-thinking-chevron ${isOpen ? "is-open" : ""}`}>
+                  <IconChevronDown size={12} />
+                </span>
               </button>
 
               {canRedirect && (
@@ -1020,92 +1122,13 @@ export const ExecutionTraceMatrix: React.FC<{
                     onFocusTab?.(redirectTabId, redirectUrl);
                   }}
                 >
-                  <IconExternalLink size={12} />
+                  <IconExternalLink size={11} />
                 </button>
               )}
             </div>
 
             {isOpen && (
-              <div className="action-detail-list">
-                {run.items.map((tc) => {
-                  const tcUrl = extractUrlFromTool(tc);
-                  const tcTabId = extractTabIdFromTool(tc);
-                  const tcTab = findMatchingTab(tabs, tcTabId, tcUrl);
-                  const formattedAction = formatToolActionDisplay(tc, tabs);
-                  const searchItems = tc.name === "web_search" ? parseWebSearchOutput(tc.output) : [];
-                  const cleanedOutput = tc.output ? stripUntrustedEnvelope(tc.output) : "";
-
-                  return (
-                    <div key={tc.id} className="action-detail-item">
-                      <div className="action-detail-head">
-                        <span className="action-detail-title">
-                          {(tcTab?.faviconUrl || tcUrl) && (
-                            <SiteLogo faviconUrl={tcTab?.faviconUrl} pageUrl={tcUrl} size={12} />
-                          )}
-                          <span>{formattedAction.label}</span>
-                          {formattedAction.targetPill && (
-                            <span className="action-target-pill">{formattedAction.targetPill}</span>
-                          )}
-                        </span>
-                        <span className="action-detail-meta">
-                          <span className={`action-detail-status status-${tc.status}`}>
-                            {tc.status === "complete"
-                              ? "Done"
-                              : tc.status === "running"
-                                ? "Running"
-                                : tc.status === "error"
-                                  ? "Failed"
-                                  : tc.status}
-                            {tc.finishedAt && tc.startedAt
-                              ? ` · ${formatDurationSeconds(tc.finishedAt - tc.startedAt)}`
-                              : ""}
-                          </span>
-                          {onFocusTab && (tcTab?.id || tcTabId || tcUrl) && (
-                            <button
-                              type="button"
-                              className="action-redirect-btn"
-                              title={tcTab?.id || tcTabId ? "Switch to tab" : "Open link in tab"}
-                              aria-label="Redirect to tab"
-                              onClick={() => onFocusTab(tcTab?.id ?? tcTabId, tcTab?.url ?? tcUrl)}
-                            >
-                              <IconExternalLink size={11} />
-                            </button>
-                          )}
-                        </span>
-                      </div>
-                      {searchItems.length > 0 ? (
-                        <div className="trace-search-list">
-                          {searchItems.map((sr) => (
-                            <button
-                              key={sr.url}
-                              type="button"
-                              className="trace-search-item"
-                              onClick={() => onFocusTab?.(findMatchingTab(tabs, undefined, sr.url)?.id, sr.url)}
-                            >
-                              <span className="trace-search-item-head">
-                                <SiteLogo
-                                  faviconUrl={findMatchingTab(tabs, undefined, sr.url)?.faviconUrl}
-                                  pageUrl={sr.url}
-                                  size={13}
-                                />
-                                <strong>{sr.title}</strong>
-                                <IconExternalLink size={11} />
-                              </span>
-                              {sr.snippet && <span className="trace-search-snippet">{sr.snippet}</span>}
-                            </button>
-                          ))}
-                        </div>
-                      ) : cleanedOutput ? (
-                        <pre className="trace-detail-output">{cleanedOutput}</pre>
-                      ) : (
-                        <div className="trace-detail-empty">
-                          {tc.status === "running" ? "Step in progress" : "No output returned"}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+              <ActionGroupDetails items={run.items} tabs={tabs} onFocusTab={onFocusTab} />
             )}
           </div>
         );
@@ -2039,6 +2062,13 @@ export const AgentMessageCard: React.FC<{
               compact={compact}
               tabs={tabs}
               onFocusTab={onFocusTab}
+              expandedKeys={expandedRunKeys}
+              onToggleExpand={(runKey) =>
+                setExpandedRunKeys((prev) => ({
+                  ...prev,
+                  [runKey]: !prev[runKey],
+                }))
+              }
             />
           </div>
         )}
@@ -2064,10 +2094,10 @@ export const AgentMessageCard: React.FC<{
                     >
                       <span>{runTitle}</span>
                       {run.items.length > 1 && (
-                        <span className="trace-group-count">({run.items.length})</span>
+                        <span className="trace-group-count">{run.items.length}</span>
                       )}
                       <span className={`agent-thinking-chevron ${isRunOpen ? "is-open" : ""}`}>
-                        <IconChevronDown size={13} />
+                        <IconChevronDown size={12} />
                       </span>
                     </button>
                     {runFavicons.length > 0 && (
@@ -2077,11 +2107,11 @@ export const AgentMessageCard: React.FC<{
                             key={site.key}
                             type="button"
                             className="trace-crescent-favicon-item"
-                            style={idx > 0 ? { marginLeft: -7, zIndex: idx + 1 } : { zIndex: 1 }}
+                            style={idx > 0 ? { marginLeft: -6, zIndex: idx + 1 } : { zIndex: 1 }}
                             title={site.host}
                             onClick={() => onFocusTab?.(site.tabId, site.url)}
                           >
-                            <SiteLogo faviconUrl={site.faviconUrl} pageUrl={site.url} size={14} />
+                            <SiteLogo faviconUrl={site.faviconUrl} pageUrl={site.url} size={13} />
                           </button>
                         ))}
                       </div>
@@ -2089,9 +2119,8 @@ export const AgentMessageCard: React.FC<{
                   </div>
                   {isRunOpen && (
                     <div className="trace-group-expanded-body">
-                      <ExecutionTraceMatrix
-                        toolCalls={run.items}
-                        compact={compact}
+                      <ActionGroupDetails
+                        items={run.items}
                         tabs={tabs}
                         onFocusTab={onFocusTab}
                       />

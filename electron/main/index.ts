@@ -65,6 +65,7 @@ import {
   applyGlobalDohConfig,
   applyPendingOriginLocalStorage,
   applyWorkspaceProxy,
+  buildChromeUserAgentDataShimScript,
   clearAndRotateIncognitoSession,
   clearWorkspaceSessionData,
   copyWorkspacePartitionData,
@@ -77,6 +78,7 @@ import {
   isProtectedIdentityHost,
 } from "./browser/sessionManager";
 import { SiteInfoPopoverController } from "./browser/siteInfoPopover";
+import { OmniboxSuggestOverlayController } from "./browser/omniboxSuggestOverlay";
 import {
   OmniboxNotchController,
   ToolsNotchController,
@@ -437,11 +439,13 @@ function createAppWindow(shellState: DesktopShellState): void {
   const popoverPreloadPath = path.join(__dirname, "../preload/popoverPreload.js");
   const tabHoverPreview = new TabHoverPreviewController(mainWindow);
   const siteInfoPopover = new SiteInfoPopoverController(mainWindow, popoverPreloadPath);
+  const omniboxSuggestOverlay = new OmniboxSuggestOverlayController(mainWindow, popoverPreloadPath);
   const omniboxNotch = new OmniboxNotchController(mainWindow, popoverPreloadPath);
   const toolsNotch = new ToolsNotchController(mainWindow, popoverPreloadPath);
   const hideTopNotches = (immediate = false) => {
     omniboxNotch.hide(immediate);
     toolsNotch.hide(immediate);
+    omniboxSuggestOverlay.hide();
   };
   let lastOmniboxAnchorRect: import("../../shared/types").LayoutViewportRect = {
     x: 260,
@@ -685,7 +689,8 @@ function createAppWindow(shellState: DesktopShellState): void {
       | "open-url"
       | "toggle-reader"
       | "toggle-bookmarks-bar"
-      | "sync-layout",
+      | "sync-layout"
+      | "omnibox-suggest-done",
     extras?: {
       drawer?:
         | "vpn"
@@ -700,7 +705,13 @@ function createAppWindow(shellState: DesktopShellState): void {
       url?: string;
     },
   ) => {
-    if (kind !== "open-url" && kind !== "sync-layout" && uiView && !uiView.webContents.isDestroyed()) {
+    if (
+      kind !== "open-url" &&
+      kind !== "sync-layout" &&
+      kind !== "omnibox-suggest-done" &&
+      uiView &&
+      !uiView.webContents.isDestroyed()
+    ) {
       uiView.webContents.focus();
     }
     uiCommandSeq += 1;
@@ -3092,6 +3103,24 @@ function createAppWindow(shellState: DesktopShellState): void {
       return;
     }
 
+    if (senderId === omniboxSuggestOverlay.webContentsId && action?.scope === "omnibox-suggest") {
+      omniboxSuggestOverlay.hide();
+      if (action.type === "select" && action.item) {
+        const sel = action.item as import("../../shared/searchSuggestions").SearchSuggestionItem;
+        if (sel.kind === "tab" && typeof sel.tabId === "string" && sel.tabId) {
+          tabPool.focusTab(sel.tabId);
+        } else {
+          const active = tabPool.getActiveTab();
+          const input = sel.targetUrl || sel.queryText || "";
+          if (active && input) {
+            tabPool.navigateTab(active.id, input);
+          }
+        }
+        publishUiCommand("omnibox-suggest-done");
+      }
+      return;
+    }
+
     if (senderId === siteInfoPopover.webContentsId && action?.scope === "siteinfo") {
       if (action.type === "close") {
         siteInfoPopover.hide();
@@ -3617,14 +3646,22 @@ function createAppWindow(shellState: DesktopShellState): void {
 
   const onGetFingerprintScriptFromTab = (event: Electron.IpcMainEvent) => {
     try {
+      const topUrl = event.sender?.getURL?.() || "";
+      const frameUrl = event.senderFrame?.url || topUrl;
+      if (topUrl.startsWith("vizzard://") || frameUrl.startsWith("vizzard://")) {
+        event.returnValue = "";
+        return;
+      }
       const senderSession = event.sender.session;
       const sourceTab = tabPool?.findTabByWebContents(event.sender);
       const wsHint =
         sourceTab?.workspaceId ??
         (senderSession === getIncognitoSession() ? INCOGNITO_WORKSPACE_ID : undefined);
-      event.returnValue = senderSession
+      const uaDataShim = buildChromeUserAgentDataShimScript(process.versions.chrome || "136.0.0.0");
+      const fpScript = senderSession
         ? vpnManager.getFingerprintScriptForSession(senderSession, wsHint)
         : "";
+      event.returnValue = fpScript ? `${uaDataShim}\n${fpScript}` : uaDataShim;
     } catch {
       event.returnValue = "";
     }
@@ -3684,6 +3721,12 @@ function createAppWindow(shellState: DesktopShellState): void {
     siteInfoPopover.hide();
     autofillPopover.hide();
   };
+  const onTabScrolled = (event: Electron.IpcMainEvent) => {
+    const tab = tabPool?.findTabByWebContents(event.sender);
+    if (!tab) return;
+    if (tabPool?.getActiveTabId() !== tab.id) return;
+    tab.scheduleTopThemeSample(70);
+  };
 
   ipcMain.on("vizzard:get-fingerprint-script", onGetFingerprintScriptFromTab);
   ipcMain.on("vizzard:get-webmcp-script", onGetWebMcpScriptFromTab);
@@ -3697,6 +3740,7 @@ function createAppWindow(shellState: DesktopShellState): void {
   ipcMain.on("vizzard:popover-action", onPopoverAction);
   ipcMain.on("vizzard:login-detected", onLoginDetectedFromTab);
   ipcMain.on("vizzard:tab-pointerdown", onTabPointerDown);
+  ipcMain.on("vizzard:tab-scrolled", onTabScrolled);
   mainWindow.once("closed", () => {
     ipcMain.removeListener("vizzard:get-fingerprint-script", onGetFingerprintScriptFromTab);
     ipcMain.removeListener("vizzard:get-webmcp-script", onGetWebMcpScriptFromTab);
@@ -3710,6 +3754,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     ipcMain.removeListener("vizzard:popover-action", onPopoverAction);
     ipcMain.removeListener("vizzard:login-detected", onLoginDetectedFromTab);
     ipcMain.removeListener("vizzard:tab-pointerdown", onTabPointerDown);
+    ipcMain.removeListener("vizzard:tab-scrolled", onTabScrolled);
   });
 
   ipc.handle("profile:add-google", (p) => {
@@ -4115,6 +4160,25 @@ function createAppWindow(shellState: DesktopShellState): void {
     return { ok: true };
   });
 
+  ipc.handle("omnibox:suggest-show", async (p) => {
+    const wsId = tabPool.getActiveTab()?.workspaceId || getEffectiveWorkspaceId();
+    const wsSettings = store.getSettings(wsId);
+    const theme = wsSettings.theme === "light" ? "light" : "dark";
+    const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
+    await omniboxSuggestOverlay.show(p.anchorRect, {
+      items: p.items,
+      selectedIndex: p.selectedIndex,
+      theme,
+      isIncognito: p.isIncognito,
+      accentHex,
+    });
+    return { ok: true };
+  });
+  ipc.handle("omnibox:suggest-hide", () => {
+    omniboxSuggestOverlay.hide();
+    return { ok: true };
+  });
+
   const buildOmniboxNotchState = (focusInput = false, selectAll = true): OmniboxNotchState => {
     const active = tabPool.getActiveTab();
     const snap = active?.getSnapshot();
@@ -4259,6 +4323,10 @@ function createAppWindow(shellState: DesktopShellState): void {
   });
 
   ipc.handle("notch:tools-show", async (p) => {
+    if (p.toggle && toolsNotch.isOpen()) {
+      toolsNotch.hide();
+      return { open: false };
+    }
     lastToolsAnchorRect = p.anchorRect;
     omniboxNotch.hide();
     tabHoverPreview.hide();
@@ -5615,6 +5683,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     extensionPopup.destroy();
     tabHoverPreview.destroy();
     siteInfoPopover.destroy();
+    omniboxSuggestOverlay.destroy();
     omniboxNotch.destroy();
     toolsNotch.destroy();
     autofillPopover.destroy();
@@ -5703,7 +5772,7 @@ function runMainProcess(): void {
   );
   app.commandLine.appendSwitch(
     "disable-features",
-    ["HardwareMediaKeyHandling", "Dtls13", "WebRtcPqcForDtls"].join(","),
+    ["HardwareMediaKeyHandling", "Dtls13", "WebRtcPqcForDtls", "FedCm"].join(","),
   );
 
   app.on("second-instance", (_event, argv) => {

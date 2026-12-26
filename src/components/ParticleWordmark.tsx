@@ -244,6 +244,7 @@ const VERTEX_SHADER = `
   attribute vec3 aColor;
   uniform float uPixelRatio;
   uniform float uCamDist;
+  uniform float uIsLight;
   varying vec3 vColor;
   varying float vEnergy;
   varying float vPhase;
@@ -256,7 +257,8 @@ const VERTEX_SHADER = `
     vNormX = aNormX;
     vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
     float perspective = uCamDist / max(90.0, -mvPosition.z);
-    gl_PointSize = clamp(aSize * uPixelRatio * perspective * (0.94 + aEnergy * 0.32), 1.3, 18.0);
+    float themeScale = 1.0 + uIsLight * 0.44;
+    gl_PointSize = clamp(aSize * themeScale * uPixelRatio * perspective * (0.94 + aEnergy * 0.32), 1.3, 24.0);
     gl_Position = projectionMatrix * mvPosition;
   }
 `;
@@ -282,21 +284,25 @@ const FRAGMENT_SHADER = `
     float isWhiteOutliner = smoothstep(0.75, 0.82, luma);
 
     if (uIsLight > 0.5) {
-      vec3 deepAccent = uAccentColor * (0.48 + 0.44 * bodyRamp);
-      vec3 inkHighlight = mix(uAccentColor * 0.22, vec3(0.06, 0.09, 0.14), 0.72);
-      vec3 finalCol = mix(deepAccent, inkHighlight, isWhiteOutliner);
+      // High-contrast rich jewel shading for light backgrounds: deep vibrant accent contour + saturated body + clean pearl highlights (no charcoal soot).
+      vec3 deepJewel = uAccentColor * (0.64 + 0.36 * bodyRamp);
+      vec3 contourRich = mix(uAccentColor * 0.42, uSecondaryColor * 0.48, 0.24);
+      vec3 sheenHighlight = mix(uAccentColor * 0.92, vec3(1.0, 1.0, 1.0), 0.34);
+      float shineSplit = smoothstep(0.35, 0.85, 0.5 + 0.5 * sin(vPhase * 3.1 + vNormX * 6.0));
+      vec3 accentVariant = mix(contourRich, sheenHighlight, shineSplit * 0.42);
+      vec3 finalCol = mix(deepJewel, accentVariant, isWhiteOutliner);
       float hoverLift = vEnergy * 0.16 * (1.0 - isWhiteOutliner);
-      finalCol = mix(finalCol, uAccentColor * 1.15, hoverLift);
-      float alpha = clamp(dotMask * mix(0.84 + 0.14 * bodyRamp, 0.96, isWhiteOutliner), 0.0, 1.0);
+      finalCol = mix(finalCol, uAccentColor * 1.12, hoverLift);
+      float alpha = clamp(dotMask * mix(0.86 + 0.12 * bodyRamp, 0.97, isWhiteOutliner), 0.0, 1.0);
       gl_FragColor = vec4(finalCol, alpha);
     } else {
       // Pure saturated theme accent dots (no secondary-hue bleed or milky white centers)
       // strictly separated from crisp pure white outliner/highlight dots.
-      vec3 pureTheme = uAccentColor * (0.64 + 0.48 * bodyRamp);
+      vec3 pureTheme = uAccentColor * (0.68 + 0.52 * bodyRamp);
       pureTheme += uAccentColor * (vEnergy * 0.18);
       vec3 finalCol = mix(pureTheme, vec3(1.0, 1.0, 1.0), isWhiteOutliner);
       float alpha = clamp(
-        dotMask * mix(0.74 + 0.24 * bodyRamp + vEnergy * 0.12, 0.98, isWhiteOutliner),
+        dotMask * mix(0.78 + 0.22 * bodyRamp + vEnergy * 0.12, 0.98, isWhiteOutliner),
         0.0,
         1.0
       );
@@ -621,14 +627,17 @@ export const ParticleWordmark: React.FC<{
         }
       }
       const inkCenterNorm = ((minX + maxX) * 0.5) / sampleW;
-      const expandScale = 1.07;
-      const opticalCenterX = 0.486;
-      const transformNormX = (nx: number) => opticalCenterX + (nx - inkCenterNorm) * expandScale;
-      const transformNormY = (ny: number) => 0.5 + (ny - 0.5) * expandScale;
-      trailAnchorX = transformNormX(0.6243);
-      trailAnchorY = transformNormY(0.7188);
+      const inkSpanNorm = Math.max(0.2, (maxX - minX) / sampleW);
+      // Stretch horizontally to cleanly fill full search bar width with balanced inter-letter breathing room.
+      const expandScaleX = 0.96 / inkSpanNorm;
+      const expandScaleY = 1.07;
+      const opticalCenterX = 0.496;
+      const transformNormX = (nx: number) => opticalCenterX + (nx - inkCenterNorm) * expandScaleX;
+      const transformNormY = (ny: number) => 0.5 + (ny - 0.5) * expandScaleY;
+      trailAnchorX = transformNormX(0.624);
+      trailAnchorY = transformNormY(0.704);
 
-      // Written letter interior = pure rich theme color; outside perimeter contour = crisp white outliners.
+      // Pure theme color letters with crisp white outside outliners AND subtle inner white ridge sparkles.
       const isOpaqueAt = (px: number, py: number): boolean =>
         px >= 0 &&
         px < sampleW &&
@@ -647,37 +656,94 @@ export const ParticleWordmark: React.FC<{
           isOpaqueAt(px + 3, py) &&
           isOpaqueAt(px, py - 3) &&
           isOpaqueAt(px, py + 3);
-        const nearATrail = Math.abs(rawNx - 0.6243) < 0.018 && rawNy > 0.67;
+        const nearATrail = Math.abs(rawNx - 0.624) < 0.018 && rawNy > 0.67;
         const nearEdge = !deepInside && !nearATrail;
 
         const randA = detHash(i + 1, px * 0.73 + 1.1);
         const randB = detHash(i + 1, py * 1.17 + 3.7);
         const randC = detHash(i + 1, px * 0.41 + py * 0.93);
 
-        const spreadPx = nearEdge ? 2.2 : 2.8;
+        const spreadPx = nearEdge ? 2.0 : 2.7;
         let outX = 0;
         let outY = 0;
         if (nearEdge) {
-          if (!isOpaqueAt(px - 2, py)) outX -= 1.4;
-          if (!isOpaqueAt(px + 2, py)) outX += 1.4;
-          if (!isOpaqueAt(px, py - 2)) outY -= 1.4;
-          if (!isOpaqueAt(px, py + 2)) outY += 1.4;
+          if (!isOpaqueAt(px - 2, py)) outX -= 1.2;
+          if (!isOpaqueAt(px + 2, py)) outX += 1.2;
+          if (!isOpaqueAt(px, py - 2)) outY -= 1.2;
+          if (!isOpaqueAt(px, py + 2)) outY += 1.2;
         }
         p.nx = transformNormX((px + outX + (randA - 0.5) * spreadPx) / sampleW);
         p.ny = transformNormY((py + outY + (randB - 0.5) * spreadPx * 0.85) / sampleH);
 
-        const isWhite = nearEdge && randC < 0.74;
+        const isWhite = nearEdge ? randC < 0.58 : !nearATrail && randC < 0.24;
         const lumNorm = isWhite
-          ? 0.88 + 0.11 * randA
+          ? 0.86 + 0.13 * randA
           : nearEdge
-            ? 0.34 + 0.24 * randB
-            : 0.36 + 0.32 * randB;
+            ? 0.36 + 0.26 * randB
+            : 0.42 + 0.3 * randB;
         const lumByte = Math.round(lumNorm * 255);
         p.r = lumByte;
         p.g = lumByte;
         p.b = lumByte;
         p.lum = lumNorm;
-        p.size = Number((isWhite ? 2.0 + 1.0 * randB : nearEdge ? 1.5 + 1.2 * randB : 1.9 + 1.6 * randB).toFixed(2));
+        p.size = Number(
+          (isWhite
+            ? nearEdge
+              ? 1.9 + 0.95 * randB
+              : 1.85 + 1.15 * randB
+            : 1.85 + 1.55 * randB
+          ).toFixed(2)
+        );
+      }
+
+      // Soft outer letter-halo mist + wide ambient backdrop scatter so Vizzard blends naturally into the canvas.
+      const baseLen = wordmarkSampled.length;
+      const haloCount = 240;
+      for (let h = 0; h < haloCount; h += 1) {
+        const srcIdx = Math.floor(detHash(h + 91, 3.3) * baseLen);
+        const base = wordmarkSampled[srcIdx];
+        const ang = detHash(h + 91, 7.9) * Math.PI * 2;
+        const rad = 0.012 + Math.pow(detHash(h + 91, 11.7), 0.8) * 0.038;
+        const rBright = detHash(h + 91, 17.1);
+        const lumNorm = rBright < 0.14 ? 0.84 + 0.12 * rBright : 0.26 + 0.28 * rBright;
+        const lumByte = Math.round(lumNorm * 255);
+        wordmarkSampled.push({
+          nx: base.nx + Math.cos(ang) * rad,
+          ny: base.ny + Math.sin(ang) * rad * 1.4,
+          z: Number((0.45 + detHash(h + 91, 23.3) * 0.85).toFixed(3)),
+          r: lumByte,
+          g: lumByte,
+          b: lumByte,
+          lum: lumNorm,
+          size: Number((1.05 + rBright * 0.8).toFixed(2)),
+          phase: detHash(h + 91, 29.9) * Math.PI * 2
+        });
+      }
+
+      const ambientCount = 340;
+      for (let a = 0; a < ambientCount; a += 1) {
+        const r1 = detHash(a + 701, 2.7);
+        const r2 = detHash(a + 701, 6.1);
+        const r3 = detHash(a + 701, 13.3);
+        const r4 = detHash(a + 701, 19.7);
+        // Slightly denser near center backdrop, fading cleanly outward past edges.
+        const sx = (r1 - 0.5) * 2;
+        const sy = (r2 - 0.5) * 2;
+        const nx = 0.5 + Math.sign(sx) * Math.pow(Math.abs(sx), 0.72) * 0.62;
+        const ny = 0.44 + Math.sign(sy) * Math.pow(Math.abs(sy), 0.75) * 0.68;
+        const lumNorm = r3 < 0.12 ? 0.85 + 0.11 * r4 : 0.22 + 0.3 * r4;
+        const lumByte = Math.round(lumNorm * 255);
+        wordmarkSampled.push({
+          nx,
+          ny,
+          z: Number((0.35 + r4 * 1.1).toFixed(3)),
+          r: lumByte,
+          g: lumByte,
+          b: lumByte,
+          lum: lumNorm,
+          size: Number((0.95 + r3 * 0.85).toFixed(2)),
+          phase: r4 * Math.PI * 2
+        });
       }
 
       wordmarkCount = wordmarkSampled.length;

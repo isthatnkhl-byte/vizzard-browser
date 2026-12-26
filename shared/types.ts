@@ -1,4 +1,5 @@
 import type { BrowserHandoffInput, ChallengeDetectionResult, HandoffFramePacket } from "./browserHandoff";
+import type { SearchSuggestionItem } from "./searchSuggestions";
 
 export type { BrowserHandoffInput, ChallengeDetectionResult, HandoffFramePacket };
 
@@ -229,6 +230,8 @@ export interface TabSnapshot {
   agentCursor: AgentCursorState | null;
   onionLocationUrl?: string;
   httpsUpgraded?: boolean;
+  topThemeColor?: string | null;
+  topThemeIsDark?: boolean | null;
 }
 
 export interface NavigationErrorInfo {
@@ -1155,7 +1158,8 @@ export interface IPCStateSnapshotMap {
       | "open-url"
       | "toggle-reader"
       | "toggle-bookmarks-bar"
-      | "sync-layout";
+      | "sync-layout"
+      | "omnibox-suggest-done";
     drawer?:
       | "vpn"
       | "downloads"
@@ -1349,6 +1353,13 @@ export interface DendriteInvokeMap {
   "permissions:clear-site-data": { origin: string };
   "siteinfo:open": { anchorRect: LayoutViewportRect };
   "siteinfo:close": Record<string, never>;
+  "omnibox:suggest-show": {
+    anchorRect: LayoutViewportRect;
+    items: SearchSuggestionItem[];
+    selectedIndex: number;
+    isIncognito?: boolean;
+  };
+  "omnibox:suggest-hide": Record<string, never>;
   "vault:generate-password": Record<string, never>;
   "history:clear": ClearHistoryOptions;
   "storage:inspect": Record<string, never>;
@@ -1550,6 +1561,7 @@ export interface DendriteInvokeMap {
   "notch:tools-show": {
     anchorRect: LayoutViewportRect;
     pin?: boolean;
+    toggle?: boolean;
     readerActive?: boolean;
     focusMode?: boolean;
   };

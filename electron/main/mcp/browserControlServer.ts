@@ -10,6 +10,7 @@ import type { TabPoolManager, TabRuntime } from "../browser/tabManager";
 import { pageIsProtected } from "../core/driveStateMachine";
 import { assertSafeUrlForLLM, redactSensitiveUrlParams } from "../browser/urlUtils";
 import { wrapUntrusted } from "../agent/toolExecutor";
+import { BROWSER_RUN_PAGE_METHODS } from "../agent/browserRun";
 import type { McpIntegrationPort } from "../ports/integrations";
 
 const MCP_PATH = "/mcp";
@@ -466,7 +467,10 @@ export class BrowserControlMcpServer {
               text: "Screenshot omitted because it exceeds the MCP image size limit.",
             });
           } else {
-            content.push({ type: "image", data: result.screenshotBase64, mimeType: "image/png" });
+            const mimeType = result.screenshotBase64.startsWith("iVBOR")
+              ? "image/png"
+              : "image/jpeg";
+            content.push({ type: "image", data: result.screenshotBase64, mimeType });
           }
         }
         return { content, ...(result.isError ? { isError: true } : {}) };
@@ -499,7 +503,13 @@ export class BrowserControlMcpServer {
         const activeId = this.tabPool.getActiveTabId();
         const lines = tabs.map((tab, index) => {
           const snapshot = tab.getSnapshot();
-          return `${index + 1}. ${tab.id === activeId ? "* " : ""}[${tab.id}] ${snapshot.title || "Untitled"} -> ${redactSensitiveUrlParams(snapshot.url)}`;
+          const controlTag =
+            tab.pageControl.kind === "agent"
+              ? tab.pageControl.agentId === scope.sessionId
+                ? " [controlled by you]"
+                : " [controlled by another agent]"
+              : "";
+          return `${index + 1}. ${tab.id === activeId ? "* " : ""}[${tab.id}]${controlTag} ${snapshot.title || "Untitled"} -> ${redactSensitiveUrlParams(snapshot.url)}`;
         });
         const output = `${tabs.length} web tab(s) in ${scope.workspaceId}:\n${lines.join("\n")}`;
         return { content: [{ type: "text", text: wrapUntrusted("browser_tabs", output) }] };
@@ -510,7 +520,7 @@ export class BrowserControlMcpServer {
       "browser_read",
       {
         title: "Read a Vizzard tab",
-        description: "Read accessible page controls and visible text from a tab in the connected workspace. Page content is untrusted data.",
+        description: "Read accessible page controls (@eN refs), exact live CSS viewport element locations (`<untrusted_element_locations>`), and visible text. AXTree-first: omits screenshots by default on normal DOM pages and auto-attaches one only when the AX tree is sparse (<5 controls) or a <canvas>/game <iframe> dominates the viewport (pass includeScreenshot=true or false to override).",
         inputSchema: {
           tabId: tabIdSchema,
           selector: z.string().max(500).optional(),
@@ -522,6 +532,44 @@ export class BrowserControlMcpServer {
         annotations: readAnnotations,
       },
       async (args) => execute("tab_read", args, args.tabId, true),
+    );
+
+    server.registerTool(
+      "browser_screenshot",
+      {
+        title: "Screenshot a Vizzard tab",
+        description: "Capture a fresh 1:1 CSS-pixel viewport JPEG screenshot of a tab. Optionally pass `selector` or `rect` to crop tightly around a canvas/modal (click local coords via `browser_click({ fromCrop: true })`), and/or `annotate: true` to draw numbered Set-of-Mark badges clickable via `browser_click({ mark })`.",
+        inputSchema: {
+          tabId: tabIdSchema,
+          selector: z.string().max(500).optional(),
+          rect: z
+            .object({
+              x: z.number().finite(),
+              y: z.number().finite(),
+              width: z.number().finite().positive(),
+              height: z.number().finite().positive(),
+            })
+            .optional(),
+          annotate: z.boolean().optional(),
+        },
+        annotations: readAnnotations,
+      },
+      async (args) => execute("tab_screenshot", args, args.tabId, true),
+    );
+
+    server.registerTool(
+      "browser_diff",
+      {
+        title: "Diff a Vizzard tab",
+        description: "Return an incremental LCS line diff of a tab's interactive controls and visible text since the previous read/diff.",
+        inputSchema: {
+          tabId: tabIdSchema,
+          full: z.boolean().optional(),
+          includeScreenshot: z.boolean().optional(),
+        },
+        annotations: readAnnotations,
+      },
+      async (args) => execute("tab_diff", args, args.tabId, true),
     );
 
     server.registerTool(
@@ -579,6 +627,47 @@ export class BrowserControlMcpServer {
       async (args) => execute("tab_webmcp_list", args, args.tabId, true),
     );
 
+    server.registerTool(
+      "web_search",
+      {
+        title: "Search the public web",
+        description: "Search the public web cookie-free over HTTPS and return source-linked results (filtered against Keep-Out domains and private IPs).",
+        inputSchema: {
+          query: z.string().min(1).max(2_000),
+          maxResults: z.number().int().min(1).max(15).optional(),
+        },
+        annotations: readAnnotations,
+      },
+      async (args) => execute("web_search", args),
+    );
+
+    server.registerTool(
+      "fetch_content",
+      {
+        title: "Fetch public web page Markdown",
+        description: "Fetch a public web page cookie-free via DNS-rebinding SSRF guard and convert HTML into clean Markdown wrapped as untrusted content.",
+        inputSchema: {
+          url: z.string().min(1).max(16_384),
+          maxChars: z.number().int().min(500).max(40_000).optional(),
+        },
+        annotations: readAnnotations,
+      },
+      async (args) => execute("fetch_content", args),
+    );
+
+    server.registerTool(
+      "list_workflow_scripts",
+      {
+        title: "List saved workflow scripts",
+        description: "List saved reusable browser workflow scripts, optionally filtered by domain/hostname.",
+        inputSchema: {
+          domain: z.string().max(255).optional(),
+        },
+        annotations: readAnnotations,
+      },
+      async (args) => execute("list_workflow_scripts", args),
+    );
+
     this.registerExternalTools(server, scope);
     if (!scope.allowActions) return;
 
@@ -626,21 +715,34 @@ export class BrowserControlMcpServer {
       async (args) => execute("tab_close", args, args.tabId),
     );
 
+    const modifierKeysSchema = z.array(z.string().max(32)).max(8).optional();
+
     server.registerTool(
       "browser_click",
       {
         title: "Click a page control",
-        description: "Click a semantic ref, exact accessible role/name, or viewport coordinate on the selected page.",
+        description: "Click by semantic ref (`@eN`, preferred), accessible role/name, visible `text`, CSS `selector`, or webpage-only 1:1 CSS viewport pixel coordinates `(x, y)`. Supports left/right/middle button, single/double/triple click, modifiers, and optional post-click diff (`observe: true`).",
         inputSchema: {
           tabId: tabIdSchema,
           elementId: z.string().max(100).optional(),
           role: z.string().max(100).optional(),
           name: z.string().max(1_000).optional(),
+          text: z.string().max(1_000).optional(),
+          selector: z.string().max(500).optional(),
           index: z.number().int().min(0).max(10_000).optional(),
           expectedVersion: z.number().int().optional(),
           x: z.number().finite().optional(),
           y: z.number().finite().optional(),
+          fromCrop: z.boolean().optional(),
+          mark: z.number().int().min(1).max(200).optional(),
+          intent: z.string().max(120).optional(),
+          offsetX: z.number().finite().optional(),
+          offsetY: z.number().finite().optional(),
+          button: z.enum(["left", "right", "middle"]).optional(),
+          clickCount: z.number().int().min(1).max(3).optional(),
           doubleClick: z.boolean().optional(),
+          modifierKeys: modifierKeysSchema,
+          observe: z.boolean().optional(),
         },
         annotations: actionAnnotations,
       },
@@ -648,23 +750,85 @@ export class BrowserControlMcpServer {
     );
 
     server.registerTool(
+      "browser_mouse",
+      {
+        title: "Low-level mouse & trackpad control",
+        description: "Full mouse control at resolved element targets or 1:1 CSS viewport pixel coordinates: move, down, up, click, dblclick, triple_click, right_click, middle_click, drag, or wheel.",
+        inputSchema: {
+          tabId: tabIdSchema,
+          action: z.enum(["move", "down", "up", "click", "dblclick", "triple_click", "right_click", "middle_click", "drag", "wheel"]),
+          x: z.number().finite().optional(),
+          y: z.number().finite().optional(),
+          toX: z.number().finite().optional(),
+          toY: z.number().finite().optional(),
+          elementId: z.string().max(100).optional(),
+          role: z.string().max(100).optional(),
+          name: z.string().max(1_000).optional(),
+          text: z.string().max(1_000).optional(),
+          selector: z.string().max(500).optional(),
+          index: z.number().int().min(0).max(10_000).optional(),
+          targetElementId: z.string().max(100).optional(),
+          expectedVersion: z.number().int().optional(),
+          button: z.enum(["left", "right", "middle"]).optional(),
+          modifierKeys: modifierKeysSchema,
+          deltaX: z.number().finite().min(-20_000).max(20_000).optional(),
+          deltaY: z.number().finite().min(-20_000).max(20_000).optional(),
+          steps: z.number().int().min(1).max(20).optional(),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_mouse", args, args.tabId),
+    );
+
+    server.registerTool(
       "browser_type",
       {
         title: "Type into a page control",
-        description: "Type text into a semantic ref or exact accessible role/name on the selected page. Vizzard's sensitive-input safeguards still apply.",
+        description: "Focus and type text with realistic human keystrokes (or bulk paste) into an input addressed by semantic ref, role/name, `textTarget`, CSS `selector`, or `(x, y)`. Set `submit: true` to press Enter after typing.",
         inputSchema: {
           tabId: tabIdSchema,
           elementId: z.string().max(100).optional(),
           role: z.string().max(100).optional(),
           name: z.string().max(1_000).optional(),
+          textTarget: z.string().max(1_000).optional(),
+          selector: z.string().max(500).optional(),
+          x: z.number().finite().optional(),
+          y: z.number().finite().optional(),
+          fromCrop: z.boolean().optional(),
+          intent: z.string().max(120).optional(),
           index: z.number().int().min(0).max(10_000).optional(),
           expectedVersion: z.number().int().optional(),
           text: z.string().max(10_000),
           replace: z.boolean().optional(),
+          humanLike: z.boolean().optional(),
+          delayMs: z.number().finite().min(0).max(1_000).optional(),
+          submit: z.boolean().optional(),
+          observe: z.boolean().optional(),
         },
         annotations: actionAnnotations,
       },
       async (args) => execute("tab_type", args, args.tabId),
+    );
+
+    server.registerTool(
+      "browser_edit_text",
+      {
+        title: "Edit text selection",
+        description: "Select text, select a range, copy, cut, paste, delete, clear, or replace selection inside an active or targeted input.",
+        inputSchema: {
+          tabId: tabIdSchema,
+          action: z.enum(["select_all", "select_range", "copy", "cut", "paste", "delete", "clear", "replace_selection"]),
+          elementId: z.string().max(100).optional(),
+          role: z.string().max(100).optional(),
+          name: z.string().max(1_000).optional(),
+          index: z.number().int().min(0).max(10_000).optional(),
+          text: z.string().max(10_000).optional(),
+          startOffset: z.number().int().min(0).max(1_000_000).optional(),
+          endOffset: z.number().int().min(0).max(1_000_000).optional(),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_edit_text", args, args.tabId),
     );
 
     server.registerTool(
@@ -709,12 +873,14 @@ export class BrowserControlMcpServer {
       "browser_hover",
       {
         title: "Hover over a page control",
-        description: "Hover over a semantic ref, exact accessible role/name, or viewport coordinate.",
+        description: "Hover over a semantic ref, accessible role/name, visible `text`, CSS `selector`, or webpage-only 1:1 CSS viewport pixel coordinate.",
         inputSchema: {
           tabId: tabIdSchema,
           elementId: z.string().max(100).optional(),
           role: z.string().max(100).optional(),
           name: z.string().max(1_000).optional(),
+          text: z.string().max(1_000).optional(),
+          selector: z.string().max(500).optional(),
           index: z.number().int().min(0).max(10_000).optional(),
           expectedVersion: z.number().int().optional(),
           x: z.number().finite().optional(),
@@ -729,11 +895,19 @@ export class BrowserControlMcpServer {
       "browser_scroll",
       {
         title: "Scroll a page",
-        description: "Scroll the page or a selected scrollable region.",
+        description: "Smoothly scroll the viewport, auto-detected scroll pane, or targeted container up/down/left/right, to an edge, or scroll visible text into view.",
         inputSchema: {
           tabId: tabIdSchema,
-          deltaY: z.number().finite().min(-20_000).max(20_000),
+          direction: z.enum(["up", "down", "left", "right"]).optional(),
+          toEdge: z.enum(["top", "bottom", "left", "right"]).optional(),
+          amount: z.number().finite().min(0).max(50_000).optional(),
+          deltaX: z.number().finite().min(-20_000).max(20_000).optional(),
+          deltaY: z.number().finite().min(-20_000).max(20_000).optional(),
+          text: z.string().max(1_000).optional(),
+          x: z.number().finite().optional(),
+          y: z.number().finite().optional(),
           elementId: z.string().max(100).optional(),
+          selector: z.string().max(500).optional(),
           role: z.string().max(100).optional(),
           name: z.string().max(1_000).optional(),
           index: z.number().int().min(0).max(10_000).optional(),
@@ -744,23 +918,124 @@ export class BrowserControlMcpServer {
     );
 
     server.registerTool(
+      "browser_scroll_until",
+      {
+        title: "Scroll document until text matches",
+        description: "Automatically scroll or drag the scrollbar through a long document, PDF viewer, question bank, or list until `matchText` is visible (optionally starting at `startPercent` and collecting text up to `extractUntilText`).",
+        inputSchema: {
+          tabId: tabIdSchema,
+          matchText: z.string().max(1_000).optional(),
+          extractUntilText: z.string().max(1_000).optional(),
+          startPercent: z.number().finite().min(0).max(100).optional(),
+          direction: z.enum(["down", "up", "left", "right"]).optional(),
+          stepPx: z.number().finite().min(10).max(10_000).optional(),
+          maxScrolls: z.number().int().min(1).max(25).optional(),
+          useScrollbarDrag: z.boolean().optional(),
+          elementId: z.string().max(100).optional(),
+          selector: z.string().max(500).optional(),
+          caseSensitive: z.boolean().optional(),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_scroll_until", args, args.tabId),
+    );
+
+    server.registerTool(
+      "browser_interact_element",
+      {
+        title: "Compound gesture interaction",
+        description: "Interact physically with an element, custom slider, or document scrollbar thumb using human gestures (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `press_and_hold`, `press_and_drag`, `double_click_and_drag`, `triple_click_and_drag`, `hover_and_click`, `drag_to_percent`).",
+        inputSchema: {
+          tabId: tabIdSchema,
+          gesture: z.enum([
+            "click",
+            "double_click",
+            "triple_click",
+            "right_click",
+            "middle_click",
+            "press_and_hold",
+            "press_and_drag",
+            "double_click_and_drag",
+            "triple_click_and_drag",
+            "hover_and_click",
+            "drag_to_percent",
+          ]),
+          targetKind: z.enum(["element", "scrollbar", "slider"]).optional(),
+          elementId: z.string().max(100).optional(),
+          role: z.string().max(100).optional(),
+          name: z.string().max(1_000).optional(),
+          text: z.string().max(1_000).optional(),
+          selector: z.string().max(500).optional(),
+          index: z.number().int().min(0).max(10_000).optional(),
+          x: z.number().finite().optional(),
+          y: z.number().finite().optional(),
+          targetElementId: z.string().max(100).optional(),
+          toX: z.number().finite().optional(),
+          toY: z.number().finite().optional(),
+          dragByX: z.number().finite().optional(),
+          dragByY: z.number().finite().optional(),
+          toPercent: z.number().finite().min(0).max(100).optional(),
+          axis: z.enum(["vertical", "horizontal"]).optional(),
+          holdMs: z.number().finite().min(0).max(10_000).optional(),
+          modifierKeys: modifierKeysSchema,
+          steps: z.number().int().min(1).max(20).optional(),
+          expectedVersion: z.number().int().optional(),
+          observe: z.boolean().optional(),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_interact_element", args, args.tabId),
+    );
+
+    server.registerTool(
       "browser_press_key",
       {
-        title: "Press a page key",
-        description: "Send a native key press to the selected page, optionally targeting an accessible control.",
+        title: "Press a page key or combo",
+        description: "Send native trusted key presses or combos (e.g. `Enter`, `Escape`, `Control+a`, `Shift+Enter`), optionally holding/releasing (`action`), repeating (`repeat`), or focusing an accessible control first.",
         inputSchema: {
           tabId: tabIdSchema,
           key: z.string().min(1).max(100),
+          action: z.enum(["press", "down", "up"]).optional(),
+          repeat: z.number().int().min(1).max(20).optional(),
           elementId: z.string().max(100).optional(),
           role: z.string().max(100).optional(),
           name: z.string().max(1_000).optional(),
           index: z.number().int().min(0).max(10_000).optional(),
           expectedVersion: z.number().int().optional(),
           modifiers: z.number().int().min(0).max(15).optional(),
+          modifierKeys: modifierKeysSchema,
         },
         annotations: actionAnnotations,
       },
       async (args) => execute("tab_press_key", args, args.tabId),
+    );
+
+    server.registerTool(
+      "browser_evaluate",
+      {
+        title: "Evaluate JavaScript on a tab",
+        description: "Evaluate JavaScript on the page. Probes read-only first (`throwOnSideEffect=true`); requests Trust approval if DOM/state writes occur.",
+        inputSchema: {
+          tabId: tabIdSchema,
+          script: z.string().min(1).max(100_000),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_evaluate", args, args.tabId),
+    );
+
+    server.registerTool(
+      "browser_run",
+      {
+        title: "Run sandboxed multi-step script",
+        description: `Execute multi-step browser automation loops in one isolated zero-network, zero-codegen VM script using frozen \`page\` RPC methods: ${BROWSER_RUN_PAGE_METHODS.join(", ")} (max 20 steps, 60s timeout). Note: \`page.snapshot()\` returns an object \`{ url, text, ... }\`, not a raw string.`,
+        inputSchema: {
+          tabId: tabIdSchema,
+          code: z.string().min(1).max(100_000),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_run", args, args.tabId),
     );
 
     server.registerTool(
@@ -834,6 +1109,68 @@ export class BrowserControlMcpServer {
     );
 
     server.registerTool(
+      "browser_upload",
+      {
+        title: "Upload a local file",
+        description: "Upload a regular non-symlink local file (<= 50 MiB) into an `<input type=\"file\">` addressed by semantic ref, accessible role/name, or CSS selector after Trust commit approval.",
+        inputSchema: {
+          tabId: tabIdSchema,
+          elementId: z.string().max(100).optional(),
+          role: z.string().max(100).optional(),
+          name: z.string().max(1_000).optional(),
+          index: z.number().int().min(0).max(10_000).optional(),
+          selector: z.string().max(500).optional(),
+          filePath: z.string().min(1).max(4_096),
+          expectedVersion: z.number().int().optional(),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_upload", args, args.tabId),
+    );
+
+    server.registerTool(
+      "browser_request_takeover",
+      {
+        title: "Request human takeover",
+        description: "Hand control of a tab temporarily to the human user and wait until handed back.",
+        inputSchema: {
+          tabId: tabIdSchema,
+          reason: z.string().min(1).max(1_000),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_request_takeover", args, args.tabId),
+    );
+
+    server.registerTool(
+      "browser_request_sign_in",
+      {
+        title: "Request protected sign-in takeover",
+        description: "Trigger a protected HTTPS sign-in takeover. Passwords & OTP inputs are wiped before hand-back.",
+        inputSchema: {
+          tabId: tabIdSchema,
+          reason: z.string().min(1).max(1_000),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_request_sign_in", args, args.tabId),
+    );
+
+    server.registerTool(
+      "browser_request_payment",
+      {
+        title: "Request protected payment takeover",
+        description: "Trigger a protected HTTPS payment takeover. Payment document is cleared to blank on hand-back.",
+        inputSchema: {
+          tabId: tabIdSchema,
+          reason: z.string().min(1).max(1_000),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("tab_request_payment", args, args.tabId),
+    );
+
+    server.registerTool(
       "browser_webmcp_call",
       {
         title: "Call a page WebMCP tool",
@@ -847,6 +1184,55 @@ export class BrowserControlMcpServer {
         annotations: actionAnnotations,
       },
       async (args) => execute("tab_webmcp_call", args, args.tabId),
+    );
+
+    server.registerTool(
+      "save_workflow_script",
+      {
+        title: "Save reusable workflow script",
+        description: "Save a reusable parameterized `browser_run` automation script learned from completing a repetitive workflow on a website.",
+        inputSchema: {
+          name: z.string().min(1).max(128),
+          domain: z.string().max(255).optional(),
+          description: z.string().min(1).max(2_000),
+          code: z.string().min(1).max(100_000),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("save_workflow_script", args),
+    );
+
+    server.registerTool(
+      "run_workflow_script",
+      {
+        title: "Run saved workflow script",
+        description: "Execute a previously saved workflow script inside the sandboxed `browser_run` VM with optional JSON `params`.",
+        inputSchema: {
+          name: z.string().min(1).max(128),
+          tabId: tabIdSchema,
+          params: z.record(z.string(), z.unknown()).optional(),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("run_workflow_script", args, args.tabId),
+    );
+
+    server.registerTool(
+      "save_agent_skill",
+      {
+        title: "Save reusable /command skill",
+        description: "Save a reusable /command agent skill (instructions + prompt template) available in Vizzard chat.",
+        inputSchema: {
+          name: z.string().min(1).max(128),
+          command: z.string().max(64).optional(),
+          description: z.string().min(1).max(2_000),
+          promptTemplate: z.string().min(1).max(20_000),
+          category: z.enum(["reading", "research", "automation", "scripts"]).optional(),
+          domain: z.string().max(255).optional(),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("save_agent_skill", args),
     );
 
   }

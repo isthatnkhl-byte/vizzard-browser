@@ -512,6 +512,27 @@ async function withCdpTimeout<T>(
   }
 }
 
+export interface OpenJavaScriptDialog {
+  type: string;
+  message: string;
+  url?: string;
+  defaultPrompt?: string;
+}
+
+export function formatOpenDialogMessage(dialog: { type: string; message: string }): string {
+  return `A JavaScript ${dialog.type} dialog is open (${JSON.stringify(dialog.message)}). Handle it with tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.`;
+}
+
+function isDialogSafeCdpMethod(method: string): boolean {
+  return (
+    method === "Page.handleJavaScriptDialog" ||
+    method === "Page.enable" ||
+    method === "Page.disable" ||
+    method === "Emulation.setFocusEmulationEnabled" ||
+    method.startsWith("Target.")
+  );
+}
+
 /**
  * Auto-attaching CDP 1.3 controller for Vizzard agent tabs.
  * Maintains root + OOP-iframe child session lifetimes (`Target.setAutoAttach`),
@@ -525,12 +546,8 @@ export class CdpSessionController {
   private readonly eventSubscribers = new Set<
     (method: string, params: Record<string, unknown>, sessionId?: string) => void
   >();
-  private activeDialog: {
-    type: string;
-    message: string;
-    url?: string;
-    defaultPrompt?: string;
-  } | null = null;
+  private activeDialog: OpenJavaScriptDialog | null = null;
+  private readonly dialogWaiters = new Set<(dialog: OpenJavaScriptDialog) => void>();
   private attachedBySelf = false;
   private autoAttachEnabled = false;
   private listenersBound = false;
@@ -544,6 +561,7 @@ export class CdpSessionController {
   private readonly detachListener = () => {
     this.autoAttachEnabled = false;
     this.activeDialog = null;
+    this.dialogWaiters.clear();
     this.passkeyInitScriptId = null;
     this.overlayBindingsAdded.clear();
     this.childSessions.clear();
@@ -658,6 +676,31 @@ export class CdpSessionController {
     }
   }
 
+  private async raceWithDialog<T>(
+    promise: Promise<T>,
+  ): Promise<{ kind: "ok"; value: T } | { kind: "dialog"; dialog: OpenJavaScriptDialog }> {
+    if (this.activeDialog) {
+      promise.catch(() => {});
+      return { kind: "dialog", dialog: this.activeDialog };
+    }
+    let waiter: ((dialog: OpenJavaScriptDialog) => void) | undefined;
+    const dialogPromise = new Promise<{ kind: "dialog"; dialog: OpenJavaScriptDialog }>((resolve) => {
+      waiter = (dialog) => resolve({ kind: "dialog", dialog });
+      this.dialogWaiters.add(waiter);
+    });
+    const wrapped = promise.then((value) => ({ kind: "ok" as const, value }));
+    try {
+      const winner = await Promise.race([wrapped, dialogPromise]);
+      if (winner.kind === "dialog") {
+        // Prevent unhandled rejection when the blocked CDP command later times out or fails.
+        wrapped.catch(() => {});
+      }
+      return winner;
+    } finally {
+      if (waiter) this.dialogWaiters.delete(waiter);
+    }
+  }
+
   async send<T = Record<string, unknown>>(
     method: string,
     params: Record<string, unknown> = {},
@@ -665,6 +708,9 @@ export class CdpSessionController {
     timeoutMs = 10_000,
     signal?: AbortSignal,
   ): Promise<T> {
+    if (this.activeDialog && !isDialogSafeCdpMethod(method)) {
+      throw new Error(formatOpenDialogMessage(this.activeDialog));
+    }
     const call = sessionId
       ? this.dbg.sendCommand(method, params, sessionId)
       : this.dbg.sendCommand(method, params);
@@ -846,24 +892,35 @@ export class CdpSessionController {
       const frames = await this.getFrameTree();
       const mainFrame = frames.find((f) => !f.parentId) ?? frames[0];
       if (!mainFrame?.frameId) return null;
-      const contextId = await this.getOrCreateIsolatedWorld(mainFrame.frameId);
-      if (bindingName && !this.overlayBindingsAdded.has(bindingName)) {
-        await this.send("Runtime.enable", {}, undefined, 2_000).catch(() => {});
+      const key = `root:${mainFrame.frameId}`;
+      const runInWorld = async (): Promise<number> => {
+        const contextId = await this.getOrCreateIsolatedWorld(mainFrame.frameId);
+        if (bindingName && !this.overlayBindingsAdded.has(bindingName)) {
+          await this.send("Runtime.enable", {}, undefined, 2_000).catch(() => {});
+          await this.send(
+            "Runtime.addBinding",
+            { name: bindingName, executionContextName: "vizzard-dom-private" },
+            undefined,
+            2_000,
+          ).catch(() => {});
+          this.overlayBindingsAdded.add(bindingName);
+        }
         await this.send(
-          "Runtime.addBinding",
-          { name: bindingName, executionContextName: "vizzard-dom-private" },
+          "Runtime.evaluate",
+          { expression, contextId, awaitPromise: false },
           undefined,
-          2_000,
-        ).catch(() => {});
-        this.overlayBindingsAdded.add(bindingName);
+          3_000,
+        );
+        return contextId;
+      };
+      try {
+        return await runInWorld();
+      } catch {
+        // Navigation or frame swap may invalidate the cached isolated world contextId; evict and retry once.
+        this.isolatedWorlds.delete(key);
+        if (bindingName) this.overlayBindingsAdded.delete(bindingName);
+        return await runInWorld();
       }
-      await this.send(
-        "Runtime.evaluate",
-        { expression, contextId, awaitPromise: false },
-        undefined,
-        3_000,
-      );
-      return contextId;
     } catch {
       return null;
     }
@@ -1153,25 +1210,23 @@ export class CdpSessionController {
     return { x: Math.round(x), y: Math.round(y) };
   }
 
-  async scrollIntoViewAndGetBox(
+  async getBoxForBackendNode(
     backendNodeId: number,
-    opts: { sessionId?: string; frameId?: string; signal?: AbortSignal } = {},
+    opts: {
+      sessionId?: string;
+      frameId?: string;
+      frameOffset?: { x: number; y: number };
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<ElementBox | null> {
     const { sessionId, frameId, signal } = opts;
-
-    await this.send(
-      "DOM.scrollIntoViewIfNeeded",
-      { backendNodeId },
-      sessionId,
-      4_000,
-      signal,
-    ).catch(() => {});
-
+    const timeoutMs = opts.timeoutMs ?? 4_000;
     let box: ElementBox | null = null;
     try {
       const modelRes = await this.send<{
         model?: { content?: number[]; width?: number; height?: number };
-      }>("DOM.getBoxModel", { backendNodeId }, sessionId, 4_000, signal);
+      }>("DOM.getBoxModel", { backendNodeId }, sessionId, timeoutMs, signal);
       const quad = modelRes?.model?.content;
       if (Array.isArray(quad) && quad.length >= 8) {
         const xs = [quad[0], quad[2], quad[4], quad[6]];
@@ -1203,7 +1258,7 @@ export class CdpSessionController {
           "DOM.getContentQuads",
           { backendNodeId },
           sessionId,
-          3_000,
+          Math.min(timeoutMs, 3_000),
           signal,
         );
         const q = quadsRes?.quads?.[0];
@@ -1214,14 +1269,18 @@ export class CdpSessionController {
           const maxX = Math.max(...xs);
           const minY = Math.min(...ys);
           const maxY = Math.max(...ys);
-          box = {
-            x: Math.round(minX),
-            y: Math.round(minY),
-            width: Math.round(maxX - minX),
-            height: Math.round(maxY - minY),
-            centerX: Math.round((minX + maxX) / 2),
-            centerY: Math.round((minY + maxY) / 2),
-          };
+          const width = Math.max(0, maxX - minX);
+          const height = Math.max(0, maxY - minY);
+          if (width > 0 && height > 0) {
+            box = {
+              x: Math.round(minX),
+              y: Math.round(minY),
+              width: Math.round(width),
+              height: Math.round(height),
+              centerX: Math.round((minX + maxX) / 2),
+              centerY: Math.round((minY + maxY) / 2),
+            };
+          }
         }
       } catch {
         // Unavailable quad
@@ -1230,9 +1289,21 @@ export class CdpSessionController {
 
     if (!box) return null;
 
+    if (opts.frameOffset) {
+      const offset = opts.frameOffset;
+      return {
+        x: box.x + offset.x,
+        y: box.y + offset.y,
+        width: box.width,
+        height: box.height,
+        centerX: box.centerX + offset.x,
+        centerY: box.centerY + offset.y,
+      };
+    }
+
     if (frameId && (sessionId || frameId !== "main")) {
       const offset = await this.getAccumulatedFrameOffset(frameId, sessionId, signal);
-      box = {
+      return {
         x: box.x + offset.x,
         y: box.y + offset.y,
         width: box.width,
@@ -1243,6 +1314,23 @@ export class CdpSessionController {
     }
 
     return box;
+  }
+
+  async scrollIntoViewAndGetBox(
+    backendNodeId: number,
+    opts: { sessionId?: string; frameId?: string; signal?: AbortSignal } = {},
+  ): Promise<ElementBox | null> {
+    const { sessionId, frameId, signal } = opts;
+
+    await this.send(
+      "DOM.scrollIntoViewIfNeeded",
+      { backendNodeId },
+      sessionId,
+      4_000,
+      signal,
+    ).catch(() => {});
+
+    return this.getBoxForBackendNode(backendNodeId, { sessionId, frameId, signal });
   }
 
   async resolveControlsAtPoint(
@@ -1300,7 +1388,10 @@ export class CdpSessionController {
       holdMs?: number;
       signal?: AbortSignal;
     } = {},
-  ): Promise<void> {
+  ): Promise<{ dialogOpened?: OpenJavaScriptDialog }> {
+    if (this.activeDialog) {
+      throw new Error(formatOpenDialogMessage(this.activeDialog));
+    }
     const button = opts.button ?? "left";
     const clickCount = Math.max(1, Math.min(3, opts.clickCount ?? 1));
     const modifiers = opts.modifiers ?? 0;
@@ -1315,41 +1406,55 @@ export class CdpSessionController {
       opts.signal,
     );
     for (let clickIdx = 1; clickIdx <= clickCount; clickIdx += 1) {
-      await this.send(
-        "Input.dispatchMouseEvent",
-        {
-          type: "mousePressed",
-          x: clamped.x,
-          y: clamped.y,
-          button,
-          clickCount: clickIdx,
-          buttons: buttonsMask,
-          modifiers,
-        },
-        undefined,
-        3_000,
-        opts.signal,
+      const pressed = await this.raceWithDialog(
+        this.send(
+          "Input.dispatchMouseEvent",
+          {
+            type: "mousePressed",
+            x: clamped.x,
+            y: clamped.y,
+            button,
+            clickCount: clickIdx,
+            buttons: buttonsMask,
+            modifiers,
+          },
+          undefined,
+          3_000,
+          opts.signal,
+        ),
       );
+      if (pressed.kind === "dialog") {
+        return { dialogOpened: pressed.dialog };
+      }
       const hold = opts.holdMs ?? (clickIdx === clickCount ? 14 : 8);
       if (hold > 0) {
         await new Promise((r) => setTimeout(r, hold));
       }
-      await this.send(
-        "Input.dispatchMouseEvent",
-        {
-          type: "mouseReleased",
-          x: clamped.x,
-          y: clamped.y,
-          button,
-          clickCount: clickIdx,
-          buttons: 0,
-          modifiers,
-        },
-        undefined,
-        3_000,
-        opts.signal,
+      if (this.activeDialog) {
+        return { dialogOpened: this.activeDialog };
+      }
+      const released = await this.raceWithDialog(
+        this.send(
+          "Input.dispatchMouseEvent",
+          {
+            type: "mouseReleased",
+            x: clamped.x,
+            y: clamped.y,
+            button,
+            clickCount: clickIdx,
+            buttons: 0,
+            modifiers,
+          },
+          undefined,
+          3_000,
+          opts.signal,
+        ),
       );
+      if (released.kind === "dialog") {
+        return { dialogOpened: released.dialog };
+      }
     }
+    return {};
   }
 
   async dispatchTrustedMouseButton(
@@ -1458,7 +1563,10 @@ export class CdpSessionController {
       holdMs?: number;
       signal?: AbortSignal;
     } = {},
-  ): Promise<void> {
+  ): Promise<{ dialogOpened?: OpenJavaScriptDialog }> {
+    if (this.activeDialog) {
+      throw new Error(formatOpenDialogMessage(this.activeDialog));
+    }
     const spec = resolveCdpKeySpec(key);
     const resolvedKey = spec.key;
     const code = opts.code ?? spec.code;
@@ -1470,39 +1578,53 @@ export class CdpSessionController {
       ((modifiers & (1 | 2 | 4)) === 0 ? spec.text : undefined);
 
     if (action === "press" || action === "down") {
-      await this.send(
-        "Input.dispatchKeyEvent",
-        {
-          type: keyText ? "keyDown" : "rawKeyDown",
-          key: resolvedKey,
-          code,
-          ...(vk !== undefined ? { windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk } : {}),
-          ...(keyText ? { text: keyText, unmodifiedText: keyText } : {}),
-          modifiers,
-        },
-        undefined,
-        3_000,
-        opts.signal,
+      const down = await this.raceWithDialog(
+        this.send(
+          "Input.dispatchKeyEvent",
+          {
+            type: keyText ? "keyDown" : "rawKeyDown",
+            key: resolvedKey,
+            code,
+            ...(vk !== undefined ? { windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk } : {}),
+            ...(keyText ? { text: keyText, unmodifiedText: keyText } : {}),
+            modifiers,
+          },
+          undefined,
+          3_000,
+          opts.signal,
+        ),
       );
+      if (down.kind === "dialog") {
+        return { dialogOpened: down.dialog };
+      }
     }
     if (action === "press" && (opts.holdMs ?? 0) > 0) {
       await new Promise((r) => setTimeout(r, opts.holdMs!));
     }
     if (action === "press" || action === "up") {
-      await this.send(
-        "Input.dispatchKeyEvent",
-        {
-          type: "keyUp",
-          key: resolvedKey,
-          code,
-          ...(vk !== undefined ? { windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk } : {}),
-          modifiers,
-        },
-        undefined,
-        3_000,
-        opts.signal,
+      if (this.activeDialog) {
+        return { dialogOpened: this.activeDialog };
+      }
+      const up = await this.raceWithDialog(
+        this.send(
+          "Input.dispatchKeyEvent",
+          {
+            type: "keyUp",
+            key: resolvedKey,
+            code,
+            ...(vk !== undefined ? { windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk } : {}),
+            modifiers,
+          },
+          undefined,
+          3_000,
+          opts.signal,
+        ),
       );
+      if (up.kind === "dialog") {
+        return { dialogOpened: up.dialog };
+      }
     }
+    return {};
   }
 
   async getViewportSize(signal?: AbortSignal): Promise<[number, number] | null> {
@@ -1982,6 +2104,7 @@ export class CdpSessionController {
     this.attachedBySelf = false;
     this.autoAttachEnabled = false;
     this.activeDialog = null;
+    this.dialogWaiters.clear();
     this.passkeyInitScriptId = null;
     this.childSessions.clear();
     this.isolatedWorlds.clear();
@@ -2019,13 +2142,18 @@ export class CdpSessionController {
     }
 
     if (method === "Page.javascriptDialogOpening") {
-      this.activeDialog = {
+      const dialog: OpenJavaScriptDialog = {
         type: String(params.type ?? "alert"),
         message: String(params.message ?? ""),
         url: typeof params.url === "string" ? params.url : undefined,
         defaultPrompt:
           typeof params.defaultPrompt === "string" ? params.defaultPrompt : undefined,
       };
+      this.activeDialog = dialog;
+      for (const resolve of [...this.dialogWaiters]) {
+        resolve(dialog);
+      }
+      this.dialogWaiters.clear();
       return;
     }
 

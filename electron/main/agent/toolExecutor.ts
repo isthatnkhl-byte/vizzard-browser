@@ -3,7 +3,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { WebContents } from "electron";
-import type { BrowserSettings } from "../../../shared/types";
+import { isIncognitoWorkspace, type BrowserSettings } from "../../../shared/types";
 import type { AgentToolDefinition, McpIntegrationPort, TaskPort, ToolExecutionOutput } from "../ports";
 import type { TrustGatePort } from "../ports/trust";
 import {
@@ -44,6 +44,7 @@ import {
 } from "../documents/officeFormats";
 import { getCurrentAdmissionGate } from "./admissions";
 import {
+  BROWSER_RUN_PAGE_METHODS,
   BrowserScriptWritesError,
   runBrowserScript,
   stepCommitsState,
@@ -59,6 +60,7 @@ import type { AgentRateLimiter } from "./rateLimiter";
 import { TaskCoordinator } from "./tasks";
 import { withoutCard } from "./toolProgress";
 import type { UserRequestsManager } from "./userRequests";
+import { ActionLocatorCacheStore, type CachedActionKind } from "./actionCache";
 import { WorkflowScriptsStore } from "./workflowScripts";
 
 export type { AgentToolDefinition, ToolExecutionOutput };
@@ -204,7 +206,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_read",
     description:
-      "Read the Accessibility tree semantic elements with @eN refs (zero DOM mutation), focused element info, visible text excerpt, and a viewport screenshot.",
+      "Read the Accessibility tree semantic elements with @eN refs (zero DOM mutation), exact live CSS viewport button/input/iframe/canvas coordinates (`<untrusted_element_locations>` with `center=(x,y) box=[x,y,w,h]`), focused element info, and visible text excerpt. AXTree-first: screenshots are skipped by default on normal DOM pages and auto-attached only when the AX tree is sparse (<5 controls) or a <canvas>/game <iframe> dominates the viewport. Pass `includeScreenshot: true` (or `tab_screenshot`) to force a 1:1 CSS-pixel screenshot, or `false` to always suppress it.",
     parameters: {
       type: "object",
       properties: {
@@ -221,11 +223,24 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_screenshot",
     description:
-      "Capture a fresh viewport JPEG screenshot of any tab (including background subagent tabs) without mutating page state.",
+      "Capture a fresh 1:1 CSS-pixel viewport JPEG screenshot of any tab (origin 0,0 = top-left of webpage only, excluding browser sidebars/toolbars). Optionally pass `selector` or `rect` (`{x,y,width,height}`) to crop tightly around a game canvas/modal (use `fromCrop: true` in `tab_click`/`tab_type` to auto-map local crop pixels back to CSS viewport pixels), and/or `annotate: true` to draw numbered Set-of-Mark badges clickable via `tab_click({ mark })`.",
     parameters: {
       type: "object",
       properties: {
         tabId: { type: "string" },
+        selector: { type: "string", description: "Optional CSS selector whose visible box to crop." },
+        rect: {
+          type: "object",
+          description: "Optional CSS viewport crop rectangle.",
+          properties: {
+            x: { type: "number" },
+            y: { type: "number" },
+            width: { type: "number" },
+            height: { type: "number" },
+          },
+          required: ["x", "y", "width", "height"],
+        },
+        annotate: { type: "boolean", description: "When true, overlays numbered Set-of-Mark boxes clickable via tab_click({ mark })." },
       },
       required: ["tabId"],
     },
@@ -308,7 +323,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_click",
     description:
-      "Click by semantic ref (`@e12`), accessible role/name (supports substring fallback), visible text (`text`), CSS `selector`, or viewport coordinates `(x, y)` via human-like pointer motion and native trusted CDP input. Supports left/right/middle button, single/double/triple click, and modifier keys.",
+      "Click by semantic ref (`@e12`, preferred — re-resolves live box right at click time), accessible role/name (supports substring fallback), visible text (`text`), CSS `selector`, or webpage-only 1:1 CSS viewport pixel coordinates `(x, y)` matching `<untrusted_element_locations>` / `tab_screenshot` `width x height` (never `0..1000` normalized and never outer browser chrome/sidebars). Uses human-like pointer motion and native trusted CDP input.",
     parameters: {
       type: "object",
       properties: {
@@ -320,8 +335,11 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         selector: { type: "string", description: "CSS selector target (pierces open shadow DOM)." },
         index: { type: "integer", minimum: 0, description: "Zero-based match index when multiple controls match." },
         expectedVersion: { type: "number" },
-        x: { type: "number" },
-        y: { type: "number" },
+        x: { type: "number", description: "Webpage-only CSS viewport X pixel (0..viewportWidth-1), matching tab_screenshot 1:1 (or crop-local X if fromCrop=true)." },
+        y: { type: "number", description: "Webpage-only CSS viewport Y pixel (0..viewportHeight-1), matching tab_screenshot 1:1 (or crop-local Y if fromCrop=true)." },
+        fromCrop: { type: "boolean", description: "Set true when (x, y) were read inside the latest cropped tab_screenshot so cropOffset is added automatically." },
+        mark: { type: "integer", minimum: 1, description: "Set-of-Mark badge number from the latest tab_screenshot({ annotate: true })." },
+        intent: { type: "string", description: "Optional stable intent label (e.g. 'submit checkout') cached in SQLite for fast 1-step self-healing reuse on repeat visits." },
         offsetX: { type: "number" },
         offsetY: { type: "number" },
         button: { type: "string", enum: ["left", "right", "middle"] },
@@ -335,7 +353,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   },
   {
     name: "tab_hover",
-    description: "Move pointer smoothly to a semantic ref, accessible role/name, visible text, CSS selector, or viewport coordinates.",
+    description: "Move pointer smoothly to a semantic ref (`@eN`, preferred), accessible role/name, visible text, CSS selector, or webpage-only 1:1 CSS viewport pixel coordinates `(x, y)`.",
     parameters: {
       type: "object",
       properties: {
@@ -347,8 +365,8 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         selector: { type: "string" },
         index: { type: "integer", minimum: 0 },
         expectedVersion: { type: "number" },
-        x: { type: "number" },
-        y: { type: "number" },
+        x: { type: "number", description: "Webpage-only CSS viewport X pixel (0..viewportWidth-1)." },
+        y: { type: "number", description: "Webpage-only CSS viewport Y pixel (0..viewportHeight-1)." },
       },
       required: ["tabId"],
     },
@@ -356,7 +374,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_mouse",
     description:
-      "Full low-level human mouse & trackpad control at coordinates or resolved element targets: move along path, hold/release button, single/double/triple click, right/middle click, drag between coordinates, or dispatch directional wheel events at `(x, y)`.",
+      "Full low-level human mouse & trackpad control at resolved element targets (`@eN`, role/name, text, selector) or webpage-only 1:1 CSS viewport pixel coordinates `(x, y)` matching `<untrusted_element_locations>` / `tab_screenshot`: move along path, hold/release button, single/double/triple click, right/middle click, drag between coordinates, or dispatch directional wheel events.",
     parameters: {
       type: "object",
       properties: {
@@ -400,6 +418,8 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         selector: { type: "string" },
         x: { type: "number" },
         y: { type: "number" },
+        fromCrop: { type: "boolean", description: "Set true when (x, y) were read inside the latest cropped tab_screenshot." },
+        intent: { type: "string", description: "Optional stable intent label cached in SQLite for fast 1-step self-healing reuse (never caches sensitive inputs)." },
         index: { type: "integer", minimum: 0 },
         expectedVersion: { type: "number" },
         text: { type: "string" },
@@ -703,7 +723,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_run",
     description:
-      "Execute multi-step browser automation loops (pagination, table extraction, multi-filter sequences) in one isolated zero-network, zero-codegen VM script using frozen `page` RPC methods (max 20 steps, 60s timeout).",
+      `Execute multi-step browser automation loops (pagination, table extraction, multi-filter sequences) in one isolated zero-network, zero-codegen VM script using frozen \`page\` RPC methods: ${BROWSER_RUN_PAGE_METHODS.join(", ")} (max 20 steps, 60s timeout). Note: \`page.snapshot()\` returns an object \`{ url, text, ... }\`, not a raw string.`,
     parameters: {
       type: "object",
       properties: {
@@ -1211,6 +1231,7 @@ const TOOL_ADMISSION_MODES: Record<string, ToolAdmissionMode> = {
   external_mcp_servers: "read",
   external_mcp_tools: "read",
   list_workflow_scripts: "read",
+  load_tools: "read",
   save_workflow_script: "read",
   save_agent_skill: "read",
   tab_request_takeover: "pause",
@@ -1299,8 +1320,8 @@ function resolveToolElementRef(
     if (indexProvided) throw new Error(`${indexKey} requires an accessible role and name.`);
     return rawId || undefined;
   }
-  if (typeof role !== "string" || typeof name !== "string") {
-    throw new Error(`Accessible targeting requires both ${roleKey} and ${nameKey}.`);
+  if (typeof role !== "string" || (name !== undefined && typeof name !== "string")) {
+    throw new Error(`Accessible targeting requires ${roleKey} (string) and optional ${nameKey} (string).`);
   }
   const index = input[indexKey];
   if (index !== undefined && typeof index !== "number") {
@@ -1308,7 +1329,7 @@ function resolveToolElementRef(
   }
   const result = tab.agentDOM.resolveAccessibleTarget({
     role,
-    name,
+    name: typeof name === "string" ? name : "",
     ...(typeof index === "number" ? { index } : {}),
   });
   const expectedVersion = input[target ? "targetExpectedVersion" : "expectedVersion"];
@@ -1356,17 +1377,17 @@ async function resolveFlexibleTabTarget(
     }
   }
 
-  if (rawId || (roleProvided && nameProvided)) {
+  if (rawId || roleProvided) {
     try {
       const elementId = resolveToolElementRef(tab, input);
       if (elementId) return { elementId };
     } catch (err) {
-      // If accessible ref lookup missed a dynamic/clipped card on screen, fall back to live DOM lookup
-      if (err instanceof BrowserTargetChangedError && nameProvided) {
+      // If accessible ref lookup missed a dynamic/clipped/unlabeled control, fall back to live DOM lookup
+      if (err instanceof BrowserTargetChangedError && (nameProvided || roleProvided)) {
         const live = await tab.agentDOM.locateLiveTarget(
           {
-            text: String(input.name),
-            role: String(input.role),
+            ...(nameProvided ? { text: String(input.name) } : {}),
+            ...(roleProvided ? { role: String(input.role) } : {}),
             index: idx,
           },
           signal,
@@ -1409,6 +1430,74 @@ async function resolveFlexibleTabTarget(
   throw new Error("Target requires elementId, role+name, text, selector, or (x, y) coordinates.");
 }
 
+function formatElementLocations(
+  elements: Array<{
+    elementId: string;
+    role?: string;
+    tag: string;
+    name?: string;
+    bounds?: { x: number; y: number; width: number; height: number };
+  }>,
+  viewport: { width: number; height: number },
+  maxItems = 160,
+): string {
+  const vpW = viewport.width > 0 ? viewport.width : 1280;
+  const vpH = viewport.height > 0 ? viewport.height : 800;
+  const lines: string[] = [];
+  let totalVisible = 0;
+
+  for (const el of elements) {
+    const b = el.bounds;
+    if (!b || b.width <= 0 || b.height <= 0) continue;
+    const visLeft = Math.max(0, b.x);
+    const visTop = Math.max(0, b.y);
+    const visRight = Math.min(vpW, b.x + b.width);
+    const visBottom = Math.min(vpH, b.y + b.height);
+    if (visRight <= visLeft || visBottom <= visTop) continue;
+    totalVisible += 1;
+    if (lines.length >= maxItems) continue;
+    const cx = Math.round((visLeft + visRight) / 2);
+    const cy = Math.round((visTop + visBottom) / 2);
+    const role = el.role || el.tag || "element";
+    const name = el.name ? ` ${JSON.stringify(el.name.slice(0, 60))}` : "";
+    lines.push(
+      `${el.elementId} ${role}${name}: center=(${cx},${cy}) box=[${Math.round(b.x)},${Math.round(b.y)},${Math.round(b.width)},${Math.round(b.height)}]`,
+    );
+  }
+  if (totalVisible > lines.length) {
+    lines.push(`... (+${totalVisible - lines.length} more visible elements with bounds)`);
+  }
+  return lines.join("\n");
+}
+
+async function buildCoordContextNote(
+  tab: TabRuntime,
+  rawCoords: { x: number; y: number },
+  signal?: AbortSignal,
+): Promise<string> {
+  const notes: string[] = [];
+  const lastShot = tab.agentDOM.getLastScreenshotViewport?.() ?? null;
+  const curVp = await tab.agentDOM.getCssViewportSize?.(signal).catch(() => null);
+  if (
+    lastShot &&
+    curVp &&
+    (Math.abs(lastShot.width - curVp.width) >= 12 || Math.abs(lastShot.height - curVp.height) >= 12)
+  ) {
+    notes.push(
+      `[Viewport changed since last screenshot: was ${lastShot.width}x${lastShot.height}, now ${curVp.width}x${curVp.height} CSS px. Re-capture tab_screenshot before clicking by coordinates, or prefer @eN elementId.]`,
+    );
+  }
+  if (
+    curVp &&
+    (rawCoords.x < 0 || rawCoords.y < 0 || rawCoords.x >= curVp.width || rawCoords.y >= curVp.height)
+  ) {
+    notes.push(
+      `[Coordinate (${Math.round(rawCoords.x)}, ${Math.round(rawCoords.y)}) was outside CSS viewport (0..${curVp.width - 1}, 0..${curVp.height - 1}) and clamped. Use 1:1 CSS px from tab_screenshot or <untrusted_element_locations> (never 0..1000 normalized or browser chrome offsets).]`,
+    );
+  }
+  return notes.length > 0 ? `\n${notes.join("\n")}` : "";
+}
+
 export class ToolExecutor {
   private readonly tabPool: TabPoolManager;
   private readonly userRequests: UserRequestsManager;
@@ -1435,6 +1524,7 @@ export class ToolExecutor {
   private readonly fetchImpl?: typeof fetch;
   private readonly targetHmacKey: Buffer;
   private workflowScripts: WorkflowScriptsStore;
+  private actionCache: ActionLocatorCacheStore;
   private runSubagentsHandler?: (req: {
     sessionId: string;
     turnId?: string;
@@ -1842,13 +1932,16 @@ export class ToolExecutor {
     this.fetchImpl = opts.fetchFn;
     this.targetHmacKey = opts.targetHmacKey ?? crypto.randomBytes(32);
     this.workflowScripts = new WorkflowScriptsStore();
+    this.actionCache = new ActionLocatorCacheStore();
   }
 
   configureRuntimeAdapters(opts: {
     workflowScripts?: WorkflowScriptsStore;
+    actionCache?: ActionLocatorCacheStore;
     runSubagents?: ToolExecutor["runSubagentsHandler"];
   }): void {
     if (opts.workflowScripts) this.workflowScripts = opts.workflowScripts;
+    if (opts.actionCache) this.actionCache = opts.actionCache;
     if (opts.runSubagents) this.runSubagentsHandler = opts.runSubagents;
   }
 
@@ -1993,6 +2086,13 @@ export class ToolExecutor {
         await gate?.admit(false, true);
       } else if (admissionMode === "mutate") {
         await gate?.admit(false, false);
+      }
+
+      if (name === "load_tools") {
+        return {
+          output:
+            "Tool group loading is managed by the active agent session loop. Call load_tools inside an agent turn or invoke the target tool directly.",
+        };
       }
 
       if (name === "send_message") {
@@ -2262,8 +2362,16 @@ export class ToolExecutor {
           };
         }
         const wantsDiff = name === "tab_diff" ? input.full !== true : input.diff === true;
+        const shotMode: boolean | "auto" =
+          input.includeScreenshot === true
+            ? true
+            : input.includeScreenshot === false
+              ? false
+              : name === "tab_diff"
+                ? false
+                : "auto";
         const read = await resolved.tab.agentDOM.readPage(
-          name === "tab_diff" ? input.includeScreenshot === true : input.includeScreenshot !== false,
+          shotMode,
           signal,
           {
             full: input.full !== false,
@@ -2297,13 +2405,25 @@ export class ToolExecutor {
               ]
             : [];
 
+        const locationsText = formatElementLocations(read.elements, read.viewport);
+        const locationsSection = locationsText
+          ? [
+              `Element locations (exact visible CSS px; prefer @eN refs when clicking DOM elements):`,
+              wrapUntrusted("element_locations", locationsText),
+            ]
+          : [];
+
         const body = [
           `URL: ${safeUrl}`,
           `Title: ${read.title}`,
-          `Viewport: ${read.viewport.width}x${read.viewport.height}`,
+          `Viewport: ${read.viewport.width}x${read.viewport.height} (CSS px; 0,0 = webpage top-left excluding browser sidebars/toolbars; screenshot matches 1:1)`,
+          ...(read.autoScreenshotReason
+            ? [`[Auto-screenshot attached: ${read.autoScreenshotReason}]`]
+            : []),
           ...webMcpSection,
           `Interactive elements (${read.elements.length}):`,
           wrapUntrusted("interactive_elements", snapshotText),
+          ...locationsSection,
           `Visible page text excerpt:`,
           wrapUntrusted("page_text", read.textSnippet),
           ...(challengeHook.notice ? [challengeHook.notice.trim()] : []),
@@ -2427,13 +2547,42 @@ export class ToolExecutor {
             output: `Tab ${resolved.tab.id} is on internal page ${resolved.tab.currentUrl}. Open an http/https URL to capture a screenshot.`,
           };
         }
-        const shot = await resolved.tab.agentDOM.captureScreenshotWithHiddenFallback?.(signal);
+        const rawRect = input.rect as { x?: unknown; y?: unknown; width?: unknown; height?: unknown } | undefined;
+        const rect =
+          rawRect &&
+          typeof rawRect.x === "number" &&
+          typeof rawRect.y === "number" &&
+          typeof rawRect.width === "number" &&
+          typeof rawRect.height === "number"
+            ? { x: rawRect.x, y: rawRect.y, width: rawRect.width, height: rawRect.height }
+            : undefined;
+        const shot = await resolved.tab.agentDOM.captureScreenshotWithHiddenFallback?.(signal, {
+          ...(typeof input.selector === "string" && input.selector.trim() ? { selector: input.selector.trim() } : {}),
+          ...(rect ? { rect } : {}),
+          ...(input.annotate === true ? { annotate: true } : {}),
+        });
         if (!shot?.base64) {
           return { output: `Could not capture a screenshot for tab ${resolved.tab.id}.`, isError: true };
         }
         const snap = resolved.tab.getSnapshot();
+        const extraParts: string[] = [];
+        if (shot.cropOffset) {
+          extraParts.push(
+            `[Crop offset: x=${shot.cropOffset.x}, y=${shot.cropOffset.y} (${shot.width}x${shot.height} CSS px) — pass fromCrop: true with local image (x, y) or add (${shot.cropOffset.x}, ${shot.cropOffset.y}).]`,
+          );
+        }
+        if (Array.isArray(shot.marks) && shot.marks.length > 0) {
+          const markLines = shot.marks.map(
+            (m) => `#${m.mark} ${m.elementId} ${m.role}${m.name ? ` ${JSON.stringify(m.name)}` : ""}: center=(${m.centerX},${m.centerY})`,
+          );
+          extraParts.push(
+            `Set-of-Mark badges (click via tab_click({ mark })):`,
+            wrapUntrusted("screenshot_marks", markLines.join("\n")),
+          );
+        }
+        const baseHeader = `Captured ${shot.cropOffset ? "cropped " : ""}viewport screenshot of tab ${resolved.tab.id} (${snap.title || "Untitled"}, ${redactSensitiveUrlParams(snap.url)}) [${shot.width}x${shot.height} CSS px; 0,0 = ${shot.cropOffset ? "crop top-left" : "webpage top-left excluding browser sidebars/toolbars"}].`;
         return {
-          output: `Captured viewport screenshot of tab ${resolved.tab.id} (${snap.title || "Untitled"}, ${redactSensitiveUrlParams(snap.url)}) [${shot.width}x${shot.height}].`,
+          output: extraParts.length > 0 ? `${baseHeader}\n\n${extraParts.join("\n")}` : baseHeader,
           screenshotBase64: shot.base64,
         };
       }
@@ -2467,13 +2616,89 @@ export class ToolExecutor {
       if (name === "tab_click") {
         const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
         if (!resolved.ok) return { output: resolved.error, isError: true };
+        const canUseCache = !isIncognitoWorkspace(resolved.tab.workspaceId);
+        const explicitIntent =
+          typeof input.intent === "string" && input.intent.trim() ? input.intent.trim() : "";
+        let markBadgeNote = "";
+        let workingInput: Record<string, unknown> = { ...input };
+
+        if (typeof input.mark === "number") {
+          const markEntry = resolved.tab.agentDOM.getScreenshotMark?.(input.mark);
+          if (!markEntry) {
+            return {
+              output: `Screenshot mark #${input.mark} is not present. Run tab_screenshot({ annotate: true }) first.`,
+              isError: true,
+            };
+          }
+          markBadgeNote = ` [mark #${markEntry.mark}]`;
+          if (markEntry.elementId.startsWith("@e") && resolved.tab.agentDOM.getRef?.(markEntry.elementId)) {
+            workingInput = { ...workingInput, elementId: markEntry.elementId };
+          } else {
+            workingInput = { ...workingInput, x: markEntry.centerX, y: markEntry.centerY };
+          }
+        } else if (
+          input.fromCrop === true &&
+          typeof input.x === "number" &&
+          typeof input.y === "number"
+        ) {
+          const crop = resolved.tab.agentDOM.getLastScreenshotCrop?.();
+          if (!crop) {
+            return {
+              output: "fromCrop=true requires a previous cropped tab_screenshot.",
+              isError: true,
+            };
+          }
+          workingInput = { ...workingInput, x: input.x + crop.x, y: input.y + crop.y };
+        }
+
         const hasTargetRef =
-          (typeof input.elementId === "string" && input.elementId.trim().length > 0) ||
-          (typeof input.role === "string" && typeof input.name === "string");
-        if (hasTargetRef && (typeof input.x === "number" || typeof input.y === "number")) {
+          (typeof workingInput.elementId === "string" && workingInput.elementId.trim().length > 0) ||
+          (typeof workingInput.role === "string" && typeof workingInput.name === "string");
+        if (
+          hasTargetRef &&
+          typeof input.mark !== "number" &&
+          (typeof workingInput.x === "number" || typeof workingInput.y === "number")
+        ) {
           return { output: "Choose an accessible target or coordinates, not both.", isError: true };
         }
-        const target = await resolveFlexibleTabTarget(resolved.tab, input, signal);
+
+        const hasExplicitLocator =
+          hasTargetRef ||
+          (typeof workingInput.text === "string" && workingInput.text.trim().length > 0) ||
+          (typeof workingInput.selector === "string" && workingInput.selector.trim().length > 0) ||
+          (typeof workingInput.x === "number" && typeof workingInput.y === "number");
+
+        let cacheNote = "";
+        let cachedEntry =
+          canUseCache && explicitIntent && !hasTargetRef && typeof workingInput.x !== "number"
+            ? this.actionCache.get(resolved.tab.currentUrl, explicitIntent, "click")
+            : null;
+
+        let target: { elementId?: string; x?: number; y?: number; selector?: string; label?: string };
+        let usedCached = false;
+        if (cachedEntry) {
+          try {
+            const cachedInput: Record<string, unknown> = cachedEntry.selector
+              ? { selector: cachedEntry.selector }
+              : { role: cachedEntry.role ?? "clickable", name: cachedEntry.name ?? "" };
+            target = await resolveFlexibleTabTarget(resolved.tab, cachedInput, signal);
+            usedCached = true;
+          } catch (err) {
+            this.actionCache.recordOutcome(cachedEntry.id, false);
+            if (!hasExplicitLocator) {
+              throw new BrowserTargetChangedError(
+                `Cached action locator for intent ${JSON.stringify(explicitIntent)} is stale (${err instanceof Error ? err.message : String(err)}). Re-read with tab_read and retry with updated target + same intent to heal.`,
+              );
+            }
+            // Self-heal: refresh AX tree without screenshot and re-resolve caller's fallback locator
+            await resolved.tab.agentDOM.readPage(false, signal).catch(() => null);
+            target = await resolveFlexibleTabTarget(resolved.tab, workingInput, signal);
+            cacheNote = " [Action cache healed]";
+          }
+        } else {
+          target = await resolveFlexibleTabTarget(resolved.tab, workingInput, signal);
+        }
+
         const button =
           input.button === "right" || input.button === "middle" ? input.button : "left";
         const clickCount =
@@ -2504,22 +2729,89 @@ export class ToolExecutor {
         }
         const expectedVersion =
           typeof input.expectedVersion === "number" ? input.expectedVersion : undefined;
-        const clickRes = target.elementId
-          ? await resolved.tab.agentDOM.clickElement(target.elementId, {
-              button,
-              clickCount,
-              modifiers,
-              offsetX,
-              offsetY,
-              expectedVersion,
-              signal,
-            })
-          : await resolved.tab.agentDOM.clickAtAbsolute(
-              Number(target.x) + offsetX,
-              Number(target.y) + offsetY,
-              { button, clickCount, modifiers, signal },
-            );
-        if (clickRes.success && !resolved.tab.isInternalPage()) {
+        let clickRes: { success: boolean; message: string };
+        try {
+          clickRes = target.elementId
+            ? await resolved.tab.agentDOM.clickElement(target.elementId, {
+                button,
+                clickCount,
+                modifiers,
+                offsetX,
+                offsetY,
+                expectedVersion,
+                signal,
+              })
+            : await resolved.tab.agentDOM.clickAtAbsolute(
+                Number(target.x) + offsetX,
+                Number(target.y) + offsetY,
+                { button, clickCount, modifiers, signal },
+              );
+        } catch (err) {
+          if (usedCached && cachedEntry) {
+            this.actionCache.recordOutcome(cachedEntry.id, false);
+            if (!hasExplicitLocator) throw err;
+            await resolved.tab.agentDOM.readPage(false, signal).catch(() => null);
+            target = await resolveFlexibleTabTarget(resolved.tab, workingInput, signal);
+            usedCached = false;
+            cacheNote = " [Action cache healed]";
+            clickRes = target.elementId
+              ? await resolved.tab.agentDOM.clickElement(target.elementId, {
+                  button,
+                  clickCount,
+                  modifiers,
+                  offsetX,
+                  offsetY,
+                  expectedVersion,
+                  signal,
+                })
+              : await resolved.tab.agentDOM.clickAtAbsolute(
+                  Number(target.x) + offsetX,
+                  Number(target.y) + offsetY,
+                  { button, clickCount, modifiers, signal },
+                );
+          } else {
+            throw err;
+          }
+        }
+        if (clickRes.success && canUseCache) {
+          if (usedCached && cachedEntry) {
+            this.actionCache.recordOutcome(cachedEntry.id, true);
+            cacheNote = " [Action cache hit]";
+          } else {
+            const refEntry = target.elementId ? resolved.tab.agentDOM.getRef?.(target.elementId) : undefined;
+            const roleToSave = refEntry?.role || (typeof workingInput.role === "string" ? workingInput.role : undefined);
+            const nameToSave = refEntry?.name || (typeof workingInput.name === "string" ? workingInput.name : target.label);
+            const selectorToSave =
+              target.selector || (typeof workingInput.selector === "string" ? workingInput.selector : undefined);
+            const intentToSave =
+              explicitIntent ||
+              (selectorToSave ? selectorToSave : roleToSave && nameToSave ? `${roleToSave}:${nameToSave}` : "");
+            if (intentToSave && (selectorToSave || roleToSave || nameToSave) && !refEntry?.isSensitive) {
+              this.actionCache.save({
+                url: resolved.tab.currentUrl,
+                intent: intentToSave,
+                actionKind: "click" satisfies CachedActionKind,
+                role: roleToSave,
+                name: nameToSave,
+                selector: selectorToSave,
+                frameId: refEntry?.frameId,
+              });
+            }
+          }
+        }
+        const coordNote =
+          !target.elementId &&
+          typeof input.mark !== "number" &&
+          typeof workingInput.x === "number" &&
+          typeof workingInput.y === "number"
+            ? await buildCoordContextNote(
+                resolved.tab,
+                { x: Number(target.x) + offsetX, y: Number(target.y) + offsetY },
+                signal,
+              )
+            : "";
+        const dialogOpened = clickRes.message.includes("[Dialog opened:");
+        if (clickRes.success && !dialogOpened && !resolved.tab.isInternalPage()) {
           const challengeHook = await this.evaluateChallengeHook(
             resolved.tab,
             sessionId,
@@ -2536,14 +2828,14 @@ export class ToolExecutor {
             const read = await resolved.tab.agentDOM.readPage(false, signal, { full: false });
             const { diffOut } = this.syncAndFormatTabDiff(resolved.tab, read, false);
             return {
-              output: `${clickRes.message}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}\n\n${wrapUntrusted("page_diff", diffOut.text)}`,
+              output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}\n\n${wrapUntrusted("page_diff", diffOut.text)}`,
             };
           }
           if (challengeHook.notice) {
-            return { output: `${clickRes.message}${challengeHook.notice}` };
+            return { output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${challengeHook.notice}` };
           }
         }
-        return { output: clickRes.message, isError: !clickRes.success };
+        return { output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}`, isError: !clickRes.success };
       }
 
       if (name === "tab_hover") {
@@ -2560,7 +2852,15 @@ export class ToolExecutor {
           },
           signal,
         );
-        return { output: res.message, isError: !res.success };
+        const coordNote =
+          !target.elementId && typeof input.x === "number" && typeof input.y === "number"
+            ? await buildCoordContextNote(
+                resolved.tab,
+                { x: Number(target.x), y: Number(target.y) },
+                signal,
+              )
+            : "";
+        return { output: `${res.message}${coordNote}`, isError: !res.success };
       }
 
       if (name === "tab_mouse") {
@@ -2590,18 +2890,29 @@ export class ToolExecutor {
           const t = await resolveFlexibleTabTarget(resolved.tab, input, signal);
           resolvedSel = t.elementId ?? t.selector;
           if (t.elementId) {
-            const box = await resolved.tab.agentDOM.locateLiveTarget(
-              { selector: undefined, text: resolved.tab.agentDOM.getRef?.(t.elementId)?.name },
-              signal,
-            ).catch(() => null);
+            const liveBox = await resolved.tab.agentDOM
+              .resolveElementBox?.(
+                t.elementId,
+                signal,
+                typeof input.expectedVersion === "number" ? input.expectedVersion : undefined,
+              )
+              .catch(() => null);
             const entry = resolved.tab.agentDOM.getRef?.(t.elementId);
-            const cb = entry?.controlBox;
-            if (cb && cb.width > 0) {
+            const cb = liveBox ?? entry?.controlBox;
+            if (cb && cb.width > 0 && cb.height > 0) {
               px = Math.round(cb.x + cb.width / 2);
               py = Math.round(cb.y + cb.height / 2);
-            } else if (box?.found) {
-              px = box.x;
-              py = box.y;
+            } else {
+              const box = await resolved.tab.agentDOM
+                .locateLiveTarget(
+                  { selector: undefined, text: entry?.name },
+                  signal,
+                )
+                .catch(() => null);
+              if (box?.found) {
+                px = box.x;
+                py = box.y;
+              }
             }
           } else if (typeof t.x === "number" && typeof t.y === "number") {
             px = t.x;
@@ -2612,10 +2923,14 @@ export class ToolExecutor {
         let toY = typeof input.toY === "number" ? input.toY : py;
         if (action === "drag" && typeof input.targetElementId === "string" && input.targetElementId.trim()) {
           const tgtRef = resolveToolElementRef(resolved.tab, input, true);
+          const tgtBox = tgtRef
+            ? await resolved.tab.agentDOM.resolveElementBox?.(tgtRef, signal).catch(() => null)
+            : null;
           const tgtEntry = tgtRef ? resolved.tab.agentDOM.getRef?.(tgtRef) : undefined;
-          if (tgtEntry?.controlBox && tgtEntry.controlBox.width > 0) {
-            toX = Math.round(tgtEntry.controlBox.x + tgtEntry.controlBox.width / 2);
-            toY = Math.round(tgtEntry.controlBox.y + tgtEntry.controlBox.height / 2);
+          const tgtCb = tgtBox ?? tgtEntry?.controlBox;
+          if (tgtCb && tgtCb.width > 0 && tgtCb.height > 0) {
+            toX = Math.round(tgtCb.x + tgtCb.width / 2);
+            toY = Math.round(tgtCb.y + tgtCb.height / 2);
           }
         }
 
@@ -2654,21 +2969,68 @@ export class ToolExecutor {
           steps: typeof input.steps === "number" ? input.steps : undefined,
           signal,
         });
-        return { output: res.message, isError: !res.success };
+        const coordNote =
+          hasExplicitCoords && !resolvedSel
+            ? await buildCoordContextNote(resolved.tab, { x: px, y: py }, signal)
+            : "";
+        return { output: `${res.message}${coordNote}`, isError: !res.success };
       }
 
       if (name === "tab_type") {
         const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
         if (!resolved.ok) return { output: resolved.error, isError: true };
+        const canUseCache = !isIncognitoWorkspace(resolved.tab.workspaceId);
+        const explicitIntent =
+          typeof input.intent === "string" && input.intent.trim() ? input.intent.trim() : "";
+        let workingInput: Record<string, unknown> = { ...input };
+        if (
+          input.fromCrop === true &&
+          typeof input.x === "number" &&
+          typeof input.y === "number"
+        ) {
+          const crop = resolved.tab.agentDOM.getLastScreenshotCrop?.();
+          if (!crop) {
+            return {
+              output: "fromCrop=true requires a previous cropped tab_screenshot.",
+              isError: true,
+            };
+          }
+          workingInput = { ...workingInput, x: input.x + crop.x, y: input.y + crop.y };
+        }
         const hasAnyTarget =
-          (typeof input.elementId === "string" && input.elementId.trim().length > 0) ||
-          (typeof input.role === "string" && typeof input.name === "string") ||
-          (typeof input.textTarget === "string" && input.textTarget.trim().length > 0) ||
-          (typeof input.selector === "string" && input.selector.trim().length > 0) ||
-          (typeof input.x === "number" && typeof input.y === "number");
-        const target = hasAnyTarget
-          ? await resolveFlexibleTabTarget(resolved.tab, input, signal, { textField: "textTarget" })
-          : {};
+          (typeof workingInput.elementId === "string" && workingInput.elementId.trim().length > 0) ||
+          (typeof workingInput.role === "string" && workingInput.role.trim().length > 0) ||
+          (typeof workingInput.textTarget === "string" && workingInput.textTarget.trim().length > 0) ||
+          (typeof workingInput.selector === "string" && workingInput.selector.trim().length > 0) ||
+          (typeof workingInput.x === "number" && typeof workingInput.y === "number");
+        const cachedEntry =
+          canUseCache && explicitIntent && !workingInput.elementId && typeof workingInput.x !== "number"
+            ? this.actionCache.get(resolved.tab.currentUrl, explicitIntent, "type")
+            : null;
+        let cacheNote = "";
+        let usedCached = false;
+        let target: { elementId?: string; x?: number; y?: number; selector?: string; label?: string } = {};
+        if (cachedEntry) {
+          try {
+            const cachedInput: Record<string, unknown> = cachedEntry.selector
+              ? { selector: cachedEntry.selector }
+              : { role: cachedEntry.role ?? "textbox", name: cachedEntry.name ?? "" };
+            target = await resolveFlexibleTabTarget(resolved.tab, cachedInput, signal, { textField: "textTarget" });
+            usedCached = true;
+          } catch (err) {
+            this.actionCache.recordOutcome(cachedEntry.id, false);
+            if (!hasAnyTarget) {
+              throw new BrowserTargetChangedError(
+                `Cached input locator for intent ${JSON.stringify(explicitIntent)} is stale (${err instanceof Error ? err.message : String(err)}). Re-read with tab_read and retry with updated target + same intent to heal.`,
+              );
+            }
+            await resolved.tab.agentDOM.readPage(false, signal).catch(() => null);
+            target = await resolveFlexibleTabTarget(resolved.tab, workingInput, signal, { textField: "textTarget" });
+            cacheNote = " [Action cache healed]";
+          }
+        } else if (hasAnyTarget) {
+          target = await resolveFlexibleTabTarget(resolved.tab, workingInput, signal, { textField: "textTarget" });
+        }
         const text = String(input.text ?? "");
         const submit = Boolean(input.submit);
         const commit = await this.verifyCommit(
@@ -2710,15 +3072,42 @@ export class ToolExecutor {
             text,
             targetEntry?.isSensitive,
           );
+          if (canUseCache && !targetEntry?.isSensitive) {
+            if (usedCached && cachedEntry) {
+              this.actionCache.recordOutcome(cachedEntry.id, true);
+              cacheNote = " [Action cache hit]";
+            } else if (hasAnyTarget) {
+              const roleToSave = targetEntry?.role || (typeof workingInput.role === "string" ? workingInput.role : undefined);
+              const nameToSave = targetEntry?.name || (typeof workingInput.name === "string" ? workingInput.name : target.label);
+              const selectorToSave =
+                target.selector || (typeof workingInput.selector === "string" ? workingInput.selector : undefined);
+              const intentToSave =
+                explicitIntent ||
+                (selectorToSave ? selectorToSave : roleToSave && nameToSave ? `${roleToSave}:${nameToSave}` : "");
+              if (intentToSave && (selectorToSave || roleToSave || nameToSave)) {
+                this.actionCache.save({
+                  url: resolved.tab.currentUrl,
+                  intent: intentToSave,
+                  actionKind: "type" satisfies CachedActionKind,
+                  role: roleToSave,
+                  name: nameToSave,
+                  selector: selectorToSave,
+                  frameId: targetEntry?.frameId,
+                });
+              }
+            }
+          }
+        } else if (usedCached && cachedEntry) {
+          this.actionCache.recordOutcome(cachedEntry.id, false);
         }
         if (res.success && input.observe === true && !resolved.tab.isInternalPage()) {
           const read = await resolved.tab.agentDOM.readPage(false, signal, { full: false });
           const { diffOut } = this.syncAndFormatTabDiff(resolved.tab, read, false);
           return {
-            output: `${res.message}\n\n${wrapUntrusted("page_diff", diffOut.text)}`,
+            output: `${res.message}${cacheNote}\n\n${wrapUntrusted("page_diff", diffOut.text)}`,
           };
         }
-        return { output: res.message, isError: !res.success };
+        return { output: `${res.message}${cacheNote}`, isError: !res.success };
       }
 
       if (name === "tab_edit_text") {

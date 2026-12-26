@@ -1056,6 +1056,32 @@ const MIGRATIONS: readonly DatabaseMigration[] = [
       ALTER TABLE keep_out_rules ADD COLUMN strict INTEGER NOT NULL DEFAULT 0;
     `,
   },
+  {
+    version: 8,
+    name: "action_locator_cache",
+    sql: `
+      CREATE TABLE IF NOT EXISTS action_locator_cache (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        path_pattern TEXT NOT NULL,
+        intent_key TEXT NOT NULL,
+        action_kind TEXT NOT NULL,
+        role TEXT,
+        name TEXT,
+        selector TEXT,
+        frame_id TEXT,
+        hits INTEGER NOT NULL DEFAULT 0,
+        misses INTEGER NOT NULL DEFAULT 0,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_used_at TEXT,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        UNIQUE(owner_id, origin, path_pattern, intent_key, action_kind)
+      );
+      CREATE INDEX IF NOT EXISTS action_locator_cache_lookup
+        ON action_locator_cache(owner_id, origin, path_pattern, intent_key);
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

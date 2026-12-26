@@ -189,7 +189,16 @@ describe("In-App GitHub Updater & Top/Left Tab Layout", () => {
     expect(cssSource).toMatch(/\.viewport-pane\s*\{[^}]*border-radius:\s*14px/);
     expect(tabManagerSource).toContain("setBorderRadius");
     expect(appSource).toContain('data-notch-trigger="true"');
+    expect(appSource).toContain("nav-actions-dock");
+    expect(appSource).toContain("nav-actions-divider");
     expect(appSource).toContain("tools-notch-pill");
+    expect(appSource).toContain("nav-agent-chat-pill");
+    expect(appSource).toContain("koda-bust-open.png");
+    expect(appSource).toContain("omnibox:suggest-show");
+    expect(appSource).not.toContain("<span>Vizzard</span>");
+    expect(appSource).not.toContain("titlebar-chat-pill");
+    expect(cssSource).toMatch(/\.center-column\s*\{[^}]*border-radius:\s*14px/);
+    expect(cssSource).toMatch(/\.viewport-stage\s*\{[^}]*padding:\s*0/);
     expect(appSource).toContain("rail-bookmarks-strip");
     expect(appSource).toContain("ws-bookmarks-section");
     expect(appSource).not.toContain('className="bookmarks-bar"');

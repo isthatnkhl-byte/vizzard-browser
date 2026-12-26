@@ -509,5 +509,16 @@ describe("Post-completion Trace Collapse, Learned Scripts, Horizontal Scroll & S
       "Used a tab",
       "Opened a tab",
     ]);
+
+    // Adding a new web_search item to an active search group keeps the exact same run.key so expand state never resets
+    const firstBatch = groupToolCallsChronologically([
+      { id: "ws-1", name: "web_search", input: { query: "q1" }, status: "complete", startedAt: 10 },
+    ]);
+    const expandedBatch = groupToolCallsChronologically([
+      { id: "ws-1", name: "web_search", input: { query: "q1" }, status: "complete", startedAt: 10 },
+      { id: "ws-2", name: "web_search", input: { query: "q2" }, status: "running", startedAt: 11 },
+    ]);
+    expect(expandedBatch).toHaveLength(1);
+    expect(expandedBatch[0]!.key).toBe(firstBatch[0]!.key);
   });
 });

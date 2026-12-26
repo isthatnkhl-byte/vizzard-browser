@@ -29,6 +29,7 @@ import {
   buildChromeUserAgentDataShimScript,
   ensureSessionHooks,
   GOOGLE_AUTH_USER_AGENT,
+  isAuthOrIdentityFlowUrl,
   isGoogleAuthSignInUrl,
   isProtectedIdentityHost,
   normalizeClientHintsHeader,
@@ -537,20 +538,31 @@ describe("Phase 1 Deep Audit: Kill Switch, Leak Guards, WebRTC & Session Boundar
       '"Google Chrome";v="156.0.8078.129"',
     );
 
-    // Google Sign-In uses Firefox-compat User-Agent and strips sec-ch-ua headers cleanly
+    // Auth/OAuth/SSO/Challenge URL detection applies generically across arbitrary OAuth RPs & providers
+    expect(isAuthOrIdentityFlowUrl("https://chatgpt.com/auth/login_with?callback_path=%2F&connection=google-oauth2")).toBe(true);
+    expect(isAuthOrIdentityFlowUrl("https://auth.openai.com/authorize?client_id=123&redirect_uri=https%3A%2F%2Fchatgpt.com")).toBe(true);
+    expect(isAuthOrIdentityFlowUrl("https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal")).toBe(true);
+    expect(isAuthOrIdentityFlowUrl("https://custom-app.example.com/sso/saml?client_id=abc")).toBe(true);
+    expect(isAuthOrIdentityFlowUrl("https://doubleclick.net/pagead/ads")).toBe(false);
+
+    // Google Sign-In keeps unified Chrome User-Agent & Chrome Client Hints cleanly without Electron/Firefox mismatch
     expect(isGoogleAuthSignInUrl("https://accounts.google.com/v3/signin/identifier")).toBe(true);
     expect(isGoogleAuthSignInUrl("https://example.com/")).toBe(false);
+    expect(GOOGLE_AUTH_USER_AGENT).toContain("Chrome/");
     const googleAuthHeaders = ses.fireBeforeSendHeaders({
       url: "https://accounts.google.com/v3/signin/identifier",
       requestHeaders: {
-        "User-Agent": "Mozilla/5.0 Chrome/156.0.8078.129 Safari/537.36",
-        "Sec-CH-UA": '"Chromium";v="156"',
+        "User-Agent": "Mozilla/5.0 Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36",
+        "Sec-CH-UA": '"Not:A-Brand";v="8", "Chromium";v="156", "Electron";v="45"',
         "Sec-CH-UA-Platform": '"Windows"',
       },
     }) as { requestHeaders?: Record<string, string> };
 
-    expect(googleAuthHeaders.requestHeaders?.["User-Agent"]).toBe(GOOGLE_AUTH_USER_AGENT);
-    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA"]).toBeUndefined();
-    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA-Platform"]).toBeUndefined();
+    expect(googleAuthHeaders.requestHeaders?.["User-Agent"]).toBe(
+      "Mozilla/5.0 Chrome/156.0.8078.129 Safari/537.36",
+    );
+    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA"]).toContain('"Google Chrome";v="156"');
+    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA"]).not.toContain("Electron");
+    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA-Platform"]).toBe('"Windows"');
   });
 });

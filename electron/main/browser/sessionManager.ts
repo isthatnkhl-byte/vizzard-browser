@@ -465,13 +465,14 @@ function extractPermissionOrigin(webContents: WebContents | null, requestingUrl?
 }
 
 export function getGoogleAuthUserAgent(platform: NodeJS.Platform = process.platform): string {
+  const chromeVer = process.versions.chrome || "136.0.0.0";
   if (platform === "darwin") {
-    return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0";
+    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
   }
   if (platform === "linux") {
-    return "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+    return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
   }
-  return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer} Safari/537.36`;
 }
 
 export const GOOGLE_AUTH_USER_AGENT = getGoogleAuthUserAgent();
@@ -495,23 +496,69 @@ const PROTECTED_IDENTITY_HOST_SUFFIXES = [
   "accounts.google.com",
   "accounts.youtube.com",
   "myaccount.google.com",
+  "oauth2.googleapis.com",
+  "identitytoolkit.googleapis.com",
+  "securetoken.googleapis.com",
+  "clients6.google.com",
+  "apis.google.com",
   "login.microsoftonline.com",
   "login.live.com",
   "appleid.apple.com",
+  "auth0.com",
+  "okta.com",
+  "oktapreview.com",
+  "onelogin.com",
+  "duosecurity.com",
+  "b2clogin.com",
+  "clerk.accounts.dev",
   "challenges.cloudflare.com",
+  "js.stripe.com",
+  "checkout.stripe.com",
 ] as const;
 
-export function isProtectedIdentityHost(rawUrl: string): boolean {
+const AUTH_SUBDOMAIN_PREFIX_RE = /^(?:accounts?|auth|login|signin|sign-in|sso|id|oauth2?|identity)\./i;
+const AUTH_PATH_SEGMENT_RE =
+  /\/(?:oauth2?|auth|signin|sign-in|login|logout|sso|saml|oidc|authorize|consent|challenge|checkpoint|mfa|2fa|webauthn|gsi|__\/auth)(?:[/?#._-]|$)/i;
+const AUTH_QUERY_PARAM_RE =
+  /^(?:client_id|redirect_uri|response_type|code_challenge|samlrequest|samlresponse|id_token|oauth_token|connection|flowname|flowentry)$/i;
+
+/**
+ * Globally detects OAuth, OIDC, SAML, identity-provider, and anti-abuse challenge flows
+ * from URL semantics (subdomains, paths, standard protocol query params, and identity hosts)
+ * without hardcoding individual consumer websites.
+ */
+export function isAuthOrIdentityFlowUrl(rawUrl: string): boolean {
   if (!rawUrl || typeof rawUrl !== "string") return false;
   try {
     const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
     const host = parsed.hostname.toLowerCase();
-    return PROTECTED_IDENTITY_HOST_SUFFIXES.some(
-      (candidate) => host === candidate || host.endsWith(`.${candidate}`),
-    );
+    if (
+      PROTECTED_IDENTITY_HOST_SUFFIXES.some(
+        (candidate) => host === candidate || host.endsWith(`.${candidate}`),
+      )
+    ) {
+      return true;
+    }
+    if (AUTH_SUBDOMAIN_PREFIX_RE.test(host)) {
+      return true;
+    }
+    if (AUTH_PATH_SEGMENT_RE.test(parsed.pathname)) {
+      return true;
+    }
+    for (const key of parsed.searchParams.keys()) {
+      if (AUTH_QUERY_PARAM_RE.test(key)) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
+}
+
+export function isProtectedIdentityHost(rawUrl: string): boolean {
+  return isAuthOrIdentityFlowUrl(rawUrl);
 }
 
 function splitQuotedBrandList(raw: string): string[] {
@@ -581,11 +628,13 @@ export function buildChromeUserAgentDataShimScript(chromeFullVersion: string): s
   });
   return `(() => {
   try {
-    if (window.__vzUaDataPatched) return;
-    Object.defineProperty(window, "__vzUaDataPatched", { value: true, enumerable: false, configurable: false });
+    if (typeof NavigatorUAData === "undefined" || !NavigatorUAData.prototype) return;
+    const guardSym = Symbol.for("vizzard.uaDataPatched");
+    if (NavigatorUAData.prototype[guardSym]) return;
     if (/\\b(?:Android|iPhone|iPad|Mobile|Firefox)\\b/i.test(navigator.userAgent || "")) return;
     const uad = navigator.userAgentData;
-    if (!uad || typeof NavigatorUAData === "undefined") return;
+    if (!uad) return;
+    Object.defineProperty(NavigatorUAData.prototype, guardSym, { value: true, enumerable: false, configurable: false });
     const C = ${cfg};
     const proto = NavigatorUAData.prototype;
     const patchList = (list, ver) => {
@@ -772,7 +821,7 @@ export function ensureSessionHooks(
     }
   });
 
-  // User-Agent and sec-ch-ua normalization
+  // Unified Chrome User-Agent and Sec-CH-UA normalization across all tabs, iframes, and OAuth flows
   const chromeFullVer = process.versions.chrome || "136.0.0.0";
   targetSession.webRequest.onBeforeSendHeaders((details, callback) => {
     const reqHeaders = details.requestHeaders;
@@ -780,20 +829,12 @@ export function ensureSessionHooks(
     const rawUaKey = Object.keys(reqHeaders).find((k) => k.toLowerCase() === "user-agent");
     const rawUaVal = rawUaKey && typeof reqHeaders[rawUaKey] === "string" ? String(reqHeaders[rawUaKey]) : "";
     const isMobileUa = /\b(?:Android|iPhone|iPad|Mobile)\b/i.test(rawUaVal);
-    const isGoogleAuthRequest =
-      !isMobileUa &&
-      (isGoogleAuthSignInUrl(details.url) || isGoogleAuthSignInUrl(details.referrer || ""));
-    const isFirefoxUa = isGoogleAuthRequest || /\bFirefox\/\d+/i.test(rawUaVal);
-
-    if (isGoogleAuthRequest) {
-      mutated ??= { ...reqHeaders };
-      mutated[rawUaKey || "User-Agent"] = GOOGLE_AUTH_USER_AGENT;
-    }
+    const isFirefoxUa = /\bFirefox\/\d+/i.test(rawUaVal);
 
     for (const headerKey of Object.keys(reqHeaders)) {
       const lower = headerKey.toLowerCase();
       const val = reqHeaders[headerKey];
-      if (lower === "user-agent" && !isGoogleAuthRequest && typeof val === "string" && /Electron|Vizzard/i.test(val)) {
+      if (lower === "user-agent" && typeof val === "string" && /Electron|Vizzard/i.test(val)) {
         mutated ??= { ...reqHeaders };
         mutated[headerKey] = opts.normalizeUserAgent(val);
       } else if (lower.startsWith("sec-ch-ua")) {

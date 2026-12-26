@@ -41,7 +41,6 @@ import {
   type SearchSuggestionItem,
 } from "../shared/searchSuggestions";
 import { AiSidebar } from "./components/AiSidebar";
-import { SuggestionList } from "./components/SuggestionList";
 import { CompanionSlot } from "./components/CompanionSlot";
 import {
   getStoredCompanionVariant,
@@ -59,13 +58,9 @@ import { SmtcController } from "./components/SmtcController";
 import {
   VizzardEmblem,
   IconBack,
-  IconBot,
   IconChatMessage,
   IconChevronDown,
-  IconChevronLeft,
-  IconChevronRight,
   IconClose,
-  IconCommand,
   IconDownload,
   IconExpand,
   IconExternal,
@@ -74,7 +69,6 @@ import {
   IconHome,
   IconIncognito,
   IconKey,
-  IconLayers,
   IconLayoutCols,
   IconLayoutFocusLeft,
   IconLayoutFocusRight,
@@ -85,7 +79,6 @@ import {
   IconLock,
   IconMediaGrid,
   IconMoon,
-  IconMusic,
   IconPause,
   IconPin,
   IconPip,
@@ -108,6 +101,9 @@ import {
 } from "./components/Icons";
 import { InternalPages } from "./components/InternalPages";
 import { WorkspaceSetupModal } from "./components/WorkspaceSetupModal";
+import kodaBustOpen from "./assets/koda-bust-open.png";
+import kodaBustHalf from "./assets/koda-bust-half.png";
+import kodaBustClosed from "./assets/koda-bust-closed.png";
 import {
   isEditableInputElement,
   isTypingKeyForSound,
@@ -305,8 +301,10 @@ export const App: React.FC = () => {
   const [sidebarCompact, setSidebarCompact] = useState(true);
   const [chatsExpanded, setChatsExpanded] = useState(true);
   const [showAiSidebar, setShowAiSidebar] = useState(true);
+  const [aiSidebarMounted, setAiSidebarMounted] = useState(true);
+  const [aiSidebarOpenAnim, setAiSidebarOpenAnim] = useState(true);
+  const [kodaBlinkFrame, setKodaBlinkFrame] = useState<0 | 1 | 2>(0);
   const [showSmtc, setShowSmtc] = useState(false);
-  const [topMenuExpanded, setTopMenuExpanded] = useState(false);
   const [smtcState, setSmtcState] = useState<SmtcState>({
     status: "NoSession",
     title: "",
@@ -344,6 +342,7 @@ export const App: React.FC = () => {
   const [omniboxText, setOmniboxText] = useState("");
   const [omniboxFocused, setOmniboxFocused] = useState(false);
   const omniboxInputRef = useRef<HTMLInputElement | null>(null);
+  const omniboxOrbitRef = useRef<HTMLDivElement | null>(null);
   const [remoteSuggestions, setRemoteSuggestions] = useState<string[]>([]);
   const [selectedSuggestIdx, setSelectedSuggestIdx] = useState(-1);
   const toolsNotchRef = useRef<HTMLButtonElement | null>(null);
@@ -474,7 +473,8 @@ export const App: React.FC = () => {
         | "open-url"
         | "toggle-reader"
         | "toggle-bookmarks-bar"
-        | "sync-layout";
+        | "sync-layout"
+        | "omnibox-suggest-done";
       drawer?:
         | "vpn"
         | "downloads"
@@ -514,6 +514,11 @@ export const App: React.FC = () => {
         setSidebarCompact((v) => !v);
       } else if (cmd.kind === "toggle-focus") {
         toggleFocusRef.current();
+      } else if (cmd.kind === "omnibox-suggest-done") {
+        setOmniboxFocused(false);
+        setSelectedSuggestIdx(-1);
+        setRemoteSuggestions([]);
+        omniboxInputRef.current?.blur();
       } else if (cmd.kind === "toggle-tab-layout") {
         setSettings((prev) => {
           const nextLayout = prev.tabLayout === "top" ? "left" : "top";
@@ -969,6 +974,50 @@ export const App: React.FC = () => {
 
   const hasActiveError = Boolean(activeTab?.errorInfo);
 
+  // Preload Koda blink sprite frames once so swapping open/half/closed never flickers
+  useEffect(() => {
+    for (const src of [kodaBustOpen, kodaBustHalf, kodaBustClosed]) {
+      const img = new Image();
+      img.src = src;
+    }
+  }, []);
+
+  // Natural straight-looking blink animation for rendered 3D Koda chat button when sidepanel is closed
+  useEffect(() => {
+    if (showAiSidebar || windowState.isHtmlFullscreen) {
+      setKodaBlinkFrame(0);
+      return;
+    }
+    let cancelled = false;
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const scheduleTimeout = (fn: () => void, ms: number) => {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        if (!cancelled) fn();
+      }, ms);
+      timers.add(id);
+    };
+    const triggerBlink = () => {
+      setKodaBlinkFrame(1);
+      scheduleTimeout(() => setKodaBlinkFrame(2), 46);
+      scheduleTimeout(() => setKodaBlinkFrame(1), 126);
+      scheduleTimeout(() => {
+        setKodaBlinkFrame(0);
+        scheduleNext();
+      }, 172);
+    };
+    const scheduleNext = () => {
+      const waitMs = 3100 + Math.round(Math.random() * 1400);
+      scheduleTimeout(triggerBlink, waitMs);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      for (const id of timers) clearTimeout(id);
+      timers.clear();
+    };
+  }, [showAiSidebar, windowState.isHtmlFullscreen]);
+
   // Sync exact WebContentsView bounds with layout without overlapping Chrome chrome
   useEffect(() => {
     let rafId = 0;
@@ -1025,6 +1074,10 @@ export const App: React.FC = () => {
         lastSentViewportKeyRef.current = "";
         pushBounds();
       }, 220),
+      window.setTimeout(() => {
+        lastSentViewportKeyRef.current = "";
+        pushBounds();
+      }, 320),
     ];
     const obs = new ResizeObserver(pushBounds);
     if (viewportStageRef.current) obs.observe(viewportStageRef.current);
@@ -1043,6 +1096,8 @@ export const App: React.FC = () => {
   }, [
     sidebarCompact,
     showAiSidebar,
+    aiSidebarMounted,
+    aiSidebarOpenAnim,
     showSmtc,
     splitTabId,
     isGrouped,
@@ -1572,6 +1627,58 @@ export const App: React.FC = () => {
   const isHtmlFullscreenActive = windowState.isHtmlFullscreen && windowState.isFullscreen;
   const hideChromeForFocus = isHtmlFullscreenActive || focusMode;
   const isIncognito = isIncognitoWorkspace(activeWorkspaceId);
+  const sidebarDesiredOpen = !hideChromeForFocus && showAiSidebar;
+
+  useEffect(() => {
+    if (sidebarDesiredOpen) {
+      setAiSidebarMounted(true);
+      const raf = requestAnimationFrame(() => setAiSidebarOpenAnim(true));
+      return () => cancelAnimationFrame(raf);
+    }
+    setAiSidebarOpenAnim(false);
+    const timer = window.setTimeout(() => setAiSidebarMounted(false), 260);
+    return () => window.clearTimeout(timer);
+  }, [sidebarDesiredOpen]);
+
+  // Float omnibox recommendations cleanly above WebContentsView without collapsing the lower webpage
+  useEffect(() => {
+    const shouldShow =
+      !hideChromeForFocus && omniboxFocused && combinedSuggestions.length > 0;
+    const anchorEl = omniboxOrbitRef.current;
+    if (!shouldShow || !anchorEl) {
+      void api.invoke("omnibox:suggest-hide", {});
+      return;
+    }
+    const r = anchorEl.getBoundingClientRect();
+    void api.invoke("omnibox:suggest-show", {
+      anchorRect: {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      },
+      items: combinedSuggestions,
+      selectedIndex: selectedSuggestIdx,
+      isIncognito,
+    });
+  }, [
+    hideChromeForFocus,
+    omniboxFocused,
+    combinedSuggestions,
+    selectedSuggestIdx,
+    isIncognito,
+    settings.theme,
+    settings.accentPreset,
+    sidebarCompact,
+    showAiSidebar,
+    relayoutTick,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      void api.invoke("omnibox:suggest-hide", {});
+    };
+  }, []);
 
   return (
     <div
@@ -1874,81 +1981,13 @@ export const App: React.FC = () => {
                   </button>
                 )}
                 <button
-                  className={`top-menu-toggle-btn ${topMenuExpanded ? "expanded" : ""}`}
-                  title={topMenuExpanded ? "Collapse top menu" : "Expand top tools menu"}
-                  aria-label={topMenuExpanded ? "Collapse top menu" : "Expand top menu"}
-                  aria-expanded={topMenuExpanded}
-                  onClick={() => setTopMenuExpanded((v) => !v)}
+                  className="top-util-chip"
+                  title="Switch back to Left Vertical Sidebar"
+                  aria-label="Switch to Left Sidebar"
+                  onClick={() => void api.invoke("settings:update", { tabLayout: "left" })}
                 >
-                  {topMenuExpanded ? <IconChevronRight size={14} /> : <IconChevronLeft size={14} />}
-                  {!topMenuExpanded &&
-                    (smtcState.status === "Playing" ||
-                      ytMusicOpen ||
-                      activeDrawer === "sessions" ||
-                      activeDrawer === "audio-mixer" ||
-                      activeDrawer === "vault") && <span className="top-util-dot" />}
+                  <IconSidebar size={14} />
                 </button>
-                {topMenuExpanded && (
-                  <div className="top-menu-tray">
-                    <button
-                      className={`top-util-chip ${activeDrawer === "sessions" ? "active" : ""}`}
-                      title="Saved Sessions & Collections"
-                      aria-label="Saved Sessions and Collections"
-                      onClick={() =>
-                        setActiveDrawer((d) => (d === "sessions" ? null : "sessions"))
-                      }
-                    >
-                      <IconLayers size={13} />
-                      {savedSessions.length > 0 && <span className="top-util-dot" />}
-                    </button>
-                    <button
-                      className={`top-util-chip ${activeDrawer === "audio-mixer" ? "active" : ""}`}
-                      title="Tab Media & Audio Hub"
-                      aria-label="Tab Media and Audio Hub"
-                      onClick={() =>
-                        setActiveDrawer((d) => (d === "audio-mixer" ? null : "audio-mixer"))
-                      }
-                    >
-                      <IconVolume size={13} />
-                      {audibleTabs.length > 0 && <span className="top-util-dot" />}
-                    </button>
-                    <button
-                      className={`top-util-chip ${activeDrawer === "vault" ? "active" : ""}`}
-                      title="Workspace Password Vault"
-                      aria-label="Workspace Password Vault"
-                      onClick={() =>
-                        setActiveDrawer((d) => (d === "vault" ? null : "vault"))
-                      }
-                    >
-                      <IconKey size={13} />
-                      {activeOriginVaultEntries.length > 0 && <span className="top-util-dot" />}
-                    </button>
-                    <button
-                      className={`top-util-chip ${ytMusicOpen ? "active" : ""}`}
-                      title={ytMusicOpen ? "Close YouTube Music Panel" : "Open YouTube Music Panel"}
-                      aria-label="YouTube Music Panel"
-                      onClick={() => void api.invoke("ytmusic:toggle", {})}
-                    >
-                      <IconMusic size={13} />
-                    </button>
-                    <button
-                      className={`top-util-chip ${showAiSidebar ? "active" : ""}`}
-                      title="Toggle AI Companion (Ctrl+I)"
-                      aria-label="Toggle AI Companion"
-                      onClick={() => setShowAiSidebar((v) => !v)}
-                    >
-                      <IconBot size={14} />
-                    </button>
-                    <button
-                      className="top-util-chip"
-                      title="Switch back to Left Vertical Sidebar"
-                      aria-label="Switch to Left Sidebar"
-                      onClick={() => void api.invoke("settings:update", { tabLayout: "left" })}
-                    >
-                      <IconSidebar size={14} />
-                    </button>
-                  </div>
-                )}
               </>
             )}
             <button
@@ -1995,9 +2034,8 @@ export const App: React.FC = () => {
       {!hideChromeForFocus && !isTopTabs && (
       <header className="titlebar">
         <div className="titlebar-left">
-          <div className="brand-pill">
+          <div className="brand-pill" title="Vizzard">
             <VizzardEmblem size={18} />
-            <span>Vizzard</span>
           </div>
           <span className="version-pill">
             {updateState.currentVersion ? `v${updateState.currentVersion}` : "v..."}
@@ -2018,91 +2056,6 @@ export const App: React.FC = () => {
                   ? "Restarting..."
                   : `Update v${updateState.latestVersion}`}
             </button>
-          )}
-          <button
-            className={`top-menu-toggle-btn ${topMenuExpanded ? "expanded" : ""}`}
-            title={topMenuExpanded ? "Collapse top menu" : "Show Ctrl+K, Sessions, Audio, Vault, Media, YT Music & AI Companion"}
-            aria-label={topMenuExpanded ? "Collapse top menu" : "Expand top menu"}
-            aria-expanded={topMenuExpanded}
-            onClick={() => setTopMenuExpanded((v) => !v)}
-          >
-            {topMenuExpanded ? <IconChevronRight size={14} /> : <IconChevronLeft size={14} />}
-            {!topMenuExpanded &&
-              (smtcState.status === "Playing" ||
-                ytMusicOpen ||
-                activeDrawer === "sessions" ||
-                activeDrawer === "audio-mixer" ||
-                activeDrawer === "vault") && <span className="top-util-dot" />}
-          </button>
-          {topMenuExpanded && (
-            <div className="top-menu-tray">
-              <button
-                className="pill-btn"
-                title="Command Palette (Ctrl+K)"
-                onClick={() => void api.invoke("command-palette:open", {})}
-              >
-                <IconCommand size={13} />
-                <span>Ctrl+K</span>
-              </button>
-              <button
-                className={`pill-btn ${activeDrawer === "sessions" ? "primary" : ""}`}
-                title="Saved Sessions & Collections"
-                onClick={() =>
-                  setActiveDrawer((d) => (d === "sessions" ? null : "sessions"))
-                }
-              >
-                <IconLayers size={13} />
-                {savedSessions.length > 0 && <span>{savedSessions.length}</span>}
-              </button>
-              <button
-                className={`pill-btn ${activeDrawer === "audio-mixer" ? "primary" : ""}`}
-                title="Tab Media & Audio Hub"
-                onClick={() =>
-                  setActiveDrawer((d) => (d === "audio-mixer" ? null : "audio-mixer"))
-                }
-              >
-                <IconVolume size={13} />
-                {audibleTabs.length > 0 && <span>{audibleTabs.length}</span>}
-              </button>
-              <button
-                className={`pill-btn ${activeDrawer === "vault" ? "primary" : ""}`}
-                title="Workspace Password Vault"
-                onClick={() => setActiveDrawer((d) => (d === "vault" ? null : "vault"))}
-              >
-                <IconKey size={13} />
-                {activeOriginVaultEntries.length > 0 && <span>{activeOriginVaultEntries.length}</span>}
-              </button>
-              <button
-                className={`media-pill ${showSmtc ? "active" : ""} ${smtcState.status === "Playing" ? "playing" : ""}`}
-                title={
-                  smtcState.title
-                    ? `Windows Media: ${smtcState.title} — ${smtcState.artist}`
-                    : "Windows Media Controller"
-                }
-                onClick={() => setShowSmtc((v) => !v)}
-              >
-                <IconMediaGrid size={12} />
-                {smtcState.status === "Playing" && <span className="media-pulse-dot" />}
-                <span className="media-pill-text">
-                  {smtcState.title ? smtcState.title : "Media"}
-                </span>
-              </button>
-              <button
-                className={`ytmusic-pill ${ytMusicOpen ? "active" : ""}`}
-                title={ytMusicOpen ? "Close YouTube Music Panel" : "Open YouTube Music Panel"}
-                onClick={() => void api.invoke("ytmusic:toggle", {})}
-              >
-                <IconPlay size={10} />
-                <span>YT Music</span>
-              </button>
-              <button
-                className={`pill-btn ${showAiSidebar ? "primary" : ""}`}
-                onClick={() => setShowAiSidebar((v) => !v)}
-              >
-                <IconBot size={13} />
-                AI Companion
-              </button>
-            </div>
           )}
           <div className="window-controls">
             <button
@@ -2930,7 +2883,21 @@ export const App: React.FC = () => {
         )}
 
         {/* Center Browser Column */}
-        <main className="center-column">
+        <main
+          className="center-column"
+          data-nav-theme={
+            activeTab && !isInternalRoute && !isIncognito && !hasActiveError && activeTab.topThemeColor
+              ? activeTab.topThemeIsDark
+                ? "dark"
+                : "light"
+              : undefined
+          }
+          style={
+            activeTab && !isInternalRoute && !isIncognito && !hasActiveError && activeTab.topThemeColor
+              ? ({ "--nav-dynamic-bg": activeTab.topThemeColor } as React.CSSProperties)
+              : undefined
+          }
+        >
           {!isHtmlFullscreenActive && (
           <div className="nav-toolbar">
             <div className="nav-toolbar-left">
@@ -3001,6 +2968,7 @@ export const App: React.FC = () => {
 
             <div className="nav-toolbar-center">
               <div
+                ref={omniboxOrbitRef}
                 className={`omnibox-orbit-ring ${omniboxFocused ? "editing" : ""} ${
                   activeTab?.isLoading ? "loading" : ""
                 } ${
@@ -3065,7 +3033,7 @@ export const App: React.FC = () => {
                       e.target.select();
                     }}
                     onBlur={() => {
-                      setTimeout(() => setOmniboxFocused(false), 110);
+                      setTimeout(() => setOmniboxFocused(false), 140);
                     }}
                     onChange={(e) => setOmniboxText(e.target.value)}
                     onKeyDown={(e) => {
@@ -3167,35 +3135,47 @@ export const App: React.FC = () => {
                     : { x: 1120, y: 36, width: 42, height: 18 };
                 };
                 return (
-                  <button
-                    ref={toolsNotchRef}
-                    type="button"
-                    data-notch-trigger="true"
-                    aria-label="Quick Tools Menu"
-                    className={`tools-notch-pill ${hasActiveTool ? "has-active" : ""}`}
-                    onMouseEnter={(e) => {
-                      void api.invoke("notch:tools-show", {
-                        anchorRect: rectOf(e.currentTarget),
-                        pin: false,
-                        readerActive: activeDrawer === "reader",
-                        focusMode,
-                      });
-                    }}
-                    onMouseLeave={() => {
-                      void api.invoke("notch:tools-hover", { hovered: false });
-                    }}
-                    onClick={(e) => {
-                      void api.invoke("notch:tools-show", {
-                        anchorRect: rectOf(e.currentTarget),
-                        pin: true,
-                        readerActive: activeDrawer === "reader",
-                        focusMode,
-                      });
-                    }}
-                  >
-                    <IconChevronDown size={12} />
-                    {hasActiveTool && <span className="tools-notch-dot" />}
-                  </button>
+                  <div className="nav-actions-dock">
+                    <button
+                      ref={toolsNotchRef}
+                      type="button"
+                      data-notch-trigger="true"
+                      title="Quick Tools & Extensions"
+                      aria-label="Quick Tools Menu"
+                      className={`tools-notch-pill ${hasActiveTool ? "has-active" : ""}`}
+                      onClick={(e) => {
+                        void api.invoke("notch:tools-show", {
+                          anchorRect: rectOf(e.currentTarget),
+                          pin: true,
+                          toggle: true,
+                          readerActive: activeDrawer === "reader",
+                          focusMode,
+                        });
+                      }}
+                    >
+                      <IconChevronDown size={16} />
+                      {hasActiveTool && <span className="tools-notch-dot" />}
+                    </button>
+                    {!showAiSidebar && (
+                      <>
+                        <span className="nav-actions-divider" aria-hidden="true" />
+                        <button
+                          type="button"
+                          className="agent-chat-pill nav-agent-chat-pill"
+                          title="Open Agent Chat Sidebar (Ctrl+I)"
+                          aria-label="Open Agent Chat Sidebar"
+                          onClick={() => setShowAiSidebar(true)}
+                        >
+                          <img
+                            src={[kodaBustOpen, kodaBustHalf, kodaBustClosed][kodaBlinkFrame]}
+                            alt="Koda Chat"
+                            className="nav-koda-bust-img"
+                            draggable={false}
+                          />
+                        </button>
+                      </>
+                    )}
+                  </div>
                 );
               })()}
             </div>
@@ -3203,17 +3183,6 @@ export const App: React.FC = () => {
           )}
 
           {/* Non-overlapping Chrome Drawers (automatically resize WebContentsView cleanly) */}
-
-          {!hideChromeForFocus && combinedSuggestions.length > 0 && omniboxFocused && (
-            <div className="drawer-band">
-              <SuggestionList
-                items={combinedSuggestions}
-                selectedIndex={selectedSuggestIdx}
-                onSelect={handleSelectSuggestion}
-              />
-            </div>
-          )}
-
           {!hideChromeForFocus && showSmtc && (
             <SmtcController
               smtcState={smtcState}
@@ -5433,54 +5402,56 @@ export const App: React.FC = () => {
           </div>
         </main>
 
-        {/* Right AI Sidebar */}
-        {!hideChromeForFocus && showAiSidebar && (
-          <AiSidebar
-            chat={chat}
-            requests={userRequests}
-            activeTab={activeTab}
-            tabs={workspaceTabs}
-            settings={settings}
-            onFocusTab={(tabId, fallbackUrl) => {
-              if (tabId && tabs.some((t) => t.id === tabId)) {
-                void api.invoke("tabs:focus", { tabId });
-              } else if (fallbackUrl) {
+        {/* Right AI Sidebar (smoothly animated phone-style rounded overlay) */}
+        {aiSidebarMounted && (
+          <div className={`ai-sidebar-slot ${aiSidebarOpenAnim ? "is-open" : ""}`}>
+            <AiSidebar
+              chat={chat}
+              requests={userRequests}
+              activeTab={activeTab}
+              tabs={workspaceTabs}
+              settings={settings}
+              onFocusTab={(tabId, fallbackUrl) => {
+                if (tabId && tabs.some((t) => t.id === tabId)) {
+                  void api.invoke("tabs:focus", { tabId });
+                } else if (fallbackUrl) {
+                  void api.invoke("tabs:create", {
+                    url: fallbackUrl,
+                    workspaceId: activeWorkspaceId,
+                    focus: true,
+                  });
+                }
+              }}
+              onSend={(prompt, attachments) =>
+                void api.invoke("chat:send", {
+                  prompt,
+                  tabId: activeTabId,
+                  ...(attachments?.length ? { attachments } : {}),
+                })
+              }
+              onSteer={(instruction) => void api.invoke("chat:steer", { instruction })}
+              onStop={() => void api.invoke("chat:stop", {})}
+              onClear={() => void api.invoke("chat:new", {})}
+              onSelectChat={(sessionId) =>
+                void api.invoke("chat:select", { sessionId, openWindow: false })
+              }
+              onOpenFullChat={() =>
                 void api.invoke("tabs:create", {
-                  url: fallbackUrl,
+                  url: "vizzard://chat",
                   workspaceId: activeWorkspaceId,
                   focus: true,
-                });
+                })
               }
-            }}
-            onSend={(prompt, attachments) =>
-              void api.invoke("chat:send", {
-                prompt,
-                tabId: activeTabId,
-                ...(attachments?.length ? { attachments } : {}),
-              })
-            }
-            onSteer={(instruction) => void api.invoke("chat:steer", { instruction })}
-            onStop={() => void api.invoke("chat:stop", {})}
-            onClear={() => void api.invoke("chat:new", {})}
-            onSelectChat={(sessionId) =>
-              void api.invoke("chat:select", { sessionId, openWindow: false })
-            }
-            onOpenFullChat={() =>
-              void api.invoke("tabs:create", {
-                url: "vizzard://chat",
-                workspaceId: activeWorkspaceId,
-                focus: true,
-              })
-            }
-            onAnswerRequest={(requestId: string, answer: UserRequestAnswer) =>
-              api.invoke("userRequests:answer", { requestId, answer }) as Promise<{
-                handled?: boolean;
-                savableLogin?: { host: string };
-              }>
-            }
-            onUpdateSettings={(patch) => void api.invoke("settings:update", patch)}
-            onCloseSidebar={() => setShowAiSidebar(false)}
-          />
+              onAnswerRequest={(requestId: string, answer: UserRequestAnswer) =>
+                api.invoke("userRequests:answer", { requestId, answer }) as Promise<{
+                  handled?: boolean;
+                  savableLogin?: { host: string };
+                }>
+              }
+              onUpdateSettings={(patch) => void api.invoke("settings:update", patch)}
+              onCloseSidebar={() => setShowAiSidebar(false)}
+            />
+          </div>
         )}
       </div>
 

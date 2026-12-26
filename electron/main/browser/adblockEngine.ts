@@ -10,6 +10,7 @@ import {
 import type { Session, WebContents } from "electron";
 import type { AdblockStats, BlockedRequestLogEntry, ExtensionInfo } from "../../../shared/types";
 import { extractOnionLocationFromHeaders } from "../network/httpsOnlyGuard";
+import { isAuthOrIdentityFlowUrl } from "./sessionManager";
 
 /**
  * Known adblock extensions detected for hand-off awareness.
@@ -941,23 +942,14 @@ export class AdblockEngine {
       }
     })();
 
-    // Skip heavy generic CSS / DOM scriptlet injection on Auth, SSO, Captcha, and Checkout pages
-    // so multi-hop OAuth redirects stay snappy and anti-abuse challenges are untouched.
+    // Skip heavy generic CSS / DOM scriptlet injection on Auth, SSO, OAuth, Captcha, and Checkout flows
+    // globally so multi-hop OAuth redirects and anti-abuse challenges stay completely untouched.
     if (
       !hostname ||
-      hostname === "accounts.google.com" ||
-      hostname === "accounts.youtube.com" ||
-      hostname === "myaccount.google.com" ||
-      hostname === "accounts.spotify.com" ||
+      isAuthOrIdentityFlowUrl(pageUrl) ||
       hostname === "open.spotify.com" ||
       hostname.endsWith(".spotify.com") ||
-      hostname.endsWith(".scdn.co") ||
-      hostname === "login.microsoftonline.com" ||
-      hostname === "login.live.com" ||
-      hostname === "appleid.apple.com" ||
-      hostname === "challenges.cloudflare.com" ||
-      hostname === "js.stripe.com" ||
-      hostname === "checkout.stripe.com"
+      hostname.endsWith(".scdn.co")
     ) {
       return;
     }
@@ -1053,6 +1045,9 @@ export class AdblockEngine {
     }
     const cleanReqHost = reqParsed.hostname.toLowerCase();
     if (this.allowedHosts.has(cleanReqHost)) {
+      return { blocked: false };
+    }
+    if ((pageUrl && isAuthOrIdentityFlowUrl(pageUrl)) || isAuthOrIdentityFlowUrl(requestUrl)) {
       return { blocked: false };
     }
 

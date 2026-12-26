@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BrowserWindow, BrowserWindowConstructorOptions, HandlerDetails, Session, WebContents } from "electron";
 import { enforceWebRtcPrivacyPolicy } from "../network/leakGuard";
-import { GOOGLE_AUTH_USER_AGENT, isGoogleAuthSignInUrl } from "./sessionManager";
+import { isAuthOrIdentityFlowUrl } from "./sessionManager";
 
 function resolveAppIconPath(): string | undefined {
   const candidate = path.resolve(__dirname, "../../../assets/vizzard.ico");
@@ -40,7 +40,10 @@ export function classifyWindowOpenRequest(details: {
   const features = details.features || "";
   const disposition = details.disposition || "";
   const isBlankPortal = !url || /^about:blank([#?].*)?$/i.test(url);
-  const isAuthUrl = AUTH_OR_PAYMENT_URL_RE.test(url) || KNOWN_AUTH_ORIGIN_RE.test(url);
+  const isAuthUrl =
+    isAuthOrIdentityFlowUrl(url) ||
+    AUTH_OR_PAYMENT_URL_RE.test(url) ||
+    KNOWN_AUTH_ORIGIN_RE.test(url);
   const hasPopupFeatures = POPUP_FEATURE_RE.test(features);
   const isNewWindow = disposition === "new-window";
 
@@ -63,6 +66,7 @@ export function buildPopupBrowserWindowOptions(opts: {
   width: number;
   height: number;
   session?: Session;
+  preload?: string;
 }): BrowserWindowConstructorOptions {
   const icon = resolveAppIconPath();
   return {
@@ -78,6 +82,7 @@ export function buildPopupBrowserWindowOptions(opts: {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
+      ...(opts.preload ? { preload: opts.preload } : {}),
       ...(opts.session ? { session: opts.session } : {}),
     },
   };
@@ -89,6 +94,7 @@ export function attachPopupWindowHandlers(
     initialUrl?: string;
     userAgent: string;
     session?: Session;
+    preload?: string;
     webrtcStrict?: boolean;
     onTrackPopupWebContents?: (wc: WebContents) => void;
     onOpenInTab: (url: string, background: boolean) => void;
@@ -101,22 +107,8 @@ export function attachPopupWindowHandlers(
     }
     const wc = childWindow.webContents;
     if (!wc || wc.isDestroyed()) return;
-    const syncPopupUa = (targetUrl?: string) => {
-      if (typeof wc.setUserAgent !== "function") return;
-      const desired = targetUrl && isGoogleAuthSignInUrl(targetUrl) ? GOOGLE_AUTH_USER_AGENT : opts.userAgent;
-      if (desired) {
-        wc.setUserAgent(desired);
-      }
-    };
-    syncPopupUa(opts.initialUrl);
-    if (typeof wc.on === "function") {
-      wc.on("will-navigate", (_ev, navUrl) => syncPopupUa(navUrl));
-      wc.on("will-redirect", (_ev, navUrl, _inPlace, isMainFrame) => {
-        if (isMainFrame) syncPopupUa(navUrl);
-      });
-      wc.on("did-start-navigation", (_ev, navUrl, isInPlace, isMainFrame) => {
-        if (isMainFrame && !isInPlace) syncPopupUa(navUrl);
-      });
+    if (opts.userAgent && typeof wc.setUserAgent === "function") {
+      wc.setUserAgent(opts.userAgent);
     }
     if (typeof opts.webrtcStrict === "boolean") {
       enforceWebRtcPrivacyPolicy(wc, opts.webrtcStrict);
@@ -136,6 +128,7 @@ export function attachPopupWindowHandlers(
             width: decision.width,
             height: decision.height,
             session: opts.session ?? wc.session,
+            preload: opts.preload,
           }),
         };
       }

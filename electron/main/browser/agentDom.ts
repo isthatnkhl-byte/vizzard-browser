@@ -21,6 +21,7 @@ import {
   CdpSessionController,
   SNAPSHOT_MAX_CHARS,
   clipBrowserOutput,
+  formatOpenDialogMessage,
   parseKeyComboString,
   parseModifierFlags,
   redactBrowserText,
@@ -95,6 +96,110 @@ export interface SemanticRefEntry {
   fallbackKey?: string;
 }
 
+export type AutoScreenshotReason =
+  | "sparse_ax"
+  | "canvas_dominant"
+  | "iframe_dominant"
+  | "visual_prompt";
+
+export interface AutoScreenshotDecisionInput {
+  elements: ReadonlyArray<{
+    role?: string;
+    tag: string;
+    bounds?: { x: number; y: number; width: number; height: number };
+  }>;
+  viewport: { width: number; height: number };
+  prompt?: string;
+  /** When true (selector-scoped reads), skip sparse_ax auto-screenshots unless visual/canvas triggers. */
+  isScoped?: boolean;
+}
+
+export function promptRequestsVisualInspection(prompt: string | undefined): boolean {
+  if (!prompt) return false;
+  return /\b(screenshot|screen\s*shot|look(?:s|ing)?\s+like|how\s+(?:does|do)\s+(?:it|this|the\s+page|the\s+ui|the\s+site|that)\s+look|visual(?:ly)?|layout|design|color|colour|theme|style|css|overlap(?:ping)?|aligned|alignment|cropped|cutoff|cut\s+off|broken\s+ui|render(?:ed|ing)?|canvas|game|chart|graph|diagram|image|picture|photo|icon|logo|thumbnail|see\s+(?:the\s+|this\s+)?(?:page|screen|tab|button|image))\b/i.test(
+    prompt,
+  );
+}
+
+/**
+ * Pure AXTree-first decision helper: skips screenshots on normal semantic DOM pages
+ * and enables vision only when visual inspection is requested, a <canvas> or game
+ * <iframe> dominates the viewport, or the AX tree is sparse (<5 interactive controls).
+ */
+export function shouldAutoCaptureScreenshot(
+  input: AutoScreenshotDecisionInput,
+): { capture: boolean; reason?: AutoScreenshotReason } {
+  if (promptRequestsVisualInspection(input.prompt)) {
+    return { capture: true, reason: "visual_prompt" };
+  }
+  const vpW = Math.max(1, input.viewport.width || 1280);
+  const vpH = Math.max(1, input.viewport.height || 800);
+  const vpArea = vpW * vpH;
+
+  let controlCount = 0;
+  let maxCanvasRatio = 0;
+  let maxIframeRatio = 0;
+
+  for (const el of input.elements) {
+    const tag = (el.tag || "").toLowerCase();
+    const role = (el.role || "").toLowerCase();
+    const isCanvas = tag === "canvas" || role === "canvas";
+    const isIframe = tag === "iframe" || role === "iframe";
+    const b = el.bounds;
+    if (b && b.width > 0 && b.height > 0) {
+      const visW = Math.max(0, Math.min(vpW, b.x + b.width) - Math.max(0, b.x));
+      const visH = Math.max(0, Math.min(vpH, b.y + b.height) - Math.max(0, b.y));
+      const ratio = (visW * visH) / vpArea;
+      if (isCanvas) {
+        if (ratio > maxCanvasRatio) maxCanvasRatio = ratio;
+        continue;
+      }
+      if (isIframe) {
+        if (ratio > maxIframeRatio) maxIframeRatio = ratio;
+        continue;
+      }
+    } else if (isCanvas || isIframe) {
+      continue;
+    }
+    controlCount += 1;
+  }
+
+  if (maxCanvasRatio >= 0.25) {
+    return { capture: true, reason: "canvas_dominant" };
+  }
+  if (maxIframeRatio >= 0.35) {
+    return { capture: true, reason: "iframe_dominant" };
+  }
+  if (!input.isScoped && controlCount < 5) {
+    return { capture: true, reason: "sparse_ax" };
+  }
+  return { capture: false };
+}
+
+export interface ScreenshotCaptureOptions {
+  selector?: string;
+  rect?: { x: number; y: number; width: number; height: number };
+  annotate?: boolean;
+}
+
+export interface ScreenshotMarkEntry {
+  mark: number;
+  elementId: string;
+  role: string;
+  name: string;
+  centerX: number;
+  centerY: number;
+  box: { x: number; y: number; width: number; height: number };
+}
+
+export interface ScreenshotCaptureResult {
+  base64: string;
+  width: number;
+  height: number;
+  cropOffset?: { x: number; y: number };
+  marks?: ScreenshotMarkEntry[];
+}
+
 export interface PageReadResult {
   url: string;
   title: string;
@@ -108,6 +213,7 @@ export interface PageReadResult {
   focusedElement: Record<string, unknown> | null;
   viewport: { width: number; height: number; deviceScaleFactor: number };
   screenshotBase64?: string;
+  autoScreenshotReason?: AutoScreenshotReason;
 }
 
 export interface AgentDomHost {
@@ -318,7 +424,7 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
   };
   const interactiveSelector = [
     'a[href]', 'a[download]', 'button', 'input', 'textarea', 'select', 'summary', 'details',
-    'label[for]', 'video[controls]', 'audio[controls]', 'canvas[tabindex]', '[draggable="true"]',
+    'label[for]', 'video[controls]', 'audio[controls]', 'canvas', 'iframe', '[draggable="true"]',
     '[onclick]', '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]',
     '[role="option"]', '[role="treeitem"]', '[role="gridcell"]', '[role="row"]',
     '[role="checkbox"]', '[role="radio"]', '[role="switch"]', '[role="combobox"]',
@@ -339,6 +445,8 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
     if (style.visibility === 'hidden' || style.display === 'none') return;
     const tag = el.tagName.toLowerCase();
     if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return;
+    if (tag === 'iframe' && (rect.width < 40 || rect.height < 40)) return;
+    if (tag === 'canvas' && (rect.width < 24 || rect.height < 24)) return;
     const fallbackKey = (scopeSel ? 'ro-s-' : 'ro-') + (seq++);
     store.set(fallbackKey, el);
     const sensitive = isSensitiveInput(el);
@@ -543,7 +651,187 @@ export class AgentDomService {
   private diffResetGeneration = 0;
   private refSequence = 0;
   private lastCursorPos: { x: number; y: number } | null = null;
+  private lastScreenshotViewport: { width: number; height: number } | null = null;
+  private lastScreenshotCrop: { x: number; y: number; width: number; height: number } | null = null;
+  private lastScreenshotMarks = new Map<number, ScreenshotMarkEntry>();
   private fileChooserInterceptEnabled = false;
+
+  getLastScreenshotViewport(): { width: number; height: number } | null {
+    return this.lastScreenshotViewport ? { ...this.lastScreenshotViewport } : null;
+  }
+
+  getLastScreenshotCrop(): { x: number; y: number; width: number; height: number } | null {
+    return this.lastScreenshotCrop ? { ...this.lastScreenshotCrop } : null;
+  }
+
+  getScreenshotMark(mark: number): ScreenshotMarkEntry | undefined {
+    const entry = this.lastScreenshotMarks.get(Math.floor(mark));
+    return entry ? { ...entry, box: { ...entry.box } } : undefined;
+  }
+
+  async getCssViewportSize(
+    signal?: AbortSignal,
+  ): Promise<{ width: number; height: number } | null> {
+    const cdpSize = await this.cdp.getViewportSize(signal).catch(() => null);
+    if (Array.isArray(cdpSize) && cdpSize[0] > 0 && cdpSize[1] > 0) {
+      return { width: Math.round(cdpSize[0]), height: Math.round(cdpSize[1]) };
+    }
+    const wc = this.host.webContents;
+    if (!wc.isDestroyed() && typeof wc.executeJavaScript === "function") {
+      const inner = (await withTimeout(
+        wc.executeJavaScript(
+          "([Math.round(window.innerWidth || 0), Math.round(window.innerHeight || 0)])",
+          true,
+        ),
+        500,
+        "innerViewport",
+      ).catch(() => null)) as [number, number] | null;
+      if (Array.isArray(inner) && inner[0] > 0 && inner[1] > 0) {
+        return { width: Math.round(inner[0]), height: Math.round(inner[1]) };
+      }
+    }
+    const bounds = this.host.getViewportBounds();
+    if (bounds && bounds.width > 0 && bounds.height > 0) {
+      return { width: Math.round(bounds.width), height: Math.round(bounds.height) };
+    }
+    return null;
+  }
+
+  private computeVisibleBoxCenter(
+    box: { x: number; y: number; width: number; height: number; centerX?: number; centerY?: number },
+    viewport: { width: number; height: number } | null,
+  ): { x: number; y: number } {
+    if (!viewport || viewport.width <= 0 || viewport.height <= 0) {
+      return {
+        x: Math.round(box.centerX ?? box.x + box.width / 2),
+        y: Math.round(box.centerY ?? box.y + box.height / 2),
+      };
+    }
+    const visLeft = Math.max(0, box.x);
+    const visTop = Math.max(0, box.y);
+    const visRight = Math.min(viewport.width, box.x + box.width);
+    const visBottom = Math.min(viewport.height, box.y + box.height);
+    if (visRight > visLeft && visBottom > visTop) {
+      return {
+        x: Math.round((visLeft + visRight) / 2),
+        y: Math.round((visTop + visBottom) / 2),
+      };
+    }
+    return {
+      x: Math.round(box.centerX ?? box.x + box.width / 2),
+      y: Math.round(box.centerY ?? box.y + box.height / 2),
+    };
+  }
+
+  async resolveElementBox(
+    elementId: string,
+    signal?: AbortSignal,
+    expectedVersion?: number,
+  ): Promise<{ x: number; y: number; width: number; height: number; centerX: number; centerY: number } | null> {
+    const entry = await this.resolveAndValidateTarget(elementId, { expectedVersion, signal });
+    if (entry.backendNodeId && this.cdp.isAttached()) {
+      const box = await this.cdp.scrollIntoViewAndGetBox(entry.backendNodeId, {
+        sessionId: entry.sessionId,
+        frameId: entry.frameId,
+        signal,
+      });
+      if (box) {
+        entry.controlBox = { x: box.x, y: box.y, width: box.width, height: box.height };
+        return box;
+      }
+    }
+    if (entry.fallbackKey && !this.host.webContents.isDestroyed()) {
+      const r = (await withTimeout(
+        this.host.webContents.executeJavaScript(
+          `(() => {
+            const el = globalThis.__vzReadonlyNodes?.get(${JSON.stringify(entry.fallbackKey)});
+            if (!el || !el.isConnected) return null;
+            el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            const rect = el.getBoundingClientRect();
+            return { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) };
+          })()`,
+          true,
+        ),
+        1_500,
+        "resolveElementBox",
+      ).catch(() => null)) as { x: number; y: number; width: number; height: number } | null;
+      if (r && r.width > 0 && r.height > 0) {
+        entry.controlBox = r;
+        return {
+          ...r,
+          centerX: Math.round(r.x + r.width / 2),
+          centerY: Math.round(r.y + r.height / 2),
+        };
+      }
+    }
+    if (entry.controlBox && entry.controlBox.width > 0 && entry.controlBox.height > 0) {
+      return {
+        ...entry.controlBox,
+        centerX: Math.round(entry.controlBox.x + entry.controlBox.width / 2),
+        centerY: Math.round(entry.controlBox.y + entry.controlBox.height / 2),
+      };
+    }
+    return null;
+  }
+
+  private async hydrateControlBoxes(
+    entries: SemanticRefEntry[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.cdp.isAttached() || entries.length === 0) return;
+    const targets = entries.filter(
+      (e) => e.backendNodeId && (!e.controlBox || e.controlBox.width <= 0 || e.controlBox.height <= 0),
+    );
+    if (targets.length === 0) return;
+
+    const maxNodes = Math.min(targets.length, 160);
+    const batch = targets.slice(0, maxNodes);
+    const frameOffsetCache = new Map<string, { x: number; y: number }>();
+
+    // Resolve each distinct OOPIF/nested frame owner offset once per readPage snapshot.
+    for (const entry of batch) {
+      if (signal?.aborted) return;
+      if (!entry.frameId || (!entry.sessionId && entry.frameId === "main")) continue;
+      const cacheKey = `${entry.sessionId ?? "root"}:${entry.frameId}`;
+      if (!frameOffsetCache.has(cacheKey)) {
+        const offset = await this.cdp
+          .getAccumulatedFrameOffset(entry.frameId, entry.sessionId, signal)
+          .catch(() => ({ x: 0, y: 0 }));
+        frameOffsetCache.set(cacheKey, offset);
+      }
+    }
+
+    const deadline = Date.now() + 900;
+    const concurrency = 16;
+    for (let i = 0; i < batch.length; i += concurrency) {
+      if (signal?.aborted || Date.now() > deadline) break;
+      const chunk = batch.slice(i, i + concurrency);
+      await Promise.all(
+        chunk.map(async (entry) => {
+          if (!entry.backendNodeId) return;
+          const cacheKey = `${entry.sessionId ?? "root"}:${entry.frameId}`;
+          const frameOffset = frameOffsetCache.get(cacheKey) ?? { x: 0, y: 0 };
+          const box = await this.cdp
+            .getBoxForBackendNode(entry.backendNodeId, {
+              sessionId: entry.sessionId,
+              frameId: entry.frameId,
+              frameOffset,
+              timeoutMs: 600,
+              signal,
+            })
+            .catch(() => null);
+          if (box && box.width > 0 && box.height > 0) {
+            entry.controlBox = {
+              x: box.x,
+              y: box.y,
+              width: box.width,
+              height: box.height,
+            };
+          }
+        }),
+      );
+    }
+  }
 
   isCdpAttached(): boolean {
     return this.cdp.isAttached();
@@ -862,45 +1150,54 @@ export class AgentDomService {
 
   resolveAccessibleTarget(query: {
     role: string;
-    name: string;
+    name?: string;
     index?: number;
   }): { ref: string; version: number } {
-    if (query.role.length > 80 || query.name.length > 120) {
+    const rawName = query.name ?? "";
+    if (query.role.length > 80 || rawName.length > 120) {
       throw new Error("Accessible target role must be at most 80 characters and name at most 120 characters.");
     }
     const role = query.role.trim().toLowerCase();
-    const name = query.name.replace(/\s+/g, " ").trim();
-    if (!role || !name) {
-      throw new Error("Accessible targets require a valid role and non-empty name.");
+    const name = rawName.replace(/\s+/g, " ").trim();
+    if (!role) {
+      throw new Error("Accessible targets require a valid role.");
     }
     if (query.index !== undefined && (!Number.isInteger(query.index) || query.index < 0)) {
       throw new Error("Accessible target index must be a non-negative integer.");
     }
-    const normalizedName = name.toLowerCase();
     const isFlexibleRole = role === "clickable" || role === "generic" || role === "any";
-    let matches = [...this.refs.values()].filter(
-      (entry) =>
-        entry.role.trim().toLowerCase() === role &&
-        entry.name.replace(/\s+/g, " ").trim().toLowerCase() === normalizedName,
-    );
-    if (matches.length === 0) {
-      // Fallback 1: exact name across any interactive role if caller guessed role="clickable"/"generic"
-      if (isFlexibleRole) {
+    let matches: SemanticRefEntry[] = [];
+    if (!name) {
+      // Role-only lookup supports unlabeled inputs such as <input type="number"> (role="spinbutton", name="").
+      const roleMatches = [...this.refs.values()].filter(
+        (entry) => isFlexibleRole || entry.role.trim().toLowerCase() === role,
+      );
+      const unlabeled = roleMatches.filter((entry) => !entry.name.trim());
+      matches = unlabeled.length > 0 ? unlabeled : roleMatches;
+    } else {
+      const normalizedName = name.toLowerCase();
+      matches = [...this.refs.values()].filter(
+        (entry) =>
+          entry.role.trim().toLowerCase() === role &&
+          entry.name.replace(/\s+/g, " ").trim().toLowerCase() === normalizedName,
+      );
+      if (matches.length === 0 && isFlexibleRole) {
         matches = [...this.refs.values()].filter(
           (entry) => entry.name.replace(/\s+/g, " ").trim().toLowerCase() === normalizedName,
         );
       }
-    }
-    if (matches.length === 0) {
-      // Fallback 2: case-insensitive normalized substring match (e.g. "report.pdf" inside "report.pdf 1.4 MB")
-      matches = [...this.refs.values()].filter((entry) => {
-        const roleOk = isFlexibleRole || entry.role.trim().toLowerCase() === role;
-        return roleOk && entry.name.replace(/\s+/g, " ").trim().toLowerCase().includes(normalizedName);
-      });
+      if (matches.length === 0) {
+        matches = [...this.refs.values()].filter((entry) => {
+          const roleOk = isFlexibleRole || entry.role.trim().toLowerCase() === role;
+          return roleOk && entry.name.replace(/\s+/g, " ").trim().toLowerCase().includes(normalizedName);
+        });
+      }
     }
     if (matches.length === 0) {
       throw new BrowserTargetChangedError(
-        `No current accessibility ref matches role ${JSON.stringify(role)} and name ${JSON.stringify(name)}. Read the page again before retrying.`,
+        name
+          ? `No current accessibility ref matches role ${JSON.stringify(role)} and name ${JSON.stringify(name)}. Read the page again before retrying.`
+          : `No current accessibility ref matches role ${JSON.stringify(role)}. Read the page again before retrying.`,
       );
     }
     if (query.index === undefined && matches.length !== 1) {
@@ -937,6 +1234,10 @@ export class AgentDomService {
     matchCount: number;
   } | null> {
     this.assertActive(signal);
+    const activeDlg = this.cdp.getActiveDialog();
+    if (activeDlg) {
+      throw new Error(formatOpenDialogMessage(activeDlg));
+    }
     const located = (await withTimeout(
       this.host.webContents.executeJavaScript(
         `(() => {
@@ -1036,6 +1337,31 @@ export class AgentDomService {
               }
             }
             candidates.sort((a, b) => b.score - a.score);
+          }
+
+          if (candidates.length === 0 && !selQ && !textQ && roleQ) {
+            const roleSelectors = {
+              spinbutton: 'input[type="number"], [role="spinbutton"]',
+              textbox: 'input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="file"]):not([type="range"]), textarea, [role="textbox"], [contenteditable="true"]',
+              searchbox: 'input[type="search"], [role="searchbox"]',
+              combobox: 'select, [role="combobox"]',
+              listbox: 'select[multiple], select[size], [role="listbox"]',
+              checkbox: 'input[type="checkbox"], [role="checkbox"]',
+              radio: 'input[type="radio"], [role="radio"]',
+              switch: '[role="switch"]',
+              slider: 'input[type="range"], [role="slider"]',
+              button: 'button, [role="button"], input[type="submit"], input[type="button"], input[type="reset"]',
+              link: 'a[href], [role="link"]',
+            };
+            const roleSel = roleSelectors[roleQ] || '[role="' + roleQ.replace(/"/g, '') + '"]';
+            for (const root of roots) {
+              if (!root.querySelectorAll) continue;
+              try {
+                for (const el of root.querySelectorAll(roleSel)) {
+                  if (isVisible(el)) candidates.push({ el, score: 80, label: (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.tagName.toLowerCase()).slice(0, 90) });
+                }
+              } catch {}
+            }
           }
 
           if (candidates.length === 0) return { found: false, matchCount: 0, x: 0, y: 0, width: 0, height: 0, label: '' };
@@ -1215,86 +1541,312 @@ export class AgentDomService {
     return entry;
   }
 
-  async captureScreenshotWithHiddenFallback(signal?: AbortSignal): Promise<{
-    base64: string;
-    width: number;
-    height: number;
-  } | null> {
+  async captureScreenshotWithHiddenFallback(
+    signal?: AbortSignal,
+    opts?: ScreenshotCaptureOptions,
+  ): Promise<ScreenshotCaptureResult | null> {
     if (this.privateDocumentOrigin) {
       throw new BrowserLockedError();
     }
     this.assertActive(signal);
+    const activeDlg = this.cdp.getActiveDialog();
+    if (activeDlg) {
+      throw new Error(formatOpenDialogMessage(activeDlg));
+    }
     const wc = this.host.webContents;
     if (wc.isDestroyed()) return null;
 
-    try {
-      const img = await withTimeout(wc.capturePage(), 2500, "capturePage");
-      const size = img.getSize();
-      if (size.width > 0 && size.height > 0) {
-        return {
-          base64: img.toJPEG(82).toString("base64"),
-          width: size.width,
-          height: size.height,
-        };
+    const cssSize = await this.getCssViewportSize(signal);
+    const vpW = cssSize && cssSize.width > 0 ? cssSize.width : 1280;
+    const vpH = cssSize && cssSize.height > 0 ? cssSize.height : 800;
+
+    let cropRect: { x: number; y: number; width: number; height: number } | undefined;
+    if (opts?.rect && opts.rect.width > 0 && opts.rect.height > 0) {
+      const cx = Math.max(0, Math.min(vpW - 1, Math.round(opts.rect.x)));
+      const cy = Math.max(0, Math.min(vpH - 1, Math.round(opts.rect.y)));
+      const cw = Math.max(1, Math.min(vpW - cx, Math.round(opts.rect.width)));
+      const ch = Math.max(1, Math.min(vpH - cy, Math.round(opts.rect.height)));
+      cropRect = { x: cx, y: cy, width: cw, height: ch };
+    } else if (opts?.selector?.trim()) {
+      const target = await this.locateLiveTarget({ selector: opts.selector.trim() }, signal);
+      if (!target?.found || target.width <= 0 || target.height <= 0) {
+        throw new Error(`No visible element matched screenshot selector ${JSON.stringify(opts.selector.trim())}.`);
       }
-    } catch {
-      // Fall back to CDP hidden capture
+      const rawX = Math.round(target.x - target.width / 2);
+      const rawY = Math.round(target.y - target.height / 2);
+      const cx = Math.max(0, Math.min(vpW - 1, rawX));
+      const cy = Math.max(0, Math.min(vpH - 1, rawY));
+      const cw = Math.max(1, Math.min(vpW - cx, Math.round(target.width)));
+      const ch = Math.max(1, Math.min(vpH - cy, Math.round(target.height)));
+      cropRect = { x: cx, y: cy, width: cw, height: ch };
     }
 
-    try {
-      await this.cdp.ensureAttached(signal);
-      const metrics = await this.cdp.send<{
-        cssLayoutViewport?: { clientWidth?: number; clientHeight?: number };
-      }>("Page.getLayoutMetrics", {}, undefined, 2500, signal);
-      const vp = metrics?.cssLayoutViewport;
-      const bounds = this.host.getViewportBounds();
-      if (!vp || !vp.clientWidth || !vp.clientHeight) {
-        await this.cdp.send(
-          "Emulation.setDeviceMetricsOverride",
-          {
-            width: bounds.width || 1280,
-            height: bounds.height || 800,
-            deviceScaleFactor: 1,
-            mobile: false,
-          },
-          undefined,
-          2000,
-          signal,
-        );
-        await this.cdp.send(
-          "Emulation.setFocusEmulationEnabled",
-          { enabled: true },
-          undefined,
-          2000,
-          signal,
-        );
+    let marks: ScreenshotMarkEntry[] | undefined;
+    let overlayInjected = false;
+    const cleanupSomOverlay = async () => {
+      if (!overlayInjected) return;
+      const rmExpr = `(() => { const el = document.getElementById('__vz-som-overlay'); if (el) el.remove(); })()`;
+      if (this.cdp.isAttached()) {
+        await this.cdp.evalInOverlayWorld(rmExpr).catch(() => {});
       }
-      const shot = await this.cdp.send<{ data?: string }>(
-        "Page.captureScreenshot",
-        { format: "jpeg", quality: 80 },
-        undefined,
-        4000,
-        signal,
+      if (!wc.isDestroyed() && typeof wc.executeJavaScript === "function") {
+        await wc.executeJavaScript(rmExpr, true).catch(() => {});
+      }
+      overlayInjected = false;
+    };
+
+    if (opts?.annotate) {
+      const regionX = cropRect ? cropRect.x : 0;
+      const regionY = cropRect ? cropRect.y : 0;
+      const regionW = cropRect ? cropRect.width : vpW;
+      const regionH = cropRect ? cropRect.height : vpH;
+      let candidates = [...this.refs.values()].filter(
+        (e) => e.controlBox && e.controlBox.width >= 4 && e.controlBox.height >= 4,
       );
-      if (!shot?.data) return null;
-      return {
-        base64: shot.data,
-        width: vp?.clientWidth || bounds.width || 1280,
-        height: vp?.clientHeight || bounds.height || 800,
-      };
-    } catch {
-      return null;
+      if (candidates.length === 0) {
+        const snap = (await withTimeout(
+          wc.executeJavaScript(buildReadonlyDomSnapshotScript(), true),
+          2500,
+          "somSnapshot",
+        ).catch(() => null)) as {
+          elements?: Array<{
+            fallbackKey: string;
+            tag: string;
+            role?: string;
+            name?: string;
+            bounds: { x: number; y: number; width: number; height: number };
+          }>;
+        } | null;
+        if (Array.isArray(snap?.elements)) {
+          candidates = snap.elements.slice(0, 80).map((el, i) => ({
+            ref: el.fallbackKey || `@m${i + 1}`,
+            version: i + 1,
+            frameId: "main",
+            loaderId: "",
+            role: el.role || el.tag,
+            name: el.name ?? "",
+            controlBox: el.bounds,
+            fallbackKey: el.fallbackKey,
+          }));
+        }
+      }
+
+      const collected: ScreenshotMarkEntry[] = [];
+      for (const entry of candidates) {
+        if (collected.length >= 60) break;
+        const b = entry.controlBox;
+        if (!b || b.width <= 0 || b.height <= 0) continue;
+        const visL = Math.max(regionX, b.x);
+        const visT = Math.max(regionY, b.y);
+        const visR = Math.min(regionX + regionW, b.x + b.width);
+        const visB = Math.min(regionY + regionH, b.y + b.height);
+        if (visR <= visL + 2 || visB <= visT + 2) continue;
+        collected.push({
+          mark: collected.length + 1,
+          elementId: entry.ref,
+          role: entry.role,
+          name: redactBrowserText(entry.name || "", this.secrets).slice(0, 60),
+          centerX: Math.round((visL + visR) / 2),
+          centerY: Math.round((visT + visB) / 2),
+          box: {
+            x: Math.round(b.x),
+            y: Math.round(b.y),
+            width: Math.round(b.width),
+            height: Math.round(b.height),
+          },
+        });
+      }
+
+      if (collected.length > 0) {
+        marks = collected;
+        const overlayExpr = `(() => {
+          const prev = document.getElementById('__vz-som-overlay');
+          if (prev) prev.remove();
+          const root = document.createElement('div');
+          root.id = '__vz-som-overlay';
+          root.setAttribute('aria-hidden', 'true');
+          root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;overflow:hidden;';
+          const items = ${JSON.stringify(collected.map((m) => ({ n: m.mark, b: m.box })))};
+          const palette = ['#2563eb','#dc2626','#16a34a','#d97706','#7c3aed','#0891b2'];
+          for (const it of items) {
+            const c = palette[(it.n - 1) % palette.length];
+            const box = document.createElement('div');
+            box.style.cssText = 'position:fixed;left:' + it.b.x + 'px;top:' + it.b.y + 'px;width:' + it.b.width + 'px;height:' + it.b.height + 'px;border:2px solid ' + c + ';box-sizing:border-box;border-radius:3px;';
+            const tag = document.createElement('span');
+            tag.textContent = String(it.n);
+            tag.style.cssText = 'position:absolute;left:-2px;top:' + (it.b.y >= 16 ? '-16px' : '0px') + ';background:' + c + ';color:#fff;font:700 11px/14px ui-monospace,monospace;padding:0 4px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,0.45);';
+            box.appendChild(tag);
+            root.appendChild(box);
+          }
+          (document.body || document.documentElement).appendChild(root);
+        })()`;
+        if (this.cdp.isAttached()) {
+          const ctx = await this.cdp.evalInOverlayWorld(overlayExpr).catch(() => null);
+          if (typeof ctx !== "number" && !wc.isDestroyed()) {
+            await wc.executeJavaScript(overlayExpr, true).catch(() => {});
+          }
+        } else {
+          await wc.executeJavaScript(overlayExpr, true).catch(() => {});
+        }
+        overlayInjected = true;
+        await sleepAbortable(35, signal);
+      }
+    }
+
+    const quality = cropRect ? 85 : 82;
+    const finalizeMarks = (result: ScreenshotCaptureResult): ScreenshotCaptureResult => {
+      if (marks && marks.length > 0) {
+        this.lastScreenshotMarks = new Map(marks.map((m) => [m.mark, m]));
+        result.marks = marks;
+      } else if (opts?.annotate) {
+        this.lastScreenshotMarks.clear();
+      }
+      if (cropRect) {
+        this.lastScreenshotCrop = { ...cropRect };
+        result.cropOffset = { x: cropRect.x, y: cropRect.y };
+      } else {
+        this.lastScreenshotCrop = null;
+      }
+      this.lastScreenshotViewport = { width: vpW, height: vpH };
+      return result;
+    };
+
+    try {
+      try {
+        const img = await withTimeout(wc.capturePage(), 2500, "capturePage");
+        const size = img.getSize();
+        if (size.width > 0 && size.height > 0) {
+          let workImg = img as typeof img & {
+            resize?: (o: { width: number; height: number }) => typeof img;
+            crop?: (r: { x: number; y: number; width: number; height: number }) => typeof img;
+          };
+          let curW = size.width;
+          let curH = size.height;
+          if (
+            cssSize &&
+            cssSize.width > 0 &&
+            cssSize.height > 0 &&
+            (size.width !== cssSize.width || size.height !== cssSize.height) &&
+            typeof workImg.resize === "function"
+          ) {
+            // Windows/macOS HiDPI scaling returns physical pixels from capturePage();
+            // normalize 1:1 to CSS layout viewport pixels so screenshot coords match CDP click input.
+            workImg = workImg.resize({ width: cssSize.width, height: cssSize.height }) as typeof workImg;
+            curW = cssSize.width;
+            curH = cssSize.height;
+          }
+          if (cropRect && typeof workImg.crop === "function") {
+            const safeCrop = {
+              x: Math.max(0, Math.min(curW - 1, cropRect.x)),
+              y: Math.max(0, Math.min(curH - 1, cropRect.y)),
+              width: Math.max(1, Math.min(curW - cropRect.x, cropRect.width)),
+              height: Math.max(1, Math.min(curH - cropRect.y, cropRect.height)),
+            };
+            workImg = workImg.crop(safeCrop) as typeof workImg;
+            curW = safeCrop.width;
+            curH = safeCrop.height;
+          }
+          return finalizeMarks({
+            base64: workImg.toJPEG(quality).toString("base64"),
+            width: curW,
+            height: curH,
+          });
+        }
+      } catch {
+        // Fall back to CDP hidden capture
+      }
+
+      try {
+        await this.cdp.ensureAttached(signal);
+        const metrics = await this.cdp.send<{
+          cssLayoutViewport?: { clientWidth?: number; clientHeight?: number };
+        }>("Page.getLayoutMetrics", {}, undefined, 2500, signal);
+        const vp = metrics?.cssLayoutViewport;
+        const bounds = this.host.getViewportBounds();
+        if (!vp || !vp.clientWidth || !vp.clientHeight) {
+          await this.cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {
+              width: bounds.width || 1280,
+              height: bounds.height || 800,
+              deviceScaleFactor: 1,
+              mobile: false,
+            },
+            undefined,
+            2000,
+            signal,
+          );
+        }
+        await this.cdp
+          .send("Emulation.setFocusEmulationEnabled", { enabled: true }, undefined, 2000, signal)
+          .catch(() => {});
+        const cdpShotParams: Record<string, unknown> = {
+          format: "jpeg",
+          quality: cropRect ? 85 : 80,
+          fromSurface: true,
+        };
+        if (cropRect) {
+          cdpShotParams.clip = {
+            x: cropRect.x,
+            y: cropRect.y,
+            width: cropRect.width,
+            height: cropRect.height,
+            scale: 1,
+          };
+        }
+        const shot = await this.cdp.send<{ data?: string }>(
+          "Page.captureScreenshot",
+          cdpShotParams,
+          undefined,
+          4000,
+          signal,
+        );
+        if (!shot?.data) return null;
+        const outW = cropRect ? cropRect.width : Math.round(vp?.clientWidth || bounds.width || 1280);
+        const outH = cropRect ? cropRect.height : Math.round(vp?.clientHeight || bounds.height || 800);
+        let outBase64 = shot.data;
+        const electronMod = await import("electron").catch(() => null);
+        const nativeImage = electronMod?.nativeImage;
+        if (nativeImage && typeof nativeImage.createFromBuffer === "function") {
+          const decoded = nativeImage.createFromBuffer(Buffer.from(shot.data, "base64"));
+          if (!decoded.isEmpty()) {
+            const rawSize = decoded.getSize();
+            if (rawSize.width > 0 && rawSize.height > 0 && (rawSize.width !== outW || rawSize.height !== outH)) {
+              outBase64 = decoded.resize({ width: outW, height: outH }).toJPEG(quality).toString("base64");
+            }
+          }
+        }
+        return finalizeMarks({
+          base64: outBase64,
+          width: outW,
+          height: outH,
+        });
+      } catch {
+        return null;
+      }
+    } finally {
+      await cleanupSomOverlay();
     }
   }
 
   async readPage(
-    includeScreenshot = true,
+    includeScreenshot: boolean | "auto" = false,
     signal?: AbortSignal,
-    opts: { full?: boolean; offset?: number; diff?: boolean; selector?: string } = {},
+    opts: {
+      full?: boolean;
+      offset?: number;
+      diff?: boolean;
+      selector?: string;
+      promptHint?: string;
+    } = {},
   ): Promise<PageReadResult> {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
       this.assertActive(signal);
+      const activeDlg = this.cdp.getActiveDialog();
+      if (activeDlg) {
+        throw new Error(formatOpenDialogMessage(activeDlg));
+      }
       const wc = this.host.webContents;
       const scopeSelector = opts.selector?.trim() || undefined;
 
@@ -1421,7 +1973,17 @@ export class AgentDomService {
             ) {
               continue;
             }
-            if (entries.length > 0 && role !== "clickable" && role !== "scroll_region" && !el.scrollHint && el.tag !== "input" && el.tag !== "button" && el.tag !== "a") {
+            if (
+              entries.length > 0 &&
+              role !== "clickable" &&
+              role !== "scroll_region" &&
+              !el.scrollHint &&
+              el.tag !== "input" &&
+              el.tag !== "button" &&
+              el.tag !== "a" &&
+              el.tag !== "canvas" &&
+              el.tag !== "iframe"
+            ) {
               continue;
             }
             seq += 1;
@@ -1462,6 +2024,7 @@ export class AgentDomService {
           }
         }
 
+        await this.hydrateControlBoxes(entries, signal);
         this.syncRefsRegistry(entries, Boolean(scopeSelector));
 
         const elements: IndexedElement[] = entries.map((e) => ({
@@ -1503,7 +2066,19 @@ export class AgentDomService {
         }
 
         this.assertActive(signal);
-        const shot = includeScreenshot
+        let shouldShot = includeScreenshot === true;
+        let autoScreenshotReason: AutoScreenshotReason | undefined;
+        if (includeScreenshot === "auto") {
+          const decision = shouldAutoCaptureScreenshot({
+            elements,
+            viewport,
+            prompt: opts.promptHint,
+            isScoped: Boolean(scopeSelector),
+          });
+          shouldShot = decision.capture;
+          autoScreenshotReason = decision.reason;
+        }
+        const shot = shouldShot
           ? await this.captureScreenshotWithHiddenFallback(signal)
           : null;
 
@@ -1520,6 +2095,7 @@ export class AgentDomService {
           focusedElement,
           viewport,
           screenshotBase64: shot?.base64,
+          ...(shot?.base64 && autoScreenshotReason ? { autoScreenshotReason } : {}),
         };
       } finally {
         if (masked) {
@@ -1666,8 +2242,12 @@ export class AgentDomService {
           );
         }
         target.controlBox = { x: box.x, y: box.y, width: box.width, height: box.height };
-        const hitX = Math.round(box.centerX + (opts.offsetX ?? 0));
-        const hitY = Math.round(box.centerY + (opts.offsetY ?? 0));
+        const hasOffset = opts.offsetX !== undefined || opts.offsetY !== undefined;
+        const basePt = hasOffset
+          ? { x: box.centerX, y: box.centerY }
+          : this.computeVisibleBoxCenter(box, await this.getCssViewportSize(opts.signal));
+        const hitX = Math.round(basePt.x + (opts.offsetX ?? 0));
+        const hitY = Math.round(basePt.y + (opts.offsetY ?? 0));
         await this.animateCursorTo(hitX, hitY, clickLabel, opts.signal);
         this.host.setAgentCursor({
           x: hitX,
@@ -1676,13 +2256,17 @@ export class AgentDomService {
           clicking: true,
           visible: true,
         });
+        let dialogNote = "";
         try {
-          await this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
+          const outcome = await this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
             button,
             clickCount,
             modifiers,
             signal: opts.signal,
           });
+          if (outcome?.dialogOpened) {
+            dialogNote = ` [Dialog opened: ${outcome.dialogOpened.type} ${JSON.stringify(outcome.dialogOpened.message)} — call tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.]`;
+          }
         } finally {
           this.host.setAgentCursor({
             x: hitX,
@@ -1694,7 +2278,7 @@ export class AgentDomService {
         }
         return {
           success: true,
-          message: `Clicked ${target.ref} (${button} x${clickCount}) at (${hitX}, ${hitY})`,
+          message: `Clicked ${target.ref} (${button} x${clickCount}) at (${hitX}, ${hitY})${dialogNote}`,
         };
       }
 
@@ -1716,24 +2300,45 @@ export class AgentDomService {
         const hitX = Math.round(located.x + (opts.offsetX ?? 0));
         const hitY = Math.round(located.y + (opts.offsetY ?? 0));
         await this.animateCursorTo(hitX, hitY, clickLabel, opts.signal);
-        if (this.cdp.isAttached()) {
-          await this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
-            button,
-            clickCount,
-            modifiers,
-            signal: opts.signal,
-          });
-        } else {
-          await this.clickAtAbsoluteInternal(hitX, hitY, {
-            button,
-            clickCount,
-            modifiers,
-            signal: opts.signal,
+        this.host.setAgentCursor({
+          x: hitX,
+          y: hitY,
+          label: clickLabel,
+          clicking: true,
+          visible: true,
+        });
+        let dialogNote = "";
+        try {
+          if (this.cdp.isAttached()) {
+            const outcome = await this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
+              button,
+              clickCount,
+              modifiers,
+              signal: opts.signal,
+            });
+            if (outcome?.dialogOpened) {
+              dialogNote = ` [Dialog opened: ${outcome.dialogOpened.type} ${JSON.stringify(outcome.dialogOpened.message)} — call tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.]`;
+            }
+          } else {
+            await this.clickAtAbsoluteInternal(hitX, hitY, {
+              button,
+              clickCount,
+              modifiers,
+              signal: opts.signal,
+            });
+          }
+        } finally {
+          this.host.setAgentCursor({
+            x: hitX,
+            y: hitY,
+            label: clickLabel,
+            clicking: false,
+            visible: true,
           });
         }
         return {
           success: true,
-          message: `Clicked ${target.ref} (${button} x${clickCount}) at (${hitX}, ${hitY})`,
+          message: `Clicked ${target.ref} (${button} x${clickCount}) at (${hitX}, ${hitY})${dialogNote}`,
         };
       }
 
@@ -1769,37 +2374,63 @@ export class AgentDomService {
               : clickCount === 2
                 ? "Double click"
                 : "Click";
-      await this.animateCursorTo(x, y, clickLabel, opts.signal);
+      const vp = await this.getCssViewportSize(opts.signal);
+      const targetX =
+        vp && vp.width > 0
+          ? Math.max(0, Math.min(vp.width - 1, Math.round(x)))
+          : Math.round(x);
+      const targetY =
+        vp && vp.height > 0
+          ? Math.max(0, Math.min(vp.height - 1, Math.round(y)))
+          : Math.round(y);
+      await this.animateCursorTo(targetX, targetY, clickLabel, opts.signal);
       this.host.setAgentCursor({
-        x: Math.round(x),
-        y: Math.round(y),
+        x: targetX,
+        y: targetY,
         label: clickLabel,
         clicking: true,
         visible: true,
       });
+      let dialogNote = "";
       try {
         if (this.cdp.isAttached()) {
-          await this.cdp.dispatchTrustedMouseClick(x, y, {
+          const outcome = await this.cdp.dispatchTrustedMouseClick(targetX, targetY, {
             button,
             clickCount,
             modifiers,
             signal: opts.signal,
           });
+          if (outcome?.dialogOpened) {
+            dialogNote = ` [Dialog opened: ${outcome.dialogOpened.type} ${JSON.stringify(outcome.dialogOpened.message)} — call tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.]`;
+          }
         } else {
-          await this.clickAtAbsoluteInternal(x, y, { button, clickCount, modifiers, signal: opts.signal });
+          await this.clickAtAbsoluteInternal(targetX, targetY, { button, clickCount, modifiers, signal: opts.signal });
         }
       } finally {
         this.host.setAgentCursor({
-          x: Math.round(x),
-          y: Math.round(y),
+          x: targetX,
+          y: targetY,
           label: clickLabel,
           clicking: false,
           visible: true,
         });
       }
+      let hitHint = "";
+      if (this.cdp.isAttached() && !dialogNote && !this.cdp.getActiveDialog()) {
+        const hit = await withTimeout(
+          this.cdp.resolveControlsAtPoint(targetX, targetY, opts.signal),
+          450,
+          "hitProbe",
+        ).catch(() => null);
+        const top = hit?.controls?.[0];
+        if (top && top.role) {
+          const safeName = top.name ? ` ${JSON.stringify(redactBrowserText(top.name, this.secrets).slice(0, 60))}` : "";
+          hitHint = ` [hit: ${top.role}${safeName}]`;
+        }
+      }
       return {
         success: true,
-        message: `Clicked (${button} x${clickCount}) at (${Math.round(x)}, ${Math.round(y)})`,
+        message: `Clicked (${button} x${clickCount}) at (${targetX}, ${targetY})${hitHint}${dialogNote}`,
       };
     });
   }
@@ -1825,12 +2456,29 @@ export class AgentDomService {
     if (mask & 2) modList.push("control");
     if (mask & 4) modList.push("meta");
     if (mask & 8) modList.push("shift");
-    wc.sendInputEvent({ type: "mouseMove", x: Math.round(x), y: Math.round(y), modifiers: modList });
+    const zoomRaw =
+      typeof (wc as { getZoomFactor?: () => number }).getZoomFactor === "function"
+        ? (wc as { getZoomFactor: () => number }).getZoomFactor()
+        : 1;
+    const zoom = Number.isFinite(zoomRaw) && zoomRaw > 0 ? zoomRaw : 1;
+    // Electron sendInputEvent operates in DIPs, whereas CSS/CDP coords are scaled by page zoom.
+    const dipX = Math.round(x * zoom);
+    const dipY = Math.round(y * zoom);
+    const bounds = this.host.getViewportBounds();
+    const clampedX =
+      bounds && bounds.width > 0
+        ? Math.max(0, Math.min(Math.round(bounds.width) - 1, dipX))
+        : dipX;
+    const clampedY =
+      bounds && bounds.height > 0
+        ? Math.max(0, Math.min(Math.round(bounds.height) - 1, dipY))
+        : dipY;
+    wc.sendInputEvent({ type: "mouseMove", x: clampedX, y: clampedY, modifiers: modList });
     for (let c = 1; c <= clickCount; c += 1) {
       wc.sendInputEvent({
         type: "mouseDown",
-        x: Math.round(x),
-        y: Math.round(y),
+        x: clampedX,
+        y: clampedY,
         button,
         clickCount: c,
         modifiers: modList,
@@ -1839,8 +2487,8 @@ export class AgentDomService {
       this.assertActive(opts.signal);
       wc.sendInputEvent({
         type: "mouseUp",
-        x: Math.round(x),
-        y: Math.round(y),
+        x: clampedX,
+        y: clampedY,
         button,
         clickCount: c,
         modifiers: modList,
@@ -2631,6 +3279,7 @@ export class AgentDomService {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
       this.assertActive(opts.signal);
+      let cursorPoint: { x: number; y: number } | null = null;
       if (opts.elementId) {
         const entry = await this.resolveAndValidateTarget(opts.elementId, {
           expectedVersion: opts.expectedVersion,
@@ -2638,12 +3287,59 @@ export class AgentDomService {
         });
         if (entry.backendNodeId && this.cdp.isAttached()) {
           await this.cdp.send("DOM.focus", { backendNodeId: entry.backendNodeId }, entry.sessionId, 3_000, opts.signal);
+          const box = await this.cdp
+            .getBoxForBackendNode(entry.backendNodeId, {
+              sessionId: entry.sessionId,
+              frameId: entry.frameId,
+              timeoutMs: 800,
+              signal: opts.signal,
+            })
+            .catch(() => null);
+          if (box) cursorPoint = { x: box.centerX, y: box.centerY };
         } else if (entry.fallbackKey) {
-          await this.host.webContents.executeJavaScript(
-            `(() => { const el = globalThis.__vzReadonlyNodes?.get(${JSON.stringify(entry.fallbackKey)}); el?.focus?.(); })()`,
-            true,
-          );
+          const pt = (await this.host.webContents
+            .executeJavaScript(
+              `(() => {
+                const el = globalThis.__vzReadonlyNodes?.get(${JSON.stringify(entry.fallbackKey)});
+                if (!el) return null;
+                el.focus?.();
+                const r = el.getBoundingClientRect?.();
+                return r && r.width > 0 && r.height > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+              })()`,
+              true,
+            )
+            .catch(() => null)) as { x: number; y: number } | null;
+          if (pt) cursorPoint = pt;
         }
+      } else if (!this.host.webContents.isDestroyed()) {
+        const activePt = (await withTimeout(
+          this.host.webContents.executeJavaScript(
+            `(() => {
+              const el = document.activeElement;
+              if (!el || el === document.body || el === document.documentElement) return null;
+              const r = el.getBoundingClientRect?.();
+              return r && r.width > 0 && r.height > 0 ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+            })()`,
+            true,
+          ),
+          500,
+          "pressKeyCursor",
+        ).catch(() => null)) as { x: number; y: number } | null;
+        if (activePt) cursorPoint = activePt;
+      }
+      if (!cursorPoint) {
+        cursorPoint = this.lastCursorPos ?? null;
+      }
+      const keyLabel = `Key: ${key}`;
+      if (cursorPoint) {
+        await this.animateCursorTo(cursorPoint.x, cursorPoint.y, keyLabel, opts.signal);
+        this.host.setAgentCursor({
+          x: Math.round(cursorPoint.x),
+          y: Math.round(cursorPoint.y),
+          label: keyLabel,
+          clicking: true,
+          visible: true,
+        });
       }
 
       const parsed = parseKeyComboString(key);
@@ -2652,35 +3348,52 @@ export class AgentDomService {
       const repeat = Math.max(1, Math.min(20, Math.floor(opts.repeat ?? 1)));
       const action = opts.action ?? "press";
 
-      for (let i = 0; i < repeat; i += 1) {
-        this.assertActive(opts.signal);
-        if (this.cdp.isAttached()) {
-          await this.cdp.dispatchTrustedKeyPress(resolvedKey, {
-            modifiers: resolvedMods,
-            action,
-            signal: opts.signal,
-          });
-        } else {
-          const spec = resolveCdpKeySpec(resolvedKey);
-          const modList: Array<"alt" | "control" | "meta" | "shift"> = [];
-          if (resolvedMods & 1) modList.push("alt");
-          if (resolvedMods & 2) modList.push("control");
-          if (resolvedMods & 4) modList.push("meta");
-          if (resolvedMods & 8) modList.push("shift");
-          if (action === "press" || action === "down") {
-            this.host.webContents.sendInputEvent({ type: "keyDown", keyCode: spec.key, modifiers: modList });
+      let dialogNote = "";
+      try {
+        for (let i = 0; i < repeat; i += 1) {
+          this.assertActive(opts.signal);
+          if (this.cdp.isAttached()) {
+            const outcome = await this.cdp.dispatchTrustedKeyPress(resolvedKey, {
+              modifiers: resolvedMods,
+              action,
+              signal: opts.signal,
+            });
+            if (outcome?.dialogOpened) {
+              dialogNote = ` [Dialog opened: ${outcome.dialogOpened.type} ${JSON.stringify(outcome.dialogOpened.message)} — call tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.]`;
+              break;
+            }
+          } else {
+            const spec = resolveCdpKeySpec(resolvedKey);
+            const modList: Array<"alt" | "control" | "meta" | "shift"> = [];
+            if (resolvedMods & 1) modList.push("alt");
+            if (resolvedMods & 2) modList.push("control");
+            if (resolvedMods & 4) modList.push("meta");
+            if (resolvedMods & 8) modList.push("shift");
+            if (action === "press" || action === "down") {
+              this.host.webContents.sendInputEvent({ type: "keyDown", keyCode: spec.key, modifiers: modList });
+            }
+            if (action === "press" || action === "up") {
+              this.host.webContents.sendInputEvent({ type: "keyUp", keyCode: spec.key, modifiers: modList });
+            }
           }
-          if (action === "press" || action === "up") {
-            this.host.webContents.sendInputEvent({ type: "keyUp", keyCode: spec.key, modifiers: modList });
+          if (i < repeat - 1) {
+            await sleepAbortable(22, opts.signal);
           }
         }
-        if (i < repeat - 1) {
-          await sleepAbortable(22, opts.signal);
+      } finally {
+        if (cursorPoint) {
+          this.host.setAgentCursor({
+            x: Math.round(cursorPoint.x),
+            y: Math.round(cursorPoint.y),
+            label: keyLabel,
+            clicking: false,
+            visible: true,
+          });
         }
       }
       return {
         success: true,
-        message: `${action === "down" ? "Held" : action === "up" ? "Released" : "Pressed"} key ${key}${repeat > 1 ? ` x${repeat}` : ""}`,
+        message: `${action === "down" ? "Held" : action === "up" ? "Released" : "Pressed"} key ${key}${repeat > 1 ? ` x${repeat}` : ""}${dialogNote}`,
       };
     });
   }

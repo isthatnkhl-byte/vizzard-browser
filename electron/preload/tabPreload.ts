@@ -33,6 +33,36 @@ window.addEventListener(
   true,
 );
 
+if (process.isMainFrame) {
+  let lastScrollSignalAt = 0;
+  let trailingScrollTimer: ReturnType<typeof setTimeout> | null = null;
+  const emitScrollSignal = () => {
+    lastScrollSignalAt = Date.now();
+    try {
+      ipcRenderer.send("vizzard:tab-scrolled");
+    } catch {
+      // Ignore if channel is torn down
+    }
+  };
+  const onScrollOrViewportChange = () => {
+    const now = Date.now();
+    if (now - lastScrollSignalAt >= 110) {
+      if (trailingScrollTimer) {
+        clearTimeout(trailingScrollTimer);
+        trailingScrollTimer = null;
+      }
+      emitScrollSignal();
+    } else if (!trailingScrollTimer) {
+      trailingScrollTimer = setTimeout(() => {
+        trailingScrollTimer = null;
+        emitScrollSignal();
+      }, 160);
+    }
+  };
+  window.addEventListener("scroll", onScrollOrViewportChange, { passive: true, capture: true });
+  window.addEventListener("resize", onScrollOrViewportChange, { passive: true });
+}
+
 // Top-frame-only vault / peek / autofill hooks below (subframes only receive fingerprint + WebMCP bridge above)
 const isTopFrame = (() => {
   try {

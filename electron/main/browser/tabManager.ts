@@ -47,6 +47,7 @@ import { installWebMcpOnWebContents } from "./webMcp";
 import { TabListenerService, type TabListener } from "../core/tabListenerService";
 import { WITHOUT_PASSKEYS_SCRIPT } from "../network/ssrfGuard";
 import { extractSiteExceptionKey, type AdblockEngine } from "./adblockEngine";
+import { sampleTopStripThemeColor } from "./tabThemeSampler";
 import { AgentDomService } from "./agentDom";
 import {
   buildControlPopupScript,
@@ -84,7 +85,6 @@ import {
   parseOnionLocationHeader,
   shouldAttemptHttpsUpgrade,
 } from "../network/httpsOnlyGuard";
-import { GOOGLE_AUTH_USER_AGENT, isGoogleAuthSignInUrl } from "./sessionManager";
 
 function sanitizeDesktopChromeUserAgent(rawUA: string): string {
   return rawUA
@@ -301,6 +301,11 @@ export class TabRuntime {
   private lastRawNavigationInput: string | undefined;
   private fallbackSearchActive = false;
   private agentCursor: AgentCursorState | null = null;
+  private topThemeColor: string | null = null;
+  private topThemeIsDark: boolean | null = null;
+  private topThemeTimer: ReturnType<typeof setTimeout> | null = null;
+  private topThemeSampling = false;
+  private lastTopThemeSampleAt = 0;
   private lastCursorOverlayPushAt = 0;
   private lastCursorOverlayPos: { x: number; y: number } | null = null;
   private lastCursorOverlayActivity: CursorCompanionActivity = "idle";
@@ -420,7 +425,6 @@ export class TabRuntime {
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
-        nodeIntegrationInSubFrames: true,
         sandbox: true,
         spellcheck: true,
         preload: this.preloadPath,
@@ -518,6 +522,7 @@ export class TabRuntime {
     this.wireWebContentsEvents();
     this.registerModeListeners();
     this.registerProtocolGuard();
+    this.wireTopThemeListeners(view.webContents);
 
     try {
       this.getWindow().contentView.addChildView(view);
@@ -682,24 +687,18 @@ export class TabRuntime {
     } else if (mode === "ios") {
       wc.setUserAgent(TabRuntime.IOS_UA);
     } else {
-      const currentOrTargetUrl = (!wc.isDestroyed() ? wc.getURL() : "") || this.url;
-      wc.setUserAgent(
-        isGoogleAuthSignInUrl(currentOrTargetUrl) ? GOOGLE_AUTH_USER_AGENT : this.chromeUserAgent,
-      );
+      wc.setUserAgent(this.chromeUserAgent);
     }
   }
 
-  private syncNavigationUserAgent(targetUrl: string): void {
+  private syncNavigationUserAgent(_targetUrl: string): void {
     if (!this.view) return;
     const wc = this.view.webContents;
     if (wc.isDestroyed()) return;
     const mode = this.getSettings().mobileEmulation ?? "none";
     if (mode !== "none") return;
-    const desired = isGoogleAuthSignInUrl(targetUrl)
-      ? GOOGLE_AUTH_USER_AGENT
-      : this.chromeUserAgent;
-    if (desired && wc.getUserAgent() !== desired) {
-      wc.setUserAgent(desired);
+    if (this.chromeUserAgent && wc.getUserAgent() !== this.chromeUserAgent) {
+      wc.setUserAgent(this.chromeUserAgent);
     }
   }
 
@@ -773,7 +772,7 @@ export class TabRuntime {
         this.view?.setBounds(nextRect);
         this.lastAppliedBounds = nextRect;
       }
-      const nextRadius = this.htmlFullscreen ? 0 : 14;
+      const nextRadius = this.htmlFullscreen ? 0 : 13;
       if (
         this.view &&
         typeof this.view.setBorderRadius === "function" &&
@@ -782,9 +781,13 @@ export class TabRuntime {
         this.view.setBorderRadius(nextRadius);
         this.lastAppliedRadius = nextRadius;
       }
+      const becameVisible = this.lastAppliedVisible !== true;
       if (force || this.lastAppliedVisible !== true) {
         this.view?.setVisible(true);
         this.lastAppliedVisible = true;
+      }
+      if ((becameVisible || force) && !this.topThemeColor) {
+        this.scheduleTopThemeSample(90);
       }
       if (force) {
         try {
@@ -1351,9 +1354,15 @@ export class TabRuntime {
         .then((ctxId) => {
           if (typeof ctxId === "number") {
             this.overlayContextId = ctxId;
+          } else if (!wc.isDestroyed()) {
+            void wc.executeJavaScript(script, true).catch(() => {});
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!wc.isDestroyed()) {
+            void wc.executeJavaScript(script, true).catch(() => {});
+          }
+        });
     } else {
       void wc.executeJavaScript(script, true).catch(() => {});
     }
@@ -1628,6 +1637,8 @@ export class TabRuntime {
       agentCursor: this.agentCursor,
       onionLocationUrl: this.onionLocationUrl,
       httpsUpgraded: this.httpsUpgraded,
+      topThemeColor: this.topThemeColor,
+      topThemeIsDark: this.topThemeIsDark,
       isHibernated: this.isHibernated,
       isInPip: this.isInPip,
       memoryMb: this.getMemoryMb(),
@@ -1636,9 +1647,109 @@ export class TabRuntime {
     };
   }
 
+  private clearTopThemeTimer(): void {
+    if (this.topThemeTimer) {
+      clearTimeout(this.topThemeTimer);
+      this.topThemeTimer = null;
+    }
+  }
+
+  private clearTopTheme(notify = true): void {
+    this.clearTopThemeTimer();
+    if (this.topThemeColor === null && this.topThemeIsDark === null) return;
+    this.topThemeColor = null;
+    this.topThemeIsDark = null;
+    if (notify) {
+      this.onSnapshotChanged();
+    }
+  }
+
+  scheduleTopThemeSample(delayMs = 80): void {
+    if (this.released || this.isHibernated || this.isInPip || !this.view) return;
+    if (this.isInternalPage() || this.errorInfo !== null) {
+      this.clearTopTheme(true);
+      return;
+    }
+    if (this.lastAppliedVisible !== true) return;
+
+    this.clearTopThemeTimer();
+    const minIntervalMs = 120;
+    const waitMs = Math.max(delayMs, minIntervalMs - (Date.now() - this.lastTopThemeSampleAt));
+
+    this.topThemeTimer = setTimeout(() => {
+      this.topThemeTimer = null;
+      void this.sampleTopThemeNow();
+    }, waitMs);
+  }
+
+  private async sampleTopThemeNow(): Promise<void> {
+    if (
+      this.released ||
+      this.topThemeSampling ||
+      this.isHibernated ||
+      this.isInPip ||
+      this.lastAppliedVisible !== true ||
+      this.isInternalPage() ||
+      this.errorInfo !== null
+    ) {
+      return;
+    }
+    const wc = this.getAliveWebContents();
+    if (!wc) return;
+    const width = Math.round(this.lastAppliedBounds?.width ?? 0);
+    if (width < 100) return;
+
+    this.topThemeSampling = true;
+    this.lastTopThemeSampleAt = Date.now();
+    try {
+      const image = await wc.capturePage({
+        x: 0,
+        y: 0,
+        width: Math.min(width, 1600),
+        height: 6,
+      });
+      if (this.released || this.lastAppliedVisible !== true || this.isInternalPage() || image.isEmpty()) {
+        return;
+      }
+      const size = image.getSize();
+      const sampled = sampleTopStripThemeColor(image.toBitmap(), size.width, size.height);
+      if (!sampled) return;
+      if (sampled.color !== this.topThemeColor || sampled.isDark !== this.topThemeIsDark) {
+        this.topThemeColor = sampled.color;
+        this.topThemeIsDark = sampled.isDark;
+        this.onSnapshotChanged();
+      }
+    } catch {
+      // Ignore transient capturePage failures during navigation or resize
+    } finally {
+      this.topThemeSampling = false;
+    }
+  }
+
+  private wireTopThemeListeners(wc: WebContents): void {
+    wc.on("dom-ready", () => {
+      this.scheduleTopThemeSample(140);
+    });
+    wc.on("did-finish-load", () => {
+      this.scheduleTopThemeSample(70);
+    });
+    wc.on("did-navigate-in-page", (_ev, _url, isMainFrame) => {
+      if (isMainFrame) {
+        this.scheduleTopThemeSample(80);
+      }
+    });
+    wc.on("did-start-navigation", (_ev, navUrl, isInPlace, isMainFrame) => {
+      if (!isMainFrame || isInPlace) return;
+      if (!navUrl || navUrl === "about:blank" || navUrl.startsWith("vizzard://") || navUrl.startsWith("browzzer://")) {
+        this.clearTopTheme(true);
+      }
+    });
+  }
+
   async destroy(): Promise<void> {
     if (this.released) return;
     this.released = true;
+    this.clearTopThemeTimer();
     this.agentDOM?.dispose();
     await this.tabListenerService.cleanup();
     try {
@@ -2432,6 +2543,7 @@ export class TabPoolManager {
                 width: decision.width,
                 height: decision.height,
                 session: rt.view?.webContents.session,
+                preload: this.tabPreloadPath,
               }),
             };
           }
@@ -2450,6 +2562,7 @@ export class TabPoolManager {
             initialUrl: details?.url,
             userAgent: rt.userAgent,
             session: rt.view?.webContents.session,
+            preload: this.tabPreloadPath,
             webrtcStrict: strict,
             onTrackPopupWebContents: (popupWc) => {
               let set = this.popupWcByWorkspace.get(rt.workspaceId);

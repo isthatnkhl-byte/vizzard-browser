@@ -4573,7 +4573,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
 
         <footer className="uxp-footer">
           <span>
-            {updateState?.currentVersion ? `vizzard v${updateState.currentVersion}` : "vizzard v1.5.6"}
+            {updateState?.currentVersion ? `vizzard v${updateState.currentVersion}` : "vizzard v1.5.7"}
           </span>
           <button
             type="button"
