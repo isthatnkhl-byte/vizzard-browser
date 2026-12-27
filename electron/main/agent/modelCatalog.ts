@@ -410,6 +410,16 @@ function inferApi(provider: AiProviderKind | string, modelId: string): CatalogMo
 /**
  * Resolves a CatalogModelSpec for a primary or backup config with compatibility quirks applied.
  */
+function inferFallbackContextWindow(provider: AiProviderKind | string, modelId: string): number {
+  if (provider === "gemini" || /(^|\/|-)gemini(?:-|$)/i.test(modelId)) {
+    return 1_048_576;
+  }
+  if (provider === "anthropic" || /(^|\/|-)claude(?:-|$)/i.test(modelId)) {
+    return 200_000;
+  }
+  return 128_000;
+}
+
 export function resolveModelSpec(cfg: {
   provider: AiProviderKind | string;
   model: string;
@@ -436,7 +446,7 @@ export function resolveModelSpec(cfg: {
         api: inferApi(cfg.provider, modelId),
         reasoning: cfg.provider === "anthropic" || cfg.provider === "gemini" || cfg.provider === "openrouter",
         images: cfg.images ?? cfg.provider !== "ollama",
-        contextWindow: cfg.contextWindow ?? (cfg.provider === "gemini" ? 1_048_576 : 128_000),
+        contextWindow: cfg.contextWindow ?? inferFallbackContextWindow(cfg.provider, modelId),
         maxTokens: 16_384,
         efforts: ["off", "minimal", "low", "medium", "high"],
         supportsCacheControl: cfg.provider === "anthropic",

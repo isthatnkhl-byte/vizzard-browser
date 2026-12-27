@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Vizzard AI Side Panel",
-  "version": "1.5.7",
+  "version": "1.5.8",
   "description": "Vizzard AI browser companion, Side Panel chat, New Tab wordmark, and local MCP/AgentDOM debugger bridge.",
   "permissions": [
     "sidePanel",

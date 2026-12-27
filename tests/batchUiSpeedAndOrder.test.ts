@@ -80,7 +80,9 @@ describe("Ordered same-tab UI batching & speed optimizations", () => {
 
     const agyIds = getModelPresetsForProvider("antigravity-cli").map((m) => m.id);
     expect(agyIds).toContain("gemini-4-hydrogen");
-    expect(agyIds).toContain("gemini-3.5-flash-lite");
+    expect(agyIds).toContain("gemini-4-hydrogen-high");
+    expect(agyIds).toContain("gemini-helium-medium");
+    expect(agyIds).not.toContain("gemini-3.5-flash-lite");
 
     expect(getDefaultModelForProvider("gemini")).toBe("gemini-3.5-flash-lite");
     expect(AI_EFFORT_OPTIONS.map((o) => o.value)).toEqual([

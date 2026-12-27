@@ -269,6 +269,7 @@ export const ExternalAppsPage: React.FC<ExternalAppsPageProps> = ({
         }
       } catch (err) {
         setInspectError(err instanceof Error ? err.message : "Could not inspect MCP tools.");
+        await refreshConnections();
       } finally {
         setInspectToolsLoading(false);
       }
@@ -802,11 +803,15 @@ export const ExternalAppsPage: React.FC<ExternalAppsPageProps> = ({
                       <div className="extapps-card-desc">
                         {conn.error
                           ? conn.error
-                          : `${conn.toolCount} tools • ${conn.transport === "stdio" ? "Local stdio" : conn.authType.toUpperCase()}`}
+                          : conn.status === "connected"
+                            ? `${conn.toolCount} tools ready • ${conn.transport === "stdio" ? "Local stdio" : conn.authType.toUpperCase()}`
+                            : conn.status === "connecting"
+                              ? "Connecting..."
+                              : `Saved • click to load tools (${conn.transport === "stdio" ? "Local stdio" : conn.authType.toUpperCase()})`}
                       </div>
                     </div>
-                    <div className={`extapps-card-action ${conn.error ? "warn" : "done"}`}>
-                      {conn.error ? "Fix" : "Connected"}
+                    <div className={`extapps-card-action ${conn.error ? "warn" : conn.status === "connected" ? "done" : ""}`}>
+                      {conn.error ? "Fix" : conn.status === "connected" ? "Connected" : conn.status === "connecting" ? "..." : "Verify"}
                     </div>
                   </button>
                 ))}
@@ -862,18 +867,34 @@ export const ExternalAppsPage: React.FC<ExternalAppsPageProps> = ({
                           {connected
                             ? connected.error
                               ? `Needs attention: ${connected.error}`
-                              : `${connected.toolCount} tools ready • ${app.tagline}`
+                              : connected.status === "connected"
+                                ? `${connected.toolCount} tools ready • ${app.tagline}`
+                                : connected.status === "connecting"
+                                  ? `Connecting... • ${app.tagline}`
+                                  : `Saved • click to connect & verify tools`
                             : app.tagline}
                         </div>
                       </div>
                       <div
                         className={`extapps-card-action ${
-                          connected ? (connected.error ? "warn" : "done") : ""
+                          connected
+                            ? connected.error
+                              ? "warn"
+                              : connected.status === "connected"
+                                ? "done"
+                                : ""
+                            : ""
                         }`}
                         aria-hidden="true"
                       >
                         {connected ? (
-                          connected.error ? "Fix" : <IconCheck size={14} />
+                          connected.error ? (
+                            "Fix"
+                          ) : connected.status === "connected" ? (
+                            <IconCheck size={14} />
+                          ) : (
+                            "Verify"
+                          )
                         ) : (
                           <IconPlus size={15} />
                         )}

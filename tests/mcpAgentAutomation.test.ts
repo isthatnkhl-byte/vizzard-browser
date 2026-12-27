@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { StepAdmissions } from "../electron/main/agent/admissions";
 import { AiAgentLoop } from "../electron/main/agent/aiLoop";
 import { parseCliToolCallsFromText } from "../electron/main/agent/claudeAcpHost";
 import { AgentRateLimiter } from "../electron/main/agent/rateLimiter";
@@ -370,5 +371,144 @@ describe("Agent Automation with External MCP & CLI Tool Loop", () => {
         fs.unlinkSync(wrapperPath);
       } catch {}
     }
+  });
+
+  it("StepAdmissions prevents re-entrant deadlock on mutating external_mcp_call, unwraps Gemini arguments._/argumentsJson, and filters large MCP catalogs", async () => {
+    const rateLimiter = new AgentRateLimiter({ consumeRateAlerts: () => [] } as never);
+    const userRequests = new UserRequestsManager(rateLimiter, () => {});
+    const tabPool = {
+      listTabs: () => [],
+      getActiveTabId: () => null,
+      getTab: () => undefined,
+    } as unknown as TabPoolManager;
+
+    const remoteCalls: Array<{ toolName: string; args: Record<string, unknown> }> = [];
+    const serverId = "33333333-3333-4333-8333-333333333333";
+    const bigCatalog = Array.from({ length: 30 }, (_, idx) => ({
+      name: idx === 7 ? "notion-create-pages" : `notion-tool-${idx}`,
+      description: idx === 7 ? "Create one or more Notion pages" : `Helper tool #${idx}`,
+      inputSchema: { type: "object", properties: { pages: { type: "array" } } },
+      readOnly: idx !== 7,
+    }));
+    const integrations: McpIntegrationPort = {
+      listConnectedServers: async () => [{ slug: serverId, name: "Notion", status: "connected" }],
+      listConnections: async () => [
+        {
+          id: serverId,
+          name: "Notion",
+          endpoint: "https://mcp.notion.com/mcp",
+          authType: "oauth",
+          status: "connected",
+          toolCount: bigCatalog.length,
+        },
+      ],
+      listTools: async () => bigCatalog,
+      callTool: async (_srv, toolName, args) => {
+        remoteCalls.push({ toolName, args });
+        return { url: "https://www.notion.so/page-123" };
+      },
+      close: async () => {},
+    };
+
+    // 1) Under ask_necessary inside StepAdmissions.run (the exact path that previously deadlocked!)
+    let confirmCount = 0;
+    const askExecutor = new ToolExecutor({
+      tabPool,
+      userRequests,
+      rateLimiter,
+      getSettings: () => makeTestSettings({ permissionMode: "ask_necessary" }),
+      integrations,
+      confirmExternalMcpTool: async () => {
+        confirmCount += 1;
+        return true;
+      },
+    });
+    const admissions = new StepAdmissions();
+    const resAsk = await admissions.run((signal) =>
+      askExecutor.execute({
+        toolCallId: "tc-deadlock-check",
+        sessionId: "s-dl",
+        name: "external_mcp_call",
+        input: {
+          serverId: "notion",
+          toolName: "notion-create-pages",
+          arguments: { _: JSON.stringify({ pages: [{ title: "GATE Plan" }] }) },
+        },
+        signal,
+      }),
+    );
+    expect(resAsk.isError).not.toBe(true);
+    expect(confirmCount).toBe(1);
+    expect(remoteCalls[0]).toEqual({
+      toolName: "notion-create-pages",
+      args: { pages: [{ title: "GATE Plan" }] },
+    });
+
+    // 2) Under autopilot inside StepAdmissions.run: must NOT set paused=true, and accepts argumentsJson
+    const autoExecutor = new ToolExecutor({
+      tabPool,
+      userRequests,
+      rateLimiter,
+      getSettings: () => makeTestSettings({ permissionMode: "autopilot" }),
+      integrations,
+      confirmExternalMcpTool: async () => {
+        throw new Error("Should not ask confirmation in autopilot");
+      },
+    });
+    const autoAdmissions = new StepAdmissions();
+    const resAuto = await autoAdmissions.run((signal) =>
+      autoExecutor.execute({
+        toolCallId: "tc-auto-json",
+        sessionId: "s-dl",
+        name: "external_mcp_call",
+        input: {
+          serverId: "notion",
+          toolName: "notion-create-pages",
+          argumentsJson: JSON.stringify({ pages: [{ title: "Auto GATE" }] }),
+        },
+        signal,
+      }),
+    );
+    expect(resAuto.isError).not.toBe(true);
+    expect(autoAdmissions.wasPaused()).toBe(false);
+    expect(remoteCalls[1]).toEqual({
+      toolName: "notion-create-pages",
+      args: { pages: [{ title: "Auto GATE" }] },
+    });
+
+    // 3) Invalid JSON in arguments._ returns clear error instead of sending junk upstream
+    const badJson = await autoExecutor.execute({
+      toolCallId: "tc-bad-json",
+      sessionId: "s-dl",
+      name: "external_mcp_call",
+      input: {
+        serverId: "notion",
+        toolName: "notion-create-pages",
+        arguments: { _: "{not valid json" },
+      },
+    });
+    expect(badJson.isError).toBe(true);
+    expect(badJson.output).toContain("Invalid JSON in arguments._");
+    expect(remoteCalls).toHaveLength(2);
+
+    // 4) Large catalog returns compact summary unfiltered, and full schema when filtered via query
+    const compact = await autoExecutor.execute({
+      toolCallId: "tc-compact",
+      sessionId: "s-dl",
+      name: "external_mcp_tools",
+      input: { serverId: "notion" },
+    });
+    expect(compact.isError).not.toBe(true);
+    expect(compact.output).toContain("Compact catalog returned");
+
+    const filtered = await autoExecutor.execute({
+      toolCallId: "tc-filter",
+      sessionId: "s-dl",
+      name: "external_mcp_tools",
+      input: { serverId: "notion", query: "create page" },
+    });
+    expect(filtered.isError).not.toBe(true);
+    expect(filtered.output).toContain("notion-create-pages");
+    expect(filtered.output).toContain("inputSchema");
   });
 });

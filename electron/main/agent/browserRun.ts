@@ -78,6 +78,9 @@ export interface BrowserRunAction {
     | "dismiss_dialog";
   url?: string;
   selector?: string;
+  role?: string;
+  name?: string;
+  index?: number;
   targetSelector?: string;
   text?: string;
   key?: string;
@@ -311,7 +314,16 @@ const bridge = new Script(\`
     return new Promise(function(resolve, reject) {
       let serializedArgs;
       try {
-        serializedArgs = JSON.stringify(args);
+        let finalArgs = args;
+        if (method === 'evaluate' && typeof args[0] === 'function') {
+          const fnSrc = Function.prototype.toString.call(args[0]);
+          const callArgs = [];
+          for (let i = 1; i < args.length; i++) {
+            callArgs.push(args[i] === undefined ? 'undefined' : JSON.stringify(args[i]));
+          }
+          finalArgs = ['(' + fnSrc + ')(' + callArgs.join(', ') + ')'];
+        }
+        serializedArgs = JSON.stringify(finalArgs);
       } catch (err) {
         reject(new Error(safeString(err && err.message ? err.message : err)));
         return;
@@ -447,6 +459,44 @@ function asOptionalString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function parseTargetArg(
+  raw: unknown,
+  optsObj?: Record<string, unknown>,
+  allowTextField = true,
+): Pick<BrowserRunAction, "selector" | "role" | "name" | "text" | "index" | "x" | "y"> {
+  if (typeof raw === "string") {
+    if (!raw.trim()) {
+      throw new Error("Expected non-empty selector string or target object ({ role, name, text, selector, elementId, x, y }).");
+    }
+    return { selector: raw };
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const t = raw as Record<string, unknown>;
+    const selector = asOptionalString(t.elementId) ?? asOptionalString(t.selector);
+    const role = asOptionalString(t.role);
+    const name = asOptionalString(t.name);
+    const text = allowTextField ? asOptionalString(t.text) : undefined;
+    const index = asOptionalNumber(t.index);
+    const x = asOptionalNumber(t.x);
+    const y = asOptionalNumber(t.y);
+    const hasCoords = x !== undefined && y !== undefined;
+    if (selector || role || name || text || hasCoords) {
+      return {
+        ...(selector ? { selector } : {}),
+        ...(role ? { role } : {}),
+        ...(name !== undefined ? { name } : {}),
+        ...(text ? { text } : {}),
+        ...(index !== undefined ? { index } : {}),
+        ...(hasCoords ? { x, y } : {}),
+      };
+    }
+  }
+  void optsObj;
+  throw new Error(
+    "Expected selector string or target object ({ role, name, text, selector, elementId, x, y }).",
+  );
+}
+
 function buildAction(
   method: string,
   args: unknown[],
@@ -476,31 +526,31 @@ function buildAction(
       };
     }
     case "click": {
-      const selector = asString(args[0], "selector");
       const opts = optObj(args[1]);
+      const target = parseTargetArg(args[0], opts, true);
       const waitMs = asOptionalNumber(opts.waitMs);
       return {
-        step: { action: "click", selector, ...(waitMs !== undefined ? { waitMs } : {}) },
+        step: { action: "click", ...target, ...(waitMs !== undefined ? { waitMs } : {}) },
         observe: false,
       };
     }
     case "fill": {
-      const selector = asString(args[0], "selector");
+      const target = parseTargetArg(args[0], undefined, false);
       const text = asString(args[1], "text");
       const opts = optObj(args[2]);
       const waitMs = asOptionalNumber(opts.waitMs);
       return {
-        step: { action: "fill", selector, text, ...(waitMs !== undefined ? { waitMs } : {}) },
+        step: { action: "fill", ...target, text, ...(waitMs !== undefined ? { waitMs } : {}) },
         observe: false,
       };
     }
     case "type": {
-      const selector = asString(args[0], "selector");
+      const target = parseTargetArg(args[0], undefined, false);
       const text = asString(args[1], "text");
       const opts = optObj(args[2]);
       const waitMs = asOptionalNumber(opts.waitMs);
       return {
-        step: { action: "type", selector, text, ...(waitMs !== undefined ? { waitMs } : {}) },
+        step: { action: "type", ...target, text, ...(waitMs !== undefined ? { waitMs } : {}) },
         observe: false,
       };
     }
@@ -530,8 +580,8 @@ function buildAction(
       return { step: { action: "uncheck", selector }, observe: false };
     }
     case "hover": {
-      const selector = asString(args[0], "selector");
-      return { step: { action: "hover", selector }, observe: false };
+      const target = parseTargetArg(args[0], undefined, true);
+      return { step: { action: "hover", ...target }, observe: false };
     }
     case "drag": {
       const selector = asString(args[0], "selector");
@@ -658,7 +708,12 @@ function buildAction(
       };
     }
     case "evaluate":
-      return { step: { action: "evaluate", script: asString(args[0], "script") }, observe: true };
+      if (typeof args[0] !== "string") {
+        throw new Error(
+          "Expected string expression or pure function (no VM closures) for script.",
+        );
+      }
+      return { step: { action: "evaluate", script: args[0] }, observe: true };
     case "tabList":
       return { step: { action: "tab_list" }, observe: true };
     case "tabSwitch":
@@ -1061,11 +1116,16 @@ export async function runBrowserScript(
       throw new Error(withActionSummary("Browser run aborted."));
     }
     if (runFailure.kind === "script") {
-      const message =
+      const domGlobalHint = /\b(document|window|navigator|location|fetch)\s+is\s+not\s+defined\b/.test(
+        runFailure.message,
+      )
+        ? ` Hint: \`tab_run\` runs in an isolated sandbox without DOM globals; use frozen \`page.*\` RPC methods (${BROWSER_RUN_PAGE_METHODS.join(", ")}) and put DOM queries inside \`await page.evaluate("...")\`.`
+        : "";
+      const baseMsg =
         runFailure.message.startsWith("Ran ") || runFailure.message.startsWith("Action ")
           ? runFailure.message
           : withActionSummary(runFailure.message);
-      throw new Error(message);
+      throw new Error(`${baseMsg}${domGlobalHint}`);
     }
     if (runFailure.kind === "worker") {
       throw runFailure.error instanceof Error

@@ -57,12 +57,14 @@ import {
 import { SmtcController } from "./components/SmtcController";
 import {
   VizzardEmblem,
+  IconAppWindow,
   IconBack,
   IconChatMessage,
   IconChevronDown,
   IconClose,
   IconDownload,
   IconExpand,
+  IconHistory,
   IconExternal,
   IconForward,
   IconGoogle,
@@ -83,6 +85,7 @@ import {
   IconPin,
   IconPip,
   IconPlay,
+  IconPlug,
   IconPlus,
   IconPuzzle,
   IconReload,
@@ -113,7 +116,7 @@ import {
 
 const ACCENT_TOKENS: Record<
   BrowserSettings["accentPreset"],
-  { hex: string; rgb: string; secondary: string; secondaryRgb: string }
+  { hex: string; rgb: string; secondary: string; secondaryRgb: string; gradient?: string }
 > = {
   violet: { hex: "#8b5cf6", rgb: "139, 92, 246", secondary: "#c084fc", secondaryRgb: "192, 132, 252" },
   cobalt: { hex: "#3b82f6", rgb: "59, 130, 246", secondary: "#38bdf8", secondaryRgb: "56, 189, 248" },
@@ -121,6 +124,34 @@ const ACCENT_TOKENS: Record<
   indigo: { hex: "#6366f1", rgb: "99, 102, 241", secondary: "#818cf8", secondaryRgb: "129, 140, 248" },
   amber: { hex: "#f59e0b", rgb: "245, 158, 11", secondary: "#fde047", secondaryRgb: "253, 224, 71" },
   rose: { hex: "#ec4899", rgb: "236, 72, 153", secondary: "#fb7185", secondaryRgb: "251, 113, 133" },
+  aurora: {
+    hex: "#6366f1",
+    rgb: "99, 102, 241",
+    secondary: "#22d3ee",
+    secondaryRgb: "34, 211, 238",
+    gradient: "linear-gradient(135deg, #6366f1 0%, #a855f7 50%, #22d3ee 100%)",
+  },
+  sunset: {
+    hex: "#f97316",
+    rgb: "249, 115, 22",
+    secondary: "#ec4899",
+    secondaryRgb: "236, 72, 153",
+    gradient: "linear-gradient(135deg, #f97316 0%, #ef4444 48%, #ec4899 100%)",
+  },
+  ocean: {
+    hex: "#0ea5e9",
+    rgb: "14, 165, 233",
+    secondary: "#10b981",
+    secondaryRgb: "16, 185, 129",
+    gradient: "linear-gradient(135deg, #2563eb 0%, #0ea5e9 52%, #10b981 100%)",
+  },
+  prism: {
+    hex: "#8b5cf6",
+    rgb: "139, 92, 246",
+    secondary: "#f43f5e",
+    secondaryRgb: "244, 63, 94",
+    gradient: "linear-gradient(135deg, #3b82f6 0%, #8b5cf6 35%, #ec4899 70%, #f59e0b 100%)",
+  },
 };
 
 function formatSpeed(bytesPerSec?: number): string {
@@ -199,9 +230,32 @@ export const App: React.FC = () => {
     previousWorkspaceId: string;
   } | null>(null);
 
+  const [initialBootTheme] = useState<"dark" | "light">(() => {
+    try {
+      const q = new URLSearchParams(window.location.search).get("theme");
+      if (q === "light" || q === "dark") return q;
+    } catch {
+      // Ignore query parsing issues
+    }
+    return "dark";
+  });
+  const [initialBootAccent] = useState<BrowserSettings["accentPreset"]>(() => {
+    try {
+      const a = new URLSearchParams(window.location.search).get("accent");
+      if (a && a in ACCENT_TOKENS) return a as BrowserSettings["accentPreset"];
+    } catch {
+      // Ignore query parsing issues
+    }
+    return "violet";
+  });
+  const [bootTabsLoaded, setBootTabsLoaded] = useState(false);
+  const [bootSettingsLoaded, setBootSettingsLoaded] = useState(false);
+  const [bootPhase, setBootPhase] = useState<"playing" | "fading" | "done">("playing");
+  const bootStartRef = useRef<number | null>(null);
+
   const [settings, setSettings] = useState<BrowserSettings>({
-    theme: "dark",
-    accentPreset: "violet",
+    theme: initialBootTheme,
+    accentPreset: initialBootAccent,
     searchEngine: "google",
     showBookmarksBar: false,
     adblockEnabled: true,
@@ -226,6 +280,9 @@ export const App: React.FC = () => {
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
   const [savedSessions, setSavedSessions] = useState<SavedSessionCollection[]>([]);
   const [installedApps, setInstalledApps] = useState<InstalledWebApp[]>([]);
+  const [mcpConnections, setMcpConnections] = useState<
+    IPCStateSnapshotMap["mcp.connections"]["connections"]
+  >([]);
   const [sessionNameInput, setSessionNameInput] = useState("");
   const [cleanupStatus, setCleanupStatus] = useState("");
   const [completedDownloadToast, setCompletedDownloadToast] = useState<DownloadRecord | null>(null);
@@ -420,13 +477,27 @@ export const App: React.FC = () => {
       setPendingWorkspaceSetup(data.pendingWorkspaceSetup ?? null);
     };
 
-    void api.getStateSnapshot("tabs.state").then((d) => d && applyTabs(d));
+    void api.getStateSnapshot("tabs.state").then((d) => {
+      if (d) applyTabs(d);
+      setBootTabsLoaded(true);
+    }).catch(() => setBootTabsLoaded(true));
     void api.getStateSnapshot("peek.state").then((d) => d && setPeekState(d));
     void api.getStateSnapshot("vault.state").then((d) => d && setVaultState(d));
     void api.getStateSnapshot("permissions.state").then((d) => d && setPermissionsState(d));
     void api.getStateSnapshot("sessions.state").then((d) => d && setSavedSessions(d.collections));
     void api.getStateSnapshot("apps.state").then((d) => d && setInstalledApps(d.apps));
-    void api.getStateSnapshot("settings.state").then((d) => d && setSettings(d));
+    void api
+      .invoke("mcp:connections-list", {})
+      .then((list) => {
+        if (Array.isArray(list)) {
+          setMcpConnections(list as IPCStateSnapshotMap["mcp.connections"]["connections"]);
+        }
+      })
+      .catch(() => {});
+    void api.getStateSnapshot("settings.state").then((d) => {
+      if (d) setSettings(d);
+      setBootSettingsLoaded(true);
+    }).catch(() => setBootSettingsLoaded(true));
     void api.getStateSnapshot("bookmarks.state").then((d) => d && setBookmarks(d.bookmarks));
     void api.getStateSnapshot("history.state").then((d) => d && setHistory(d.history));
     void api.getStateSnapshot("downloads.state").then((d) => {
@@ -588,6 +659,11 @@ export const App: React.FC = () => {
       }),
       api.subscribeState("sessions.state", (d) => setSavedSessions(d.collections)),
       api.subscribeState("apps.state", (d) => setInstalledApps(d.apps)),
+      api.subscribeState("mcp.connections", (d) => {
+        if (d && Array.isArray(d.connections)) {
+          setMcpConnections(d.connections);
+        }
+      }),
       api.subscribeState("adblock.state", setAdblock),
       api.subscribeState("vpn.state", setVpnState),
       api.subscribeState("find.state", setFindState),
@@ -691,6 +767,53 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // Smooth, quick theme-aware startup transition synced to first painted frame
+  useEffect(() => {
+    if (bootPhase !== "playing") return;
+    let raf1: number | undefined;
+    let raf2: number | undefined;
+    let fadeTimer: number | undefined;
+    let doneTimer: number | undefined;
+    let cancelled = false;
+
+    const triggerFade = () => {
+      if (cancelled) return;
+      setBootPhase("fading");
+      doneTimer = window.setTimeout(() => {
+        if (!cancelled) setBootPhase("done");
+      }, 400);
+    };
+
+    const scheduleAfterPaint = () => {
+      if (bootStartRef.current === null) {
+        bootStartRef.current = performance.now();
+      }
+      const elapsed = performance.now() - bootStartRef.current;
+      const minHoldMs = 1250;
+      if (bootTabsLoaded && bootSettingsLoaded) {
+        fadeTimer = window.setTimeout(triggerFade, Math.max(0, minHoldMs - elapsed));
+      } else {
+        fadeTimer = window.setTimeout(triggerFade, Math.max(minHoldMs, 3000 - elapsed));
+      }
+    };
+
+    if (bootStartRef.current !== null) {
+      scheduleAfterPaint();
+    } else {
+      raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(scheduleAfterPaint);
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      if (raf1 !== undefined) window.cancelAnimationFrame(raf1);
+      if (raf2 !== undefined) window.cancelAnimationFrame(raf2);
+      if (fadeTimer !== undefined) window.clearTimeout(fadeTimer);
+      if (doneTimer !== undefined) window.clearTimeout(doneTimer);
+    };
+  }, [bootTabsLoaded, bootSettingsLoaded, bootPhase]);
+
   // Theme & Accent synchronization
   useEffect(() => {
     const root = document.documentElement;
@@ -702,6 +825,11 @@ export const App: React.FC = () => {
     root.style.setProperty("--accent-soft", `rgba(${tok.rgb}, 0.18)`);
     root.style.setProperty("--accent-secondary", tok.secondary);
     root.style.setProperty("--accent-secondary-rgb", tok.secondaryRgb);
+    root.style.setProperty(
+      "--accent-gradient",
+      tok.gradient ?? `linear-gradient(135deg, ${tok.hex}, ${tok.secondary})`,
+    );
+    root.dataset.accentMode = tok.gradient ? "multi" : "solid";
   }, [settings.theme, settings.accentPreset]);
 
   // Sync workspace network draft fields when settings update
@@ -1065,19 +1193,29 @@ export const App: React.FC = () => {
     };
 
     pushBounds();
+    // Drive continuous 60fps bounds updates during both opening AND closing transitions
+    // so WebContentsView smoothly compacts and expands in lockstep with sidebars.
+    let pumpActive = true;
+    const pumpStart = performance.now();
+    let pumpRaf = 0;
+    const pumpFrame = () => {
+      if (!pumpActive) return;
+      lastSentViewportKeyRef.current = "";
+      pushBounds();
+      if (performance.now() - pumpStart < 430) {
+        pumpRaf = requestAnimationFrame(pumpFrame);
+      }
+    };
+    pumpRaf = requestAnimationFrame(pumpFrame);
     const settleTimers = [
       window.setTimeout(() => {
         lastSentViewportKeyRef.current = "";
         pushBounds();
-      }, 90),
+      }, 360),
       window.setTimeout(() => {
         lastSentViewportKeyRef.current = "";
         pushBounds();
-      }, 220),
-      window.setTimeout(() => {
-        lastSentViewportKeyRef.current = "";
-        pushBounds();
-      }, 320),
+      }, 460),
     ];
     const obs = new ResizeObserver(pushBounds);
     if (viewportStageRef.current) obs.observe(viewportStageRef.current);
@@ -1088,6 +1226,8 @@ export const App: React.FC = () => {
     });
     window.addEventListener("resize", pushBounds);
     return () => {
+      pumpActive = false;
+      if (pumpRaf) cancelAnimationFrame(pumpRaf);
       if (rafId) cancelAnimationFrame(rafId);
       for (const timer of settleTimers) window.clearTimeout(timer);
       obs.disconnect();
@@ -1636,7 +1776,8 @@ export const App: React.FC = () => {
       return () => cancelAnimationFrame(raf);
     }
     setAiSidebarOpenAnim(false);
-    const timer = window.setTimeout(() => setAiSidebarMounted(false), 260);
+    // Wait past the 340ms CSS width/blur/transform close transition before unmounting
+    const timer = window.setTimeout(() => setAiSidebarMounted(false), 390);
     return () => window.clearTimeout(timer);
   }, [sidebarDesiredOpen]);
 
@@ -1681,8 +1822,40 @@ export const App: React.FC = () => {
   }, []);
 
   return (
+    <>
+    {bootPhase !== "done" && (
+      <div
+        className={`boot-splash ${initialBootTheme === "light" ? "light" : "dark"} ${bootPhase === "fading" ? "fading" : ""}`}
+        aria-hidden="true"
+        style={
+          {
+            "--boot-accent": ACCENT_TOKENS[initialBootAccent].hex,
+            "--boot-accent-rgb": ACCENT_TOKENS[initialBootAccent].rgb,
+            "--boot-accent-secondary-rgb": ACCENT_TOKENS[initialBootAccent].secondaryRgb,
+            "--boot-gradient":
+              ACCENT_TOKENS[initialBootAccent].gradient ??
+              `linear-gradient(135deg, ${ACCENT_TOKENS[initialBootAccent].hex}, ${ACCENT_TOKENS[initialBootAccent].secondary})`,
+          } as React.CSSProperties
+        }
+      >
+        <div className="boot-bg-layer boot-bg-base" />
+        <div className="boot-bg-layer boot-bg-mid" />
+        <div className="boot-bg-layer boot-bg-start" />
+        <div className="boot-gradient-flare">
+          <div className="boot-light boot-light-a" />
+          <div className="boot-light boot-light-b" />
+          <div className="boot-light boot-light-c" />
+        </div>
+        <div className="boot-splash-hero">
+          <div className="boot-vz-lockup">
+            <span className="boot-vz-letter boot-vz-v">V</span>
+            <span className="boot-vz-letter boot-vz-z">z</span>
+          </div>
+        </div>
+      </div>
+    )}
     <div
-      className={`app-shell ${focusMode ? "focus-mode" : ""} ${isTopTabs ? "top-tabs" : ""} ${isHtmlFullscreenActive ? "html-fullscreen" : ""}`}
+      className={`app-shell ${bootPhase === "playing" ? "boot-hidden" : "boot-reveal"} ${focusMode ? "focus-mode" : ""} ${isTopTabs ? "top-tabs" : ""} ${isHtmlFullscreenActive ? "html-fullscreen" : ""}`}
       data-incognito={isIncognito ? "true" : "false"}
     >
       {/* Chrome-inspired Unified Top Tab Strip + Draggable Window Header (when tabLayout === "top") */}
@@ -2088,6 +2261,10 @@ export const App: React.FC = () => {
         {/* Left Vertical Rail (always keeps Workspaces & Favorites on left; hides tabs when tabLayout === "top") */}
         {!isHtmlFullscreenActive && (
         <nav className={`left-rail ${sidebarCompact ? "compact" : ""}`}>
+          <div
+            key={sidebarCompact ? "rail-compact" : "rail-expanded"}
+            className={`left-rail-view ${sidebarCompact ? "compact" : "expanded"}`}
+          >
           {sidebarCompact ? (
             <>
               {isTopTabs && !isIncognito && (
@@ -2370,176 +2547,223 @@ export const App: React.FC = () => {
             </>
           ) : (
             <>
-              <div className="section-label">
-                <span>{isIncognito ? "Private Window" : "Workspaces"}</span>
-                {!isIncognito && (
-                  <button
-                    className="icon-btn"
-                    style={{ width: 20, height: 20 }}
-                    title="New Workspace"
-                    onClick={() =>
-                      setActiveDrawer((d) => (d === "new-workspace" ? null : "new-workspace"))
-                    }
-                  >
-                    <IconPlus size={12} />
-                  </button>
-                )}
-              </div>
-              <div className="workspace-list">
-                {workspaces.map((ws) => (
-                  <div
-                    key={ws.id}
-                    className={`ws-item-wrap ${ws.id === activeWorkspaceId ? "active" : ""}`}
-                  >
-                    <button
-                      className={`ws-item ${ws.id === activeWorkspaceId ? "active" : ""}`}
-                      onClick={() => void api.invoke("workspaces:select", { workspaceId: ws.id })}
-                      title={`${ws.name}${ws.isolatedSession !== false ? " • Isolated session container" : ""}`}
-                    >
-                      {ws.name.trim().toLowerCase() !== "general" && (
-                        <WorkspaceBadge
-                          name={ws.name}
-                          color={
-                            ws.id === "ws-general" && ws.accentHex === "#7c3aed"
-                              ? (ACCENT_TOKENS[settings.accentPreset]?.hex ?? ws.accentHex)
-                              : ws.accentHex
-                          }
-                          size={20}
-                        />
-                      )}
-                      <span className="ws-item-label" style={{ fontWeight: ws.id === activeWorkspaceId ? 600 : 500 }}>
-                        {ws.name}
-                      </span>
-                      {ws.id === "ws-general" && (
-                        <span className="ws-default-pill" title="Default workspace">
-                          <IconHome size={11} />
-                        </span>
-                      )}
-                    </button>
-                    {ws.isolatedSession !== false && ws.id === activeWorkspaceId && (
+              <div className="sb-spaces-bar">
+                <div className="sb-spaces-strip" role="tablist" aria-label="Spaces">
+                  {isIncognito ? (
+                    <span className="sb-space-tab active incognito">
+                      <IconIncognito size={12} />
+                      <span>Incognito</span>
                       <button
-                        className="ws-clear-btn"
-                        title="Clear cookies & data for this workspace"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (confirm(`Clear all cookies and session data for workspace "${ws.name}"?`)) {
-                            void api.invoke("workspaces:clear-data", { workspaceId: ws.id });
-                          }
-                        }}
-                      >
-                        Clear
-                      </button>
-                    )}
-                    {workspaces.length > 1 && ws.id !== "ws-general" && (
-                      <button
-                        className="ws-delete-btn"
-                        title={`Delete workspace "${ws.name}"`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const tabCount = tabCountsByWorkspace[ws.id] ?? 0;
-                          const msg = tabCount > 0
-                            ? `Delete workspace "${ws.name}"? This will close its ${tabCount} open tab${tabCount !== 1 ? "s" : ""} and clear all session data.`
-                            : `Delete workspace "${ws.name}"? Its session data will be cleared.`;
-                          if (confirm(msg)) {
-                            void api.invoke("workspaces:delete", { workspaceId: ws.id });
-                          }
-                        }}
+                        type="button"
+                        className="sb-space-exit"
+                        title="Close Incognito window and erase all session data"
+                        onClick={() => void api.invoke("incognito:close", {})}
                       >
                         <IconClose size={10} />
                       </button>
-                    )}
-                  </div>
-                ))}
-                <div className={`ws-item-wrap incognito ${isIncognito ? "active" : ""}`}>
-                  <button
-                    className={`ws-item ${isIncognito ? "active" : ""}`}
-                    onClick={() =>
-                      isIncognito
-                        ? void api.invoke("incognito:open", {})
-                        : void api.invoke("incognito:open", {})
-                    }
-                    title={
-                      isIncognito
-                        ? "Isolated Incognito window (nothing saved after exit)"
-                        : "Open Separate Incognito Window (Ctrl+Shift+N)"
-                    }
-                  >
-                    <span className="ws-incognito-badge">
-                      <IconIncognito size={13} />
                     </span>
-                    <span style={{ fontSize: 12.5, fontWeight: isIncognito ? 600 : 500, flex: 1, textAlign: "left" }}>
-                      {isIncognito ? "Incognito Window" : "New Incognito"}
-                    </span>
-                    {!isIncognito && (
-                      <span className="ws-shortcut-hint">Ctrl+Shift+N</span>
-                    )}
-                  </button>
-                  {isIncognito && (
-                    <button
-                      className="ws-clear-btn"
-                      title="Close Incognito window and erase all session data"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void api.invoke("incognito:close", {});
-                      }}
-                    >
-                      Exit
-                    </button>
+                  ) : (
+                    workspaces.map((ws) => {
+                      const isWsActive = ws.id === activeWorkspaceId;
+                      return (
+                        <div
+                          key={ws.id}
+                          className={`sb-space-chip ${isWsActive ? "active" : ""}`}
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={isWsActive}
+                            className={`sb-space-tab ${isWsActive ? "active" : ""}`}
+                            onClick={() => void api.invoke("workspaces:select", { workspaceId: ws.id })}
+                            title={`${ws.name}${ws.isolatedSession !== false ? " • Isolated session container" : ""}`}
+                          >
+                            <span
+                              className="sb-space-dot"
+                              style={
+                                ws.id !== "ws-general"
+                                  ? { background: ws.accentHex }
+                                  : undefined
+                              }
+                            />
+                            <span className="sb-space-name">{ws.name}</span>
+                          </button>
+                          {ws.isolatedSession !== false && isWsActive && (
+                            <button
+                              type="button"
+                              className="sb-space-action"
+                              title={`Clear cookies & data for "${ws.name}"`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (confirm(`Clear all cookies and session data for workspace "${ws.name}"?`)) {
+                                  void api.invoke("workspaces:clear-data", { workspaceId: ws.id });
+                                }
+                              }}
+                            >
+                              <IconClose size={9} />
+                            </button>
+                          )}
+                          {workspaces.length > 1 && ws.id !== "ws-general" && (
+                            <button
+                              type="button"
+                              className="sb-space-action"
+                              title={`Delete workspace "${ws.name}"`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const tabCount = tabCountsByWorkspace[ws.id] ?? 0;
+                                const msg = tabCount > 0
+                                  ? `Delete workspace "${ws.name}"? This will close its ${tabCount} open tab${tabCount !== 1 ? "s" : ""} and clear all session data.`
+                                  : `Delete workspace "${ws.name}"? Its session data will be cleared.`;
+                                if (confirm(msg)) {
+                                  void api.invoke("workspaces:delete", { workspaceId: ws.id });
+                                }
+                              }}
+                            >
+                              <IconClose size={9} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
+                <div className="sb-spaces-tools">
+                  {!isIncognito && (
+                    <button
+                      type="button"
+                      className="sb-top-icon-btn"
+                      title="New Space"
+                      onClick={() =>
+                        setActiveDrawer((d) => (d === "new-workspace" ? null : "new-workspace"))
+                      }
+                    >
+                      <IconPlus size={13} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="sb-top-icon-btn"
+                    title={
+                      isIncognito
+                        ? "Exit Incognito Window & Erase Session"
+                        : "New Incognito Window (Ctrl+Shift+N)"
+                    }
+                    onClick={() => {
+                      if (isIncognito) {
+                        void api.invoke("incognito:close", {});
+                      } else {
+                        void api.invoke("incognito:open", {});
+                      }
+                    }}
+                  >
+                    <IconIncognito size={13} />
+                  </button>
+                </div>
               </div>
-              <div className="ws-favorites-section">
-                <div className="section-label" style={{ marginTop: 4 }}>
-                  <span>Favorites</span>
+
+              <div className="sb-nav-list" role="navigation" aria-label="Browser Library">
+                <button
+                  type="button"
+                  className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://history") ? "active" : ""}`}
+                  onClick={() => navigateActive("vizzard://history")}
+                >
+                  <IconHistory size={15} />
+                  <span className="sb-nav-label">History</span>
+                </button>
+                <button
+                  type="button"
+                  className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://apps") ? "active" : ""}`}
+                  onClick={() => navigateActive("vizzard://apps")}
+                >
+                  <IconAppWindow size={15} />
+                  <span className="sb-nav-label">Installed Apps</span>
+                  {installedApps.length > 0 && (
+                    <span className="sb-nav-meta">{installedApps.length}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://external-apps") ? "active" : ""}`}
+                  onClick={() => navigateActive("vizzard://external-apps")}
+                >
+                  <IconPlug size={15} />
+                  <span className="sb-nav-label">External Apps</span>
+                  {mcpConnections.length > 0 && (
+                    <span className="sb-nav-meta">{mcpConnections.length}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://downloads") ? "active" : ""}`}
+                  onClick={() => navigateActive("vizzard://downloads")}
+                >
+                  <IconDownload size={15} />
+                  <span className="sb-nav-label">Downloads</span>
+                  {downloads.some((d) => d.state === "progressing") && (
+                    <span className="sb-nav-dot" aria-label="Active download" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://passwords") ? "active" : ""}`}
+                  onClick={() => navigateActive("vizzard://passwords")}
+                >
+                  <IconKey size={15} />
+                  <span className="sb-nav-label">Passwords</span>
+                </button>
+                <button
+                  type="button"
+                  className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://extensions") ? "active" : ""}`}
+                  onClick={() => navigateActive("vizzard://extensions")}
+                >
+                  <IconPuzzle size={15} />
+                  <span className="sb-nav-label">Extensions</span>
+                </button>
+              </div>
+
+              {favorites.length > 0 && (
+                <div className="sb-fav-row" title="Pinned Favorites">
+                  {favorites.slice(0, 8).map((fav) => {
+                    const isFavActive =
+                      Boolean(fav.pinnedTabId && fav.pinnedTabId === activeTabId) ||
+                      activeTab?.url === fav.url;
+                    return (
+                      <div
+                        key={fav.id}
+                        className={`sb-fav-icon ${isFavActive ? "active" : ""}`}
+                        title={`${fav.title}\n${fav.url}`}
+                        onClick={() => void api.invoke("favorites:open", { favoriteId: fav.id })}
+                      >
+                        <SiteLogo faviconUrl={fav.faviconUrl} pageUrl={fav.url} size={16} />
+                        <button
+                          type="button"
+                          className="ws-fav-remove"
+                          title="Unpin from Favorites"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void api.invoke("favorites:remove", { favoriteId: fav.id });
+                          }}
+                        >
+                          <IconClose size={8} />
+                        </button>
+                      </div>
+                    );
+                  })}
                   {activeTab && !activeTab.url.startsWith("vizzard://") && (
                     <button
-                      className="icon-btn"
-                      style={{ width: 20, height: 20 }}
-                      title="Pin active tab to Workspace Favorites"
+                      type="button"
+                      className="sb-fav-pin-btn"
+                      title="Pin active tab"
                       onClick={() => void api.invoke("favorites:pin-tab", { tabId: activeTab.id })}
                     >
                       <IconPlus size={12} />
                     </button>
                   )}
                 </div>
-                {favorites.length > 0 ? (
-                  <div className="ws-favorites-grid">
-                    {favorites.map((fav) => {
-                      const isFavActive =
-                        Boolean(fav.pinnedTabId && fav.pinnedTabId === activeTabId) ||
-                        activeTab?.url === fav.url;
-                      return (
-                        <div
-                          key={fav.id}
-                          className={`ws-fav-tile ${isFavActive ? "active" : ""}`}
-                          title={`${fav.title}\n${fav.url}`}
-                          onClick={() => void api.invoke("favorites:open", { favoriteId: fav.id })}
-                        >
-                          <SiteLogo faviconUrl={fav.faviconUrl} pageUrl={fav.url} size={18} />
-                          <span className="ws-fav-title">{fav.title}</span>
-                          <button
-                            className="ws-fav-remove"
-                            title="Unpin from Favorites"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void api.invoke("favorites:remove", { favoriteId: fav.id });
-                            }}
-                          >
-                            <IconClose size={9} />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="ws-fav-empty">
-                    Pin any site with + or right-click a tab
-                  </div>
-                )}
-              </div>
+              )}
               {settings.showBookmarksBar && (
                 <div className="ws-bookmarks-section">
-                  <div className="section-label">
+                  <div className="section-label sb-section-label">
                     <span>Bookmarks</span>
                     {activeTab && !activeTab.url.startsWith("vizzard://") && (
                       <button
@@ -2603,7 +2827,7 @@ export const App: React.FC = () => {
                 </div>
               )}
               <div className="ws-chats-section">
-                <div className="section-label" style={{ marginTop: 4 }}>
+                <div className="section-label sb-section-label">
                   <button
                     type="button"
                     className="chats-section-toggle"
@@ -2617,7 +2841,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    className="icon-btn"
+                    className="icon-btn sb-add-btn"
                     style={{ width: 20, height: 20 }}
                     title="New Companion Chat Window"
                     onClick={() =>
@@ -2675,11 +2899,11 @@ export const App: React.FC = () => {
 
               {!isTopTabs ? (
                 <>
-              <div className="section-label" style={{ marginTop: 4 }}>
-                <span>Tabs ({visibleWorkspaceTabs.length})</span>
+              <div className="section-label sb-section-label">
+                <span>Tabs</span>
                 <button
                   type="button"
-                  className="icon-btn"
+                  className="icon-btn sb-add-btn"
                   style={{ width: 20, height: 20 }}
                   title="New Tab (Ctrl+T)"
                   onClick={() =>
@@ -2820,7 +3044,7 @@ export const App: React.FC = () => {
                 })}
 
                 <button
-                  className="ws-item"
+                  className="ws-item sb-newtab-row"
                   onClick={() =>
                     void api.invoke("tabs:create", {
                       url: "vizzard://newtab",
@@ -2829,7 +3053,9 @@ export const App: React.FC = () => {
                     })
                   }
                 >
-                  <IconPlus size={14} />
+                  <span className="sb-newtab-icon">
+                    <IconPlus size={12} />
+                  </span>
                   <span>New Tab</span>
                 </button>
               </div>
@@ -2879,6 +3105,7 @@ export const App: React.FC = () => {
               </div>
             </>
           )}
+          </div>
         </nav>
         )}
 
@@ -5584,5 +5811,6 @@ export const App: React.FC = () => {
         );
       })()}
     </div>
+    </>
   );
 };

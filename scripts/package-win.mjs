@@ -61,6 +61,8 @@ async function main() {
       /^\/vite\.config\.m?ts$/,
       /^\/vitest\.config\.m?ts$/,
       /^\/tsconfig.*\.json$/,
+      /^\/node_modules\/\.vite($|\/)/,
+      /^\/node_modules\/\.vitest-cache($|\/)/,
     ],
   });
   console.log("Packaged output:", appPaths);

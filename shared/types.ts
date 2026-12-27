@@ -691,11 +691,15 @@ export const PROVIDER_MODEL_PRESETS: Record<AiProviderKind, readonly AiModelPres
     { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite" },
   ],
   "antigravity-cli": [
-    { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
-    { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite" },
-    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
-    { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
+    { id: "gemini-4-hydrogen", label: "Gemini Hydrogen (Auto Effort)" },
+    { id: "gemini-4-hydrogen-low", label: "Gemini Hydrogen (Low)" },
+    { id: "gemini-4-hydrogen-medium", label: "Gemini Hydrogen (Medium)" },
+    { id: "gemini-4-hydrogen-high", label: "Gemini Hydrogen (High)" },
+    { id: "gemini-4-hydrogen-xhigh", label: "Gemini Hydrogen (XHigh)" },
+    { id: "gemini-helium-low", label: "Gemini Helium (Low)" },
+    { id: "gemini-helium-medium", label: "Gemini Helium (Medium)" },
+    { id: "gemini-helium-high", label: "Gemini Helium (High)" },
+    { id: "gemini-helium-xhigh", label: "Gemini Helium (XHigh)" },
   ],
   "claude-acp": [
     { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5" },
@@ -957,7 +961,17 @@ export interface SpeechSynthesizeResult {
 
 export interface BrowserSettings {
   theme: "dark" | "light";
-  accentPreset: "violet" | "cobalt" | "emerald" | "indigo" | "amber" | "rose";
+  accentPreset:
+    | "violet"
+    | "cobalt"
+    | "emerald"
+    | "indigo"
+    | "amber"
+    | "rose"
+    | "aurora"
+    | "sunset"
+    | "ocean"
+    | "prism";
   searchEngine: "google" | "duckduckgo" | "bing";
   showBookmarksBar: boolean;
   adblockEnabled: boolean;

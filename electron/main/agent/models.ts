@@ -16,6 +16,41 @@ export const modelStreamSilenceMs = 10 * 60_000;
 
 let cachedLocalDispatcher: unknown | undefined;
 let dispatcherResolved = false;
+let cachedCloudDispatcher: unknown | undefined;
+let cloudDispatcherResolved = false;
+
+/**
+ * Shared HTTP keep-alive `undici.Agent` for cloud LLM APIs so consecutive turns reuse
+ * warm TLS connections instead of re-handshaking when default pools recycle.
+ */
+export function getCloudKeepAliveDispatcher(): unknown | undefined {
+  if (cloudDispatcherResolved) {
+    return cachedCloudDispatcher;
+  }
+  cloudDispatcherResolved = true;
+  try {
+    const req = typeof require === "function" ? require : undefined;
+    const undici = req?.("undici") as
+      | {
+          Agent?: new (opts: {
+            keepAliveTimeout: number;
+            keepAliveMaxTimeout: number;
+            connections: number;
+          }) => unknown;
+        }
+      | undefined;
+    if (undici?.Agent) {
+      cachedCloudDispatcher = new undici.Agent({
+        keepAliveTimeout: 30_000,
+        keepAliveMaxTimeout: 60_000,
+        connections: 16,
+      });
+    }
+  } catch {
+    // Undici not explicitly installed; rely on Node global fetch pooling
+  }
+  return cachedCloudDispatcher;
+}
 
 /**
  * Builds an undici HTTP dispatcher configured with `headersTimeout` and `bodyTimeout`
@@ -573,6 +608,134 @@ function buildAnthropicThinkingConfig(spec: CatalogModelSpec, effort: AiProvider
   return { type: "enabled", budget_tokens: budgetTokens };
 }
 
+/**
+ * Attaches an Anthropic `cache_control` breakpoint to the final tool definition so the
+ * tool schema prefix is cached independently of `system` and `messages`.
+ */
+export function attachAnthropicToolsCacheControl<T extends Record<string, unknown>>(
+  tools: readonly T[],
+  cacheRetention: "short" | "long" = "short",
+): T[] {
+  if (tools.length === 0) return [];
+  const breakpoint = {
+    type: "ephemeral",
+    ...(cacheRetention === "long" ? { ttl: "1h" } : {}),
+  };
+  return tools.map((tool, index) =>
+    index === tools.length - 1 ? { ...tool, cache_control: breakpoint } : { ...tool },
+  );
+}
+
+/**
+ * Enforces Anthropic's hard 4-breakpoint maximum across `tools`, `system`, and `messages`.
+ * Trims rolling message breakpoints first so `tools` and `system[0]` stay cached.
+ */
+export function enforceAnthropicCacheBreakpointLimit<
+  T extends {
+    tools?: Array<Record<string, unknown>>;
+    system?: Array<{ cache_control?: unknown } & Record<string, unknown>>;
+    messages?: Array<{ content?: unknown } & Record<string, unknown>>;
+  },
+>(body: T, maxBreakpoints = 4): T {
+  const countBreakpoints = (): number => {
+    let total = 0;
+    for (const tool of body.tools ?? []) if (tool.cache_control) total += 1;
+    for (const block of body.system ?? []) if (block.cache_control) total += 1;
+    for (const msg of body.messages ?? []) {
+      if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (part && typeof part === "object" && (part as Record<string, unknown>).cache_control) {
+            total += 1;
+          }
+        }
+      }
+    }
+    return total;
+  };
+
+  let total = countBreakpoints();
+  if (total <= maxBreakpoints) return body;
+
+  // First drop `short` rolling breakpoints from messages (oldest first).
+  for (const pass of ["short", "any"] as const) {
+    for (const msg of body.messages ?? []) {
+      if (total <= maxBreakpoints) return body;
+      if (!Array.isArray(msg.content)) continue;
+      for (const part of msg.content) {
+        if (total <= maxBreakpoints) return body;
+        if (!part || typeof part !== "object") continue;
+        const rec = part as Record<string, unknown>;
+        const cc = rec.cache_control as { ttl?: string } | undefined;
+        if (!cc) continue;
+        if (pass === "short" && cc.ttl) continue;
+        delete rec.cache_control;
+        total -= 1;
+      }
+    }
+  }
+
+  // Last resort: drop secondary system blocks (never drop system[0] or tools[last] unless still > max).
+  for (let i = (body.system?.length ?? 0) - 1; i >= 1 && total > maxBreakpoints; i -= 1) {
+    if (body.system?.[i]?.cache_control) {
+      delete body.system[i]!.cache_control;
+      total -= 1;
+    }
+  }
+  return body;
+}
+
+/**
+ * Appends volatile per-step context (`systemDynamicSuffix`) to the tail user turn rather than
+ * concatenating it into `system`, keeping the entire system + tools + history prefix byte-stable
+ * for OpenAI/OpenRouter/Ollama/vLLM KV prefix caching.
+ */
+export function appendDynamicSuffixToOpenAIMessages(
+  messages: Array<Record<string, unknown>>,
+  suffix?: string,
+): Array<Record<string, unknown>> {
+  const clean = suffix?.trim();
+  if (!clean) return messages;
+  const out = [...messages];
+  const last = out.at(-1);
+  if (last && last.role === "user") {
+    if (typeof last.content === "string") {
+      out[out.length - 1] = { ...last, content: `${last.content}\n\n${clean}` };
+    } else if (Array.isArray(last.content)) {
+      out[out.length - 1] = {
+        ...last,
+        content: [...last.content, { type: "text", text: clean }],
+      };
+    } else {
+      out.push({ role: "user", content: clean });
+    }
+  } else {
+    out.push({ role: "user", content: clean });
+  }
+  return out;
+}
+
+/**
+ * Appends volatile per-step context (`systemDynamicSuffix`) onto the final Gemini `user`
+ * content entry so `systemInstruction` stays strictly byte-identical for implicit KV caching.
+ */
+export function appendDynamicSuffixToGeminiContents<
+  T extends { role: string; parts: unknown[] },
+>(contents: T[], suffix?: string): Array<{ role: string; parts: unknown[] }> {
+  const clean = suffix?.trim();
+  if (!clean) return contents;
+  const out: Array<{ role: string; parts: unknown[] }> = [...contents];
+  const last = out.at(-1);
+  if (last && last.role === "user") {
+    out[out.length - 1] = {
+      ...last,
+      parts: [...last.parts, { text: clean }],
+    };
+  } else {
+    out.push({ role: "user", parts: [{ text: clean }] });
+  }
+  return out;
+}
+
 function buildAnthropicSystemBlocks(
   systemText: string,
   ownerContextText?: string,
@@ -720,7 +883,7 @@ export async function* streamAnthropicTurn(opts: {
     })),
     messages: anthropicMessages,
   };
-  const requestBody = opts.stableCache
+  const stagedBody = (opts.stableCache
     ? applyStableRequestCache(
         baseBody as {
           system: Array<{ type: string; text: string; cache_control?: unknown }>;
@@ -732,10 +895,20 @@ export async function* streamAnthropicTurn(opts: {
         retention,
         Boolean(opts.moveOwnerFirst),
       )
-    : baseBody;
+    : baseBody) as {
+    tools?: Array<Record<string, unknown>>;
+    system?: Array<{ cache_control?: unknown } & Record<string, unknown>>;
+    messages?: Array<{ content?: unknown } & Record<string, unknown>>;
+    [k: string]: unknown;
+  };
+  if (Array.isArray(stagedBody.tools) && stagedBody.tools.length > 0) {
+    stagedBody.tools = attachAnthropicToolsCacheControl(stagedBody.tools, retention);
+  }
+  const requestBody = enforceAnthropicCacheBreakpointLimit(stagedBody, 4);
 
   try {
     watchdog.arm(false);
+    const cloudDispatcher = getCloudKeepAliveDispatcher();
     const res = await fetchImpl(endpoint, {
       method: "POST",
       redirect: "error",
@@ -746,7 +919,8 @@ export async function* streamAnthropicTurn(opts: {
       },
       body: JSON.stringify(requestBody),
       signal: watchdog.signal,
-    }).catch((err: unknown) => {
+      ...(cloudDispatcher ? { dispatcher: cloudDispatcher } : {}),
+    } as RequestInit).catch((err: unknown) => {
       transportCause = extractTransportCause(err);
       throw err;
     });
@@ -896,7 +1070,7 @@ export async function* streamOpenAiChatTurn(opts: {
   const isLocal = opts.ai.provider === "ollama" || opts.ai.provider === "compatible";
   const watchdog = createStreamWatchdog(isLocal, opts.signal, opts.timeouts);
   const endpoint = `${(opts.ai.baseUrl || opts.spec.baseUrl || "https://api.openai.com/v1").replace(/\/$/, "")}/chat/completions`;
-  const combinedSystem = [opts.systemText, opts.ownerContextText, opts.systemDynamicSuffix]
+  const combinedSystem = [opts.systemText, opts.ownerContextText]
     .filter(Boolean)
     .join("\n");
 
@@ -906,7 +1080,9 @@ export async function* streamOpenAiChatTurn(opts: {
     opts.spec.compat?.supportsDeveloperRole !== false
       ? "developer"
       : "system";
-  const oaiMessages: unknown[] = [{ role: systemRole, content: combinedSystem }];
+  const oaiMessages: Array<Record<string, unknown>> = combinedSystem
+    ? [{ role: systemRole, content: combinedSystem }]
+    : [];
 
   const portableTurns = portableToolCallIds(opts.turns, opts.spec.id);
   for (const t of portableTurns) {
@@ -986,20 +1162,21 @@ export async function* streamOpenAiChatTurn(opts: {
     ...(opts.promptCacheKey && opts.ai.provider === "openai"
       ? { prompt_cache_key: opts.promptCacheKey }
       : {}),
-    messages: oaiMessages,
+    messages: appendDynamicSuffixToOpenAIMessages(oaiMessages, opts.systemDynamicSuffix),
     tools: opts.tools.map((d) => ({
       type: "function",
       function: {
         name: d.name,
         description: d.description,
         parameters: d.parameters,
-        ...(opts.spec.compat?.supportsStrictMode === false ? {} : {}),
       },
     })),
   };
 
   const localTimeoutMs = opts.timeouts?.localSilenceMs ?? localModelSilenceMs;
-  const localDispatcher = isLocal ? getLocalEndpointDispatcher(localTimeoutMs) : undefined;
+  const dispatcher = isLocal
+    ? getLocalEndpointDispatcher(localTimeoutMs)
+    : getCloudKeepAliveDispatcher();
   let transportCause: string | undefined;
   let responseStatus: number | undefined;
   let phase: "request" | "response" | "stream" = "request";
@@ -1015,7 +1192,7 @@ export async function* streamOpenAiChatTurn(opts: {
       },
       body: JSON.stringify(body),
       signal: watchdog.signal,
-      ...(localDispatcher ? { dispatcher: localDispatcher } : {}),
+      ...(dispatcher ? { dispatcher } : {}),
     } as RequestInit).catch((err: unknown) => {
       transportCause = extractTransportCause(err);
       throw err;
@@ -1199,11 +1376,14 @@ export async function* streamGeminiTurn(opts: {
   const baseOrigin = (opts.ai.baseUrl || opts.spec.baseUrl || "https://generativelanguage.googleapis.com").replace(/\/$/, "");
   const endpoint = `${baseOrigin}/v1beta/models/${encodeURIComponent(opts.spec.id)}:streamGenerateContent?alt=sse`;
   const combinedSystem =
-    [opts.systemText, opts.ownerContextText, opts.systemDynamicSuffix]
+    [opts.systemText, opts.ownerContextText]
       .filter(Boolean)
       .join("\n")
       .trim() || "Follow instructions and use declared tools accurately.";
-  const contents = buildGeminiContents(portableToolCallIds(opts.turns, opts.spec.id));
+  const contents = appendDynamicSuffixToGeminiContents(
+    buildGeminiContents(portableToolCallIds(opts.turns, opts.spec.id)),
+    opts.systemDynamicSuffix,
+  );
   const secrets = opts.ai.apiKey ? [opts.ai.apiKey, encodeURIComponent(opts.ai.apiKey)] : [];
   let phase: "request" | "response" | "stream" = "request";
   let responseStatus: number | undefined;
@@ -1247,6 +1427,7 @@ export async function* streamGeminiTurn(opts: {
     };
   };
 
+  const geminiDispatcher = getCloudKeepAliveDispatcher();
   const sendGeminiRequest = async (includeThinking: boolean) =>
     fetchImpl(endpoint, {
       method: "POST",
@@ -1257,7 +1438,8 @@ export async function* streamGeminiTurn(opts: {
       },
       body: JSON.stringify(buildPayload(includeThinking)),
       signal: watchdog.signal,
-    }).catch((err: unknown) => {
+      ...(geminiDispatcher ? { dispatcher: geminiDispatcher } : {}),
+    } as RequestInit).catch((err: unknown) => {
       transportCause = extractTransportCause(err);
       throw err;
     });
@@ -1543,6 +1725,7 @@ export async function* streamOpenAiResponsesTurn(opts: {
 
   try {
     watchdog.arm(false);
+    const responsesDispatcher = getCloudKeepAliveDispatcher();
     const res = await fetchImpl(endpoint, {
       method: "POST",
       redirect: "error",
@@ -1567,7 +1750,8 @@ export async function* streamOpenAiResponsesTurn(opts: {
         })),
       }),
       signal: watchdog.signal,
-    }).catch((err: unknown) => {
+      ...(responsesDispatcher ? { dispatcher: responsesDispatcher } : {}),
+    } as RequestInit).catch((err: unknown) => {
       transportCause = extractTransportCause(err);
       throw err;
     });
@@ -1727,7 +1911,7 @@ export async function* streamProviderTurn(opts: {
     return;
   }
   if (opts.spec.api === "claude-acp" || opts.spec.api === "cli-agent") {
-    const serializedTurns = opts.turns.map((t) => {
+    const serializedEntries = opts.turns.map((t) => {
       const parts: string[] = [];
       const header = t.role.toUpperCase();
       if (t.text.trim()) {
@@ -1736,7 +1920,9 @@ export async function* streamProviderTurn(opts: {
         parts.push(`${header}:`);
       }
       if (t.screenshotBase64) {
-        parts.push("[Screenshot image attached in Vizzard session]");
+        parts.push(
+          "[Screenshot captured in Vizzard, but headless CLI mode is text-only and cannot view image pixels. Rely on tab_read, tab_find_by_text, tab_scroll_until, tab_scroll, or tab_run (frozen page.* RPCs, never bare document/window) instead of calling tab_screenshot.]",
+        );
       }
       if (t.toolCalls?.length) {
         for (const tc of t.toolCalls) {
@@ -1752,7 +1938,7 @@ export async function* streamProviderTurn(opts: {
           );
         }
       }
-      return parts.join("\n");
+      return { role: t.role, text: parts.join("\n") };
     });
 
     const promptText = [
@@ -1760,11 +1946,12 @@ export async function* streamProviderTurn(opts: {
       opts.ownerContextText,
       opts.systemDynamicSuffix,
       formatVizzardCliToolsSection(opts.tools),
-      ...serializedTurns,
+      ...serializedEntries.map((e) => e.text),
       "ASSISTANT:",
     ]
       .filter(Boolean)
       .join("\n\n");
+    const systemSignature = [opts.systemText, opts.ownerContextText || ""].join("\n---\n");
     yield* new ClaudeAcpHost().streamPrompt({
       agentProvider: opts.ai.provider,
       executablePath: opts.ai.cliExecutablePath || opts.ai.claudeExecutablePath,
@@ -1775,6 +1962,16 @@ export async function* streamProviderTurn(opts: {
       tools: opts.tools,
       streamEvents: true,
       signal: opts.signal,
+      ...(opts.promptCacheKey
+        ? {
+            persistent: {
+              sessionKey: opts.promptCacheKey,
+              systemSignature,
+              dynamicSuffix: opts.systemDynamicSuffix,
+              serializedTurns: serializedEntries,
+            },
+          }
+        : {}),
     });
     return;
   }

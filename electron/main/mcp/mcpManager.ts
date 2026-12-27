@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -15,8 +16,15 @@ import { extractOAuthUrlsFromStdioOutput } from "./systemBrowserOAuth";
 const MAX_TOOLS_PER_CONNECTION = 1_000;
 const MAX_SCHEMA_CHARS = 256_000;
 const MAX_ARGUMENT_BYTES = 256_000;
-const TOOL_TIMEOUT_MS = 45_000;
+const CONNECT_TIMEOUT_MS = 20_000;
+const STDIO_CONNECT_TIMEOUT_MS = 25_000;
+const STDIO_AUTH_STALL_MS = 10_000;
+const TOOL_TIMEOUT_MS = 35_000;
 const TOKEN_REFRESH_SKEW_MS = 60_000;
+const STDIO_FATAL_STDERR_RE =
+  /oauth keys file not found|invalid oauth keys file|error loading credentials|enoent.*(?:gcp-oauth|credentials|token)|invalid_grant|unauthorized_client/i;
+const STDIO_AUTH_STALL_RE =
+  /accounts\.google\.com|oauth|authorize this app|please visit this url|credentials|token\.json|enoent/i;
 
 export interface McpConnectionSummary {
   id: string;
@@ -168,6 +176,7 @@ interface RuntimeConnection {
   secrets: string[];
   busy: Promise<void>;
   transportKind: "streamable-http" | "sse" | "stdio";
+  stdioPid?: number;
   oauth?: PersistedOAuthState;
   getStderrTail?: () => string;
 }
@@ -186,6 +195,15 @@ function isUnauthorizedMcpError(error: unknown): boolean {
   if (code === 401) return true;
   const msg = error instanceof Error ? error.message : String(error ?? "");
   return /\b401\b|unauthorized|invalid_token|token expired/i.test(msg);
+}
+
+function isSessionClosedMcpError(error: unknown): boolean {
+  const code = Number((error as { code?: unknown })?.code);
+  if (code === 404) return true;
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /session not found|unknown session|invalid session|session expired|not connected|transport is closed|connection closed|mcp-session-id/i.test(
+    msg,
+  );
 }
 
 function sanitizedError(error: unknown, secrets: string[] = []): string {
@@ -296,7 +314,27 @@ export class McpManager implements McpIntegrationPort {
     this.onOAuthCallbackCompleted = options.onOAuthCallbackCompleted;
     this.fetchFn =
       options.fetchFn ??
-      ((input, init) => safeRemoteFetch(input, { ...init, redirect: "error" }));
+      ((input, init) => {
+        const reqUrl = input instanceof Request ? input.url : String(input);
+        const baseOrigin = (() => {
+          try {
+            return new URL(reqUrl).origin;
+          } catch {
+            return "";
+          }
+        })();
+        return safeRemoteFetch(input, { ...init, redirect: "manual" }).then(async (res) => {
+          if (res.status >= 300 && res.status < 400) {
+            const loc = res.headers.get("location");
+            if (!loc || !baseOrigin) return res;
+            const next = new URL(loc, reqUrl);
+            if (next.origin !== baseOrigin) {
+              throw new Error("The MCP endpoint redirected to a different origin; configure its final HTTPS URL directly.");
+            }
+          }
+          return res;
+        });
+      });
     this.oauthFetchFn = options.oauthFetchFn ?? options.fetchFn ?? safeRemoteFetch;
     this.onStateChanged = options.onStateChanged;
   }
@@ -364,7 +402,13 @@ export class McpManager implements McpIntegrationPort {
       endpoint: connection.endpoint,
       transport: connection.endpoint.startsWith("stdio://") ? "stdio" : "http",
       authType: connection.authType,
-      status: this.runtime.has(connection.id) ? "connected" : this.connectionErrors.has(connection.id) ? "error" : "saved",
+      status: this.runtime.has(connection.id)
+        ? "connected"
+        : this.connecting.has(connection.id) || this.refreshing.has(connection.id)
+          ? "connecting"
+          : this.connectionErrors.has(connection.id)
+            ? "error"
+            : "saved",
       toolCount: this.runtime.get(connection.id)?.tools.length ?? 0,
       ...(this.connectionErrors.has(connection.id) ? { error: this.connectionErrors.get(connection.id) } : {}),
     }));
@@ -384,17 +428,46 @@ export class McpManager implements McpIntegrationPort {
     return rt.tools.map((tool) => ({ ...tool, inputSchema: structuredClone(tool.inputSchema) }));
   }
 
-  async listTools(serverSlug: string, forceRefresh = false): Promise<McpToolSummary[]> {
+  private raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      return Promise.reject(
+        signal.reason instanceof Error ? signal.reason : new Error("MCP operation was cancelled."),
+      );
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason instanceof Error ? signal.reason : new Error("MCP operation was cancelled."));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  async listTools(
+    serverSlug: string,
+    forceRefresh = false,
+    signal?: AbortSignal,
+  ): Promise<McpToolSummary[]> {
     const connection = this.findSaved(serverSlug);
-    const runtime = await this.ensureFreshRuntime(connection);
+    const runtime = await this.raceWithAbort(this.ensureFreshRuntime(connection), signal);
     if (forceRefresh || runtime.toolsDirty) {
-      return await this.fetchAndCacheTools(connection.id, runtime);
+      return await this.raceWithAbort(this.fetchAndCacheTools(connection.id, runtime), signal);
     }
     return runtime.tools.map((tool) => ({ ...tool, inputSchema: structuredClone(tool.inputSchema) }));
   }
 
-  async refreshTools(serverSlug: string): Promise<McpToolSummary[]> {
-    const tools = await this.listTools(serverSlug, true);
+  async refreshTools(serverSlug: string, signal?: AbortSignal): Promise<McpToolSummary[]> {
+    const tools = await this.listTools(serverSlug, true, signal);
     this.emitStateChanged();
     return tools;
   }
@@ -420,9 +493,33 @@ export class McpManager implements McpIntegrationPort {
       throw new Error("Give this MCP connection a name between 1 and 80 characters.");
     }
     const transportKind: "http" | "stdio" = input.transport === "stdio" ? "stdio" : "http";
-    const id = input.id || crypto.randomUUID();
+    const normalizedInputEndpoint =
+      transportKind === "http" && input.endpoint?.trim()
+        ? (() => {
+            try {
+              return validateMcpEndpoint(input.endpoint!);
+            } catch {
+              return "";
+            }
+          })()
+        : "";
+    const existingList = this.savedConnections();
+    const matchedDuplicate =
+      !input.id
+        ? existingList.find((item) => {
+            if (item.name.trim().toLowerCase() !== name.toLowerCase()) return false;
+            if (transportKind === "http" && normalizedInputEndpoint) {
+              return item.endpoint === normalizedInputEndpoint;
+            }
+            if (transportKind === "stdio") {
+              return item.endpoint.startsWith("stdio://");
+            }
+            return false;
+          })
+        : undefined;
+    const id = input.id || matchedDuplicate?.id || crypto.randomUUID();
     if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("The MCP connection identifier is invalid.");
-    const existing = this.savedConnections().find((item) => item.id === id);
+    const existing = existingList.find((item) => item.id === id);
     if (existing) await this.closeRuntime(existing.id);
 
     let endpoint: string;
@@ -549,23 +646,19 @@ export class McpManager implements McpIntegrationPort {
             }, TOOL_TIMEOUT_MS);
             timeoutId.unref();
 
-            // Fail fast (15s) if a stdio server prints an interactive OAuth/credentials prompt and stalls.
+            // Fail fast (10s) if a stdio server prints an interactive OAuth/credentials prompt and stalls.
             if (activeRuntime.transportKind === "stdio") {
               authStallId = setTimeout(() => {
                 if (settled) return;
                 const tail = activeRuntime.getStderrTail?.() ?? "";
-                if (
-                  /accounts\.google\.com|oauth|authorize this app|credentials|token\.json|enoent/i.test(
-                    tail,
-                  )
-                ) {
+                if (STDIO_AUTH_STALL_RE.test(tail)) {
                   const err = new Error(
                     `Local MCP tool "${toolName}" stalled waiting for OAuth/credentials (${sanitizedError(tail, activeRuntime.secrets).slice(0, 280)}). Re-check your credentials JSON in External Apps.`,
                   );
                   callAbort.abort(err);
                   reject(err);
                 }
-              }, 15_000);
+              }, STDIO_AUTH_STALL_MS);
               authStallId.unref();
             }
           });
@@ -619,19 +712,24 @@ export class McpManager implements McpIntegrationPort {
     try {
       return await invokeOnce(runtime);
     } catch (error) {
-      if (connection.authType === "oauth" && isUnauthorizedMcpError(error)) {
+      const unauthorizedOAuth = connection.authType === "oauth" && isUnauthorizedMcpError(error);
+      const staleSession = !unauthorizedOAuth && isSessionClosedMcpError(error);
+      if (unauthorizedOAuth || staleSession) {
         try {
+          if (staleSession) await this.closeRuntime(connection.id);
           const latest = this.findSaved(connection.id);
-          runtime = await this.ensureFreshRuntime(latest, true);
+          runtime = await this.ensureFreshRuntime(latest, unauthorizedOAuth);
           return await invokeOnce(runtime);
         } catch (retryError) {
           const retryMsg = sanitizedError(retryError, runtime.secrets);
           this.connectionErrors.set(connection.id, retryMsg);
+          this.emitStateChanged();
           throw new Error(`MCP service "${connection.name}" failed: ${retryMsg}`);
         }
       }
       const message = sanitizedError(error, runtime.secrets);
       this.connectionErrors.set(connection.id, message);
+      this.emitStateChanged();
       throw new Error(`MCP service "${connection.name}" failed: ${message}`);
     }
   }
@@ -706,18 +804,20 @@ export class McpManager implements McpIntegrationPort {
     if (existing) return existing;
     const promise = this.openRuntime(connection, candidate, forceOAuthRefresh);
     this.connecting.set(connection.id, promise);
+    this.emitStateChanged();
     try {
       return await promise;
     } finally {
       if (this.connecting.get(connection.id) === promise) this.connecting.delete(connection.id);
+      this.emitStateChanged();
     }
   }
 
-  private async fetchAllTools(client: Client): Promise<McpToolSummary[]> {
+  private async fetchAllTools(client: Client, timeoutMs = TOOL_TIMEOUT_MS): Promise<McpToolSummary[]> {
     const tools: McpToolSummary[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < 20; page += 1) {
-      const response = await client.listTools(cursor ? { cursor } : {}, { timeout: TOOL_TIMEOUT_MS });
+      const response = await client.listTools(cursor ? { cursor } : {}, { timeout: timeoutMs });
       for (const tool of response.tools) {
         const normalized = normalizeTool(tool);
         if (normalized) tools.push(normalized);
@@ -757,30 +857,67 @@ export class McpManager implements McpIntegrationPort {
         maxBufferSize: 10 * 1024 * 1024,
       });
       let stderrTail = "";
+      let fatalStderrTimer: NodeJS.Timeout | undefined;
+      let rejectEarly: ((err: Error) => void) | undefined;
+      const earlyFailure = new Promise<never>((_resolve, reject) => {
+        rejectEarly = reject;
+      });
+      earlyFailure.catch(() => {});
       const launchedStdioOAuthUrls = new Set<string>();
-      transport.stderr?.on("data", (chunk: Buffer | string) => {
-        const text = chunk.toString();
-        stderrTail = `${stderrTail}${text}`.slice(-1_500);
+      const inspectStdioText = (text: string) => {
         for (const oauthUrl of extractOAuthUrlsFromStdioOutput(text)) {
           if (!launchedStdioOAuthUrls.has(oauthUrl)) {
             launchedStdioOAuthUrls.add(oauthUrl);
             void this.openAuthorizationUrl(oauthUrl).catch(() => {});
           }
         }
+        if (STDIO_FATAL_STDERR_RE.test(stderrTail) && !fatalStderrTimer) {
+          fatalStderrTimer = setTimeout(() => {
+            rejectEarly?.(new Error(sanitizedError(stderrTail.trim(), secrets).slice(0, 320)));
+          }, 250);
+          fatalStderrTimer.unref();
+        }
+      };
+      transport.stderr?.on("data", (chunk: Buffer | string) => {
+        const text = chunk.toString();
+        stderrTail = `${stderrTail}${text}`.slice(-1_500);
+        inspectStdioText(text);
       });
-      const client = new Client({ name: "Vizzard", version: "1.4.7" });
+      const authStallTimer = setTimeout(() => {
+        if (STDIO_AUTH_STALL_RE.test(stderrTail)) {
+          rejectEarly?.(
+            new Error(
+              `Local MCP server stalled waiting for OAuth/credentials (${sanitizedError(stderrTail.trim(), secrets).slice(0, 280)}). Check your credentials JSON in External Apps.`,
+            ),
+          );
+        }
+      }, STDIO_AUTH_STALL_MS);
+      authStallTimer.unref();
+      const client = new Client({ name: "Vizzard", version: "1.5.8" });
       try {
-        await client.connect(transport, { timeout: TOOL_TIMEOUT_MS });
+        await Promise.race([
+          client.connect(transport, { timeout: STDIO_CONNECT_TIMEOUT_MS }),
+          earlyFailure,
+        ]);
       } catch (error) {
+        if (fatalStderrTimer) clearTimeout(fatalStderrTimer);
+        clearTimeout(authStallTimer);
+        const pid = transport.pid ?? undefined;
         await client.close().catch(() => {});
+        this.killStdioTree(pid);
         const base = sanitizedError(error, secrets);
         const tail = stderrTail.trim() ? ` (${sanitizedError(stderrTail.trim(), secrets).slice(0, 300)})` : "";
-        const msg = `${base}${tail}`;
+        const msg = tail && !base.includes(stderrTail.trim().slice(0, 40)) ? `${base}${tail}` : base;
         this.connectionErrors.set(connection.id, msg);
         throw new Error(`Could not start local MCP command: ${msg}`);
       }
       try {
-        const tools = await this.fetchAllTools(client);
+        const tools = await Promise.race([
+          this.fetchAllTools(client, STDIO_CONNECT_TIMEOUT_MS),
+          earlyFailure,
+        ]);
+        if (fatalStderrTimer) clearTimeout(fatalStderrTimer);
+        clearTimeout(authStallTimer);
         const runtime: RuntimeConnection = {
           client,
           tools,
@@ -788,6 +925,7 @@ export class McpManager implements McpIntegrationPort {
           secrets,
           busy: Promise.resolve(),
           transportKind: "stdio",
+          stdioPid: transport.pid ?? undefined,
           getStderrTail: () => stderrTail,
         };
         try {
@@ -800,13 +938,18 @@ export class McpManager implements McpIntegrationPort {
         client.onclose = () => {
           if (this.runtime.get(connection.id) === runtime) {
             this.runtime.delete(connection.id);
+            this.emitStateChanged();
           }
         };
         this.runtime.set(connection.id, runtime);
         this.connectionErrors.delete(connection.id);
         return runtime;
       } catch (error) {
+        if (fatalStderrTimer) clearTimeout(fatalStderrTimer);
+        clearTimeout(authStallTimer);
+        const pid = transport.pid ?? undefined;
         await client.close().catch(() => {});
+        this.killStdioTree(pid);
         const safe = sanitizedError(error, secrets);
         this.connectionErrors.set(connection.id, safe);
         throw new Error(`Could not read tools from local MCP command: ${safe}`);
@@ -836,7 +979,7 @@ export class McpManager implements McpIntegrationPort {
     const headers: Record<string, string> = authorization ? { Authorization: authorization } : {};
     const fetchFn = this.fetchFn as unknown as typeof fetch;
     const endpoint = new URL(connection.endpoint);
-    let client = new Client({ name: "Vizzard", version: "1.4.7" });
+    let client = new Client({ name: "Vizzard", version: "1.5.8" });
     let transportKind: RuntimeConnection["transportKind"] = "streamable-http";
     try {
       await client.connect(
@@ -844,38 +987,47 @@ export class McpManager implements McpIntegrationPort {
           requestInit: { headers },
           fetch: fetchFn,
         }),
-        { timeout: TOOL_TIMEOUT_MS },
+        { timeout: CONNECT_TIMEOUT_MS },
       );
     } catch (error) {
+      await client.close().catch(() => {});
+      if (connection.authType === "oauth" && !forceOAuthRefresh && isUnauthorizedMcpError(error)) {
+        return await this.openRuntime(connection, candidate, true);
+      }
       const status = Number(Object(error).code);
       if (status < 400 || status >= 500 || status === 401 || status === 403) {
-        await client.close().catch(() => {});
-        this.connectionErrors.set(connection.id, sanitizedError(error, [secret]));
-        throw new Error(`Could not connect to MCP service: ${sanitizedError(error, [secret])}`);
+        const safe = sanitizedError(error, [secret]);
+        this.connectionErrors.set(connection.id, safe);
+        throw new Error(`Could not connect to MCP service: ${safe}`);
       }
-      await client.close().catch(() => {});
-      client = new Client({ name: "Vizzard", version: "1.4.7" });
+      client = new Client({ name: "Vizzard", version: "1.5.8" });
       try {
         await client.connect(
           new SSEClientTransport(endpoint, {
             requestInit: { headers },
             fetch: fetchFn,
           }),
-          { timeout: TOOL_TIMEOUT_MS },
+          { timeout: CONNECT_TIMEOUT_MS },
         );
         transportKind = "sse";
         client.onerror = (cause) => {
-          if (cause instanceof SseError) this.connectionErrors.set(connection.id, "The legacy MCP SSE connection closed.");
+          if (cause instanceof SseError) {
+            this.connectionErrors.set(connection.id, "The legacy MCP SSE connection closed.");
+            this.emitStateChanged();
+          }
         };
       } catch (fallbackError) {
         await client.close().catch(() => {});
+        if (connection.authType === "oauth" && !forceOAuthRefresh && isUnauthorizedMcpError(fallbackError)) {
+          return await this.openRuntime(connection, candidate, true);
+        }
         const safe = sanitizedError(fallbackError, [secret]);
         this.connectionErrors.set(connection.id, safe);
         throw new Error(`Could not connect to MCP service: ${safe}`);
       }
     }
     try {
-      const tools = await this.fetchAllTools(client);
+      const tools = await this.fetchAllTools(client, CONNECT_TIMEOUT_MS);
       const secrets = [secret];
       if (oauth?.tokens?.access_token) secrets.push(oauth.tokens.access_token);
       if (oauth?.tokens?.refresh_token) secrets.push(oauth.tokens.refresh_token);
@@ -895,31 +1047,68 @@ export class McpManager implements McpIntegrationPort {
       } catch {
         // Ignore if client transport does not support notification handler registration
       }
+      client.onclose = () => {
+        if (this.runtime.get(connection.id) === runtime) {
+          this.runtime.delete(connection.id);
+          this.emitStateChanged();
+        }
+      };
       this.runtime.set(connection.id, runtime);
       this.connectionErrors.delete(connection.id);
       if (oauth && !candidate && secret !== connection.secret) this.vault().saveMcpConnection(connection);
       return runtime;
     } catch (error) {
       await client.close().catch(() => {});
+      if (connection.authType === "oauth" && !forceOAuthRefresh && isUnauthorizedMcpError(error)) {
+        return await this.openRuntime(connection, candidate, true);
+      }
       const safe = sanitizedError(error, [secret]);
       this.connectionErrors.set(connection.id, safe);
       throw new Error(`Could not read tools from MCP service: ${safe}`);
     }
   }
 
+  private killStdioTree(pid?: number): void {
+    if (!pid || pid <= 0 || process.platform !== "win32") return;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    try {
+      const child = execFile(
+        "taskkill",
+        ["/PID", String(pid), "/T", "/F"],
+        { windowsHide: true, timeout: 3_000 },
+        () => {},
+      );
+      child.unref?.();
+    } catch {
+      // Process tree may already have exited cleanly
+    }
+  }
+
   private async closeRuntime(id: string): Promise<void> {
     const runtime = this.runtime.get(id);
     this.runtime.delete(id);
-    if (runtime) await runtime.client.close().catch(() => {});
+    if (runtime) {
+      await runtime.client.close().catch(() => {});
+      if (runtime.transportKind === "stdio") this.killStdioTree(runtime.stdioPid);
+    }
   }
 
   async close(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelPendingOAuth();
-    const clients = [...this.runtime.values()].map((runtime) => runtime.client.close().catch(() => {}));
+    const runtimes = [...this.runtime.values()];
     this.runtime.clear();
-    await Promise.allSettled(clients);
+    await Promise.allSettled(
+      runtimes.map(async (runtime) => {
+        await runtime.client.close().catch(() => {});
+        if (runtime.transportKind === "stdio") this.killStdioTree(runtime.stdioPid);
+      }),
+    );
   }
 }
 

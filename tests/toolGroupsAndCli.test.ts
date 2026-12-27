@@ -102,12 +102,13 @@ describe("Tool-Schema Diet / Lazy Loading", () => {
     expect(idleTools.some((t) => t.name === "load_tools")).toBe(true);
     expect(idleTools.some((t) => t.name === "tab_read")).toBe(true);
     expect(idleTools.some((t) => t.name === "tab_click")).toBe(true);
+    expect(idleTools.some((t) => t.name === "tab_scroll_until")).toBe(true);
     expect(idleTools.some((t) => t.name === "create_document")).toBe(false);
     expect(idleTools.some((t) => t.name === "save_workflow_script")).toBe(false);
     expect(idleTools.some((t) => t.name === "delegate_subagents")).toBe(false);
     expect(idleTools.some((t) => t.name === "tab_mouse")).toBe(false);
     expect(idleTools.some((t) => t.name === "external_mcp_call")).toBe(false);
-    expect(idleBytes).toBeLessThan(fullBytes * 0.65);
+    expect(idleBytes).toBeLessThan(fullBytes * 0.7);
 
     const sanitized = sanitizeGeminiParametersSchema(LOAD_TOOLS_DEFINITION.parameters);
     expect(sanitized.type).toBe("object");

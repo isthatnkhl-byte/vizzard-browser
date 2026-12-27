@@ -356,6 +356,7 @@ const ACCENTS: Array<{
   label: string;
   hex: string;
   secondaryHex: string;
+  gradient?: string;
 }> = [
   { id: "violet", label: "Violet", hex: "#8b5cf6", secondaryHex: "#c084fc" },
   { id: "cobalt", label: "Cobalt", hex: "#3b82f6", secondaryHex: "#38bdf8" },
@@ -363,6 +364,34 @@ const ACCENTS: Array<{
   { id: "indigo", label: "Indigo", hex: "#6366f1", secondaryHex: "#a855f7" },
   { id: "amber", label: "Amber", hex: "#f59e0b", secondaryHex: "#fb7185" },
   { id: "rose", label: "Rose", hex: "#ec4899", secondaryHex: "#c084fc" },
+  {
+    id: "aurora",
+    label: "Aurora",
+    hex: "#6366f1",
+    secondaryHex: "#22d3ee",
+    gradient: "linear-gradient(135deg, #6366f1 0%, #a855f7 50%, #22d3ee 100%)",
+  },
+  {
+    id: "sunset",
+    label: "Sunset",
+    hex: "#f97316",
+    secondaryHex: "#ec4899",
+    gradient: "linear-gradient(135deg, #f97316 0%, #ef4444 48%, #ec4899 100%)",
+  },
+  {
+    id: "ocean",
+    label: "Ocean",
+    hex: "#0ea5e9",
+    secondaryHex: "#10b981",
+    gradient: "linear-gradient(135deg, #2563eb 0%, #0ea5e9 52%, #10b981 100%)",
+  },
+  {
+    id: "prism",
+    label: "Prism",
+    hex: "#8b5cf6",
+    secondaryHex: "#f43f5e",
+    gradient: "linear-gradient(135deg, #3b82f6 0%, #8b5cf6 35%, #ec4899 70%, #f59e0b 100%)",
+  },
 ];
 
 function formatUrlParts(rawUrl: string): { host: string; path: string; badge: string } {
@@ -1351,7 +1380,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                 </SettingsRow>
                 <SettingsRow
                   title="Accent Color"
-                  description="Applied to active highlights, focus rings, and workspace controls."
+                  description="Applied to active highlights, focus rings, sidebar indicators, loading bars, and workspace controls. Includes multicolor gradients."
                   stacked
                 >
                   <div className="settings-swatch-grid">
@@ -1361,10 +1390,13 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                         <button
                           key={a.id}
                           type="button"
-                          className={`settings-swatch-item ${active ? "active" : ""}`}
+                          className={`settings-swatch-item ${a.gradient ? "multi" : ""} ${active ? "active" : ""}`}
                           onClick={() => onUpdateSettings({ accentPreset: a.id })}
                         >
-                          <span className="accent-swatch" style={{ background: a.hex }} />
+                          <span
+                            className="accent-swatch"
+                            style={{ background: a.gradient ?? a.hex }}
+                          />
                           <span>{a.label}</span>
                         </button>
                       );
@@ -1778,11 +1810,15 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                       const nextModel = keepCurrent
                         ? settings.ai.model
                         : getDefaultModelForProvider(nextProvider);
+                      const keepFast =
+                        !settings.ai.fastModel?.trim() ||
+                        providerPresets.some((p) => p.id === settings.ai.fastModel?.trim());
                       onUpdateSettings({
                         ai: {
                           ...settings.ai,
                           provider: nextProvider,
                           model: nextModel,
+                          ...(keepFast ? {} : { fastModel: "" }),
                         },
                       });
                     }}
@@ -1823,22 +1859,49 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                   title="Fast Background Model"
                   description="Optional lightweight model for memory & compaction steps."
                 >
-                  <ModelPresetSelect
-                    provider={settings.ai.provider}
-                    value={settings.ai.fastModel ?? ""}
-                    onChange={(fastModel) =>
-                      onUpdateSettings({ ai: { ...settings.ai, fastModel } })
-                    }
-                    includeEmptyOption
-                    emptyOptionLabel="Use primary model (default)"
-                    extraPresets={[
-                      { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite" },
-                      { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
-                      { id: "gpt-4o-mini", label: "GPT-4o Mini" },
-                    ]}
-                    className="field-select settings-control-field"
-                    ariaLabel="Fast background model preset"
-                  />
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, flex: 1, minWidth: 0 }}>
+                    <ModelPresetSelect
+                      provider={settings.ai.provider}
+                      value={settings.ai.fastModel ?? ""}
+                      onChange={(fastModel) =>
+                        onUpdateSettings({ ai: { ...settings.ai, fastModel } })
+                      }
+                      includeEmptyOption
+                      emptyOptionLabel="Use primary model (default)"
+                      extraPresets={
+                        isCliAgentProviderId(settings.ai.provider)
+                          ? undefined
+                          : [
+                              { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite" },
+                              { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
+                              { id: "gpt-4o-mini", label: "GPT-4o Mini" },
+                            ]
+                      }
+                      className="field-select settings-control-field"
+                      ariaLabel="Fast background model preset"
+                    />
+                    {isCliAgentProviderId(settings.ai.provider) &&
+                      settings.ai.fastModel?.trim() &&
+                      !getModelPresetsForProvider(settings.ai.provider).some(
+                        (p) => p.id === settings.ai.fastModel?.trim(),
+                      ) && (
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--warning, #d97706)" }}>
+                          <span>
+                            &quot;{settings.ai.fastModel.trim()}&quot; is not in {getCliAgentBotMeta(settings.ai.provider)?.shortLabel} presets — ignored in favor of primary model.
+                          </span>
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            style={{ height: 22, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
+                            onClick={() =>
+                              onUpdateSettings({ ai: { ...settings.ai, fastModel: "" } })
+                            }
+                          >
+                            Reset
+                          </button>
+                        </div>
+                      )}
+                  </div>
                 </SettingsRow>
                 <SettingsRow
                   title="Reasoning Effort"
@@ -4573,7 +4636,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
 
         <footer className="uxp-footer">
           <span>
-            {updateState?.currentVersion ? `vizzard v${updateState.currentVersion}` : "vizzard v1.5.7"}
+            {updateState?.currentVersion ? `vizzard v${updateState.currentVersion}` : "vizzard v1.5.8"}
           </span>
           <button
             type="button"

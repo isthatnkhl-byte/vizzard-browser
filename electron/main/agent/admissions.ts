@@ -114,9 +114,11 @@ export class StepAdmissions {
 
     const releases: Array<() => void> = [];
     let settled = false;
+    let holdsMutateLock = false;
     const settle = () => {
       if (settled) return;
       settled = true;
+      holdsMutateLock = false;
       this.completedCount += 1;
       this.siblingControllers.delete(controller);
       this.parentSignal?.removeEventListener("abort", onAbort);
@@ -125,6 +127,47 @@ export class StepAdmissions {
         releases.pop()?.();
       }
     };
+
+    const triggerPause = () => {
+      this.asked = true;
+      while (this.readWaiters.length > 0) {
+        this.readWaiters.shift()?.();
+      }
+      for (const sibling of this.siblingControllers) {
+        if (sibling !== controller && !sibling.signal.aborted) {
+          sibling.abort(new AdmissionPausedError());
+        }
+      }
+    };
+
+    const waitForPrevAbortable = (prev: Promise<void>) =>
+      new Promise<void>((resolve, reject) => {
+        if (controller.signal.aborted) {
+          reject(controller.signal.reason ?? new AdmissionPausedError());
+          return;
+        }
+        let done = false;
+        const onWaitAbort = () => {
+          if (done) return;
+          done = true;
+          reject(controller.signal.reason ?? new AdmissionPausedError());
+        };
+        controller.signal.addEventListener("abort", onWaitAbort, { once: true });
+        prev.then(
+          () => {
+            if (done) return;
+            done = true;
+            controller.signal.removeEventListener("abort", onWaitAbort);
+            resolve();
+          },
+          () => {
+            if (done) return;
+            done = true;
+            controller.signal.removeEventListener("abort", onWaitAbort);
+            resolve();
+          },
+        );
+      });
 
     const gate: AdmissionGate = {
       get asked(): boolean {
@@ -137,6 +180,12 @@ export class StepAdmissions {
         if (this.asked || controller.signal.aborted) {
           this.abortedByPauseCount += 1;
           throw new AdmissionPausedError();
+        }
+        // Re-entrant call from an invocation that already holds the serialized mutate lock
+        // (e.g., external_mcp_call upgrading to pause for owner confirmation): never await our own chain node.
+        if (holdsMutateLock) {
+          if (asks) triggerPause();
+          return;
         }
         if (read && !asks) {
           while (this.activeReads >= this.maxConcurrentReads) {
@@ -187,7 +236,7 @@ export class StepAdmissions {
         releases.push(nextRelease);
 
         try {
-          await prev;
+          await waitForPrevAbortable(prev);
           if (this.parentSignal?.aborted) {
             throw this.parentSignal.reason;
           }
@@ -195,16 +244,9 @@ export class StepAdmissions {
             this.abortedByPauseCount += 1;
             throw new AdmissionPausedError();
           }
+          holdsMutateLock = true;
           if (asks) {
-            this.asked = true;
-            while (this.readWaiters.length > 0) {
-              this.readWaiters.shift()?.();
-            }
-            for (const sibling of this.siblingControllers) {
-              if (sibling !== controller && !sibling.signal.aborted) {
-                sibling.abort(new AdmissionPausedError());
-              }
-            }
+            triggerPause();
           }
         } catch (err) {
           nextRelease();

@@ -461,5 +461,162 @@ describe("MCP remote connection manager", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it("deduplicates reconnects for same name + endpoint instead of saving duplicates", async () => {
+    const fixture = await mockService();
+    const vault = memoryVault();
+    const manager = new McpManager({ getVault: () => vault, openAuthorizationUrl: async () => {} });
+    try {
+      const first = await manager.connectServer({
+        name: "Notion",
+        endpoint: fixture.endpoint,
+        authType: "bearer",
+        secret: "tok-1",
+      });
+      const second = await manager.connectServer({
+        name: "Notion",
+        endpoint: fixture.endpoint,
+        authType: "bearer",
+        secret: "tok-2",
+      });
+      expect(second.id).toBe(first.id);
+      expect(await manager.listConnections()).toHaveLength(1);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("refreshes OAuth on 401 during initial listTools and honors AbortSignal", async () => {
+    let activeAccessToken = "fresh-v2";
+    const fixture = await mockService({ requiredBearer: () => activeAccessToken });
+    let refreshCount = 0;
+    const authServer = createServer((req, res) => {
+      if (req.url === "/token" && req.method === "POST") {
+        refreshCount += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: activeAccessToken,
+            token_type: "Bearer",
+            expires_in: 3600,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve, reject) => {
+      authServer.once("error", reject);
+      authServer.listen(0, "127.0.0.1", resolve);
+    });
+    plainHttpServers.push(authServer);
+    const addr = authServer.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind");
+
+    const connId = crypto.randomUUID();
+    const vault = memoryVault();
+    vault.saveMcpConnection!({
+      id: connId,
+      name: "Notion OAuth",
+      endpoint: fixture.endpoint,
+      authType: "oauth",
+      updatedAt: Date.now(),
+      secret: JSON.stringify({
+        redirectUri: "http://127.0.0.1:43124/oauth/callback",
+        clientInformation: { client_id: "test-client" },
+        tokens: { access_token: "stale-v1", refresh_token: "rt-1", token_type: "Bearer" },
+        expiresAt: Date.now() + 3600_000,
+        discovery: {
+          authorizationServerUrl: `http://127.0.0.1:${addr.port}`,
+          authorizationServerMetadata: {
+            issuer: `http://127.0.0.1:${addr.port}`,
+            authorization_endpoint: `http://127.0.0.1:${addr.port}/authorize`,
+            token_endpoint: `http://127.0.0.1:${addr.port}/token`,
+            response_types_supported: ["code"],
+          },
+        },
+      }),
+    });
+
+    const manager = new McpManager({ getVault: () => vault, openAuthorizationUrl: async () => {} });
+    try {
+      const tools = await manager.listTools(connId);
+      expect(refreshCount).toBe(1);
+      expect(tools.length).toBeGreaterThanOrEqual(2);
+
+      const ac = new AbortController();
+      ac.abort(new Error("cancelled by stop"));
+      await expect(manager.refreshTools(connId, ac.signal)).rejects.toThrow(/cancelled by stop/i);
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("fails fast on fatal stdio credential stderr instead of hanging until connect timeout", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vizzard-stdio-failfast-"));
+    const scriptPath = path.join(tmpDir, "missing-keys.mjs");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        `console.error("Error: OAuth keys file not found. Please place gcp-oauth.keys.json in ~/.gmail-mcp");`,
+        `setTimeout(() => {}, 30000);`,
+      ].join("\n"),
+      "utf8",
+    );
+    const manager = new McpManager({ getVault: () => memoryVault(), openAuthorizationUrl: async () => {} });
+    const started = Date.now();
+    try {
+      await expect(
+        manager.connectServer({
+          name: "Gmail Broken",
+          transport: "stdio",
+          authType: "none",
+          command: process.execPath,
+          args: [scriptPath],
+        }),
+      ).rejects.toThrow(/OAuth keys file not found/i);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      await manager.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 10_000);
+
+  it("reconnects once when an HTTP MCP session expires (404 / Session not found)", async () => {
+    const fixture = await mockService();
+    const vault = memoryVault();
+    let failOnce = true;
+    const manager = new McpManager({
+      getVault: () => vault,
+      openAuthorizationUrl: async () => {},
+      fetchFn: async (input, init) => {
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        if (failOnce && bodyText.includes('"tools/call"')) {
+          failOnce = false;
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Session not found" } }),
+            {
+              status: 404,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
+        return await fetch(input, init);
+      },
+    });
+    try {
+      const connection = await manager.connectServer({
+        name: "SessionFixture",
+        endpoint: fixture.endpoint,
+        authType: "none",
+      });
+      const result = await manager.callTool(connection.id, "echo", { text: "after-reset" });
+      expect(JSON.stringify(result)).toContain("after-reset");
+      expect(failOnce).toBe(false);
+    } finally {
+      await manager.close();
+    }
+  });
 });
 

@@ -53,7 +53,6 @@ import {
   IconBot,
   IconChevronDown,
   IconExternalLink,
-  IconKey,
   IconLayoutFocusLeft,
   IconPlus,
   IconPuzzle,
@@ -440,11 +439,15 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
           const nextProvider = e.target.value as BrowserSettings["ai"]["provider"];
           const presets = getModelPresetsForProvider(nextProvider);
           const keepModel = presets.some((p) => p.id === settings.ai.model.trim());
+          const keepFast =
+            !settings.ai.fastModel?.trim() ||
+            presets.some((p) => p.id === settings.ai.fastModel?.trim());
           onUpdateSettings({
             ai: {
               ...settings.ai,
               provider: nextProvider,
               model: keepModel ? settings.ai.model : getDefaultModelForProvider(nextProvider),
+              ...(keepFast ? {} : { fastModel: "" }),
             },
           });
         }}
@@ -490,6 +493,42 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
         ? "Waiting for input"
         : null;
 
+  const handleHeroPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const nx = ((e.clientX - r.left) / Math.max(1, r.width) - 0.5) * 2;
+    const ny = ((e.clientY - r.top) / Math.max(1, r.height) - 0.5) * 2;
+    e.currentTarget.style.setProperty("--hx", `${(nx * 6).toFixed(2)}deg`);
+    e.currentTarget.style.setProperty("--hy", `${(-ny * 6).toFixed(2)}deg`);
+    e.currentTarget.style.setProperty("--gx", `${(((nx + 1) / 2) * 100).toFixed(1)}%`);
+    e.currentTarget.style.setProperty("--gy", `${(((ny + 1) / 2) * 100).toFixed(1)}%`);
+  };
+
+  const handleHeroPointerLeave = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.style.setProperty("--hx", "0deg");
+    e.currentTarget.style.setProperty("--hy", "0deg");
+  };
+
+  const handleCardPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const px = (((e.clientX - r.left) / Math.max(1, r.width)) * 100).toFixed(1);
+    const py = (((e.clientY - r.top) / Math.max(1, r.height)) * 100).toFixed(1);
+    e.currentTarget.style.setProperty("--mx", `${px}%`);
+    e.currentTarget.style.setProperty("--my", `${py}%`);
+  };
+
+  const heroLead =
+    studioMode === "research"
+      ? "What should we"
+      : studioMode === "automate"
+        ? "What should I"
+        : "What's the";
+  const heroAccent =
+    studioMode === "research"
+      ? "dig into?"
+      : studioMode === "automate"
+        ? "handle?"
+        : "move?";
+
   return (
     <div
       className={`agent-chat-studio ${dragOver ? "is-drag-over" : ""}`}
@@ -505,7 +544,13 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
         handleDrop(e);
       }}
     >
-      {/* Structured Header */}
+      <div className="studio-ambient-canvas" aria-hidden="true">
+        <div className="studio-ambient-orb orb-a" />
+        <div className="studio-ambient-orb orb-b" />
+        <div className="studio-ambient-orb orb-c" />
+      </div>
+
+      {/* Floating Glass Header */}
       <header className="studio-topbar">
         <div className="studio-topbar-left">
           {activeWs && (
@@ -516,7 +561,10 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
               <span>{activeWs.name}</span>
             </div>
           )}
-          <span className="studio-status-label">{statusLabel}</span>
+          <div className={`studio-status-chip state-${chat.status}`}>
+            <span className="studio-status-dot" aria-hidden="true" />
+            <span>{statusLabel}</span>
+          </div>
           {!isEmpty && activeSession && (
             <span className="studio-thread-title">{activeSession.title}</span>
           )}
@@ -535,7 +583,7 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
           </button>
           <button
             type="button"
-            className="icon-btn"
+            className="studio-icon-pill"
             title="Settings"
             onClick={() => onNavigate("vizzard://settings?section=ai")}
           >
@@ -546,54 +594,71 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
 
       {isEmpty ? (
         <div className="studio-intro-wrap">
-          {/* Clean Above-Waist Preview Portrait — click opens separate Character Profile */}
-          <div className="studio-companion-theater">
-            <CompanionSlot
-              variant="hero"
-              status={chat.status}
-              activity={companionActivity}
-              companionVariant={companionVariant}
-              onClick={() => setProfileOpen(true)}
-            />
+          {/* Interactive Companion Halo Stage */}
+          <div
+            className="studio-companion-theater"
+            onPointerMove={handleHeroPointerMove}
+            onPointerLeave={handleHeroPointerLeave}
+          >
+            <div className="studio-hero-orb-wrap">
+              <div className="studio-hero-halo" aria-hidden="true" />
+              <div className="studio-hero-orb">
+                <CompanionSlot
+                  variant="hero"
+                  status={chat.status}
+                  activity={companionActivity}
+                  companionVariant={companionVariant}
+                  onClick={() => setProfileOpen(true)}
+                />
+              </div>
+            </div>
             <button
               type="button"
               className="studio-avatar-profile-btn"
               onClick={() => setProfileOpen(true)}
               title="Open character profile"
             >
+              <span className="studio-avatar-live-dot" aria-hidden="true" />
               <span>{activePresetMeta.name}</span>
               <IconChevronDown size={12} />
             </button>
             <div className="studio-intro-copy">
-              <h1>Companion chat</h1>
+              <h1>
+                {heroLead}{" "}
+                <span className="studio-hero-gradient-word">{heroAccent}</span>
+              </h1>
               <p>
-                Run cross-tab research, multi-step workflows, and workspace tools from one thread.
+                Cross-tab research, multi-step flows, and connected apps in one live thread.
               </p>
             </div>
           </div>
 
-          {/* Primary Composer Card */}
+          {/* Floating Frosted Composer Card */}
           <div className="studio-composer-card">
             <div className="studio-mode-row">
-              {(
-                [
-                  { id: "converse", label: "Converse" },
-                  { id: "research", label: "Deep research" },
-                  { id: "automate", label: "Autopilot" },
-                ] as const
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  className={`studio-mode-pill ${studioMode === m.id ? "active" : ""}`}
-                  onClick={() => setStudioMode(m.id)}
-                >
-                  {m.label}
-                </button>
-              ))}
+              <div className="studio-mode-segment" role="tablist" aria-label="Chat mode">
+                {(
+                  [
+                    { id: "converse", label: "Converse" },
+                    { id: "research", label: "Deep research" },
+                    { id: "automate", label: "Autopilot" },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={studioMode === m.id}
+                    className={`studio-mode-pill ${studioMode === m.id ? "active" : ""}`}
+                    onClick={() => setStudioMode(m.id)}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
               {webTabs.length > 0 && (
                 <div className="studio-target-select">
-                  <span>Target:</span>
+                  <span>Target</span>
                   <select
                     className="studio-select-bare"
                     value={targetTab?.id ?? ""}
@@ -601,7 +666,7 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                   >
                     {webTabs.map((t) => (
                       <option key={t.id} value={t.id}>
-                        {(t.title || t.url).slice(0, 32)}
+                        {(t.title || t.url).slice(0, 30)}
                       </option>
                     ))}
                   </select>
@@ -655,10 +720,10 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                 onKeyDown={(e) => handleComposerKeyDown(e, introTextareaRef)}
                 placeholder={
                   studioMode === "research"
-                    ? "Topic, / for skills, or @ for connected apps"
+                    ? "Drop a topic, / for skills, or @ for connected apps..."
                     : studioMode === "automate"
-                      ? "Workflow, /quiz, /automate, or @ for apps"
-                      : "Ask anything, / for skills, @ for connected apps, or attach files"
+                      ? "Describe the flow, / for skills, or @ for apps..."
+                      : "Ask anything, / for skills, @ for apps, or drop files..."
                 }
               />
             </div>
@@ -680,24 +745,8 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                 >
                   <IconBot size={12} />
                   <span>
-                    {connectedAppsCount > 0 ? `External Apps (${connectedAppsCount})` : "External Apps"}
+                    {connectedAppsCount > 0 ? `Apps (${connectedAppsCount})` : "Apps"}
                   </span>
-                </button>
-                <button
-                  type="button"
-                  className="studio-cap-btn"
-                  onClick={() => onNavigate("vizzard://settings?section=passwords")}
-                >
-                  <IconKey size={12} />
-                  <span>Vault</span>
-                </button>
-                <button
-                  type="button"
-                  className="studio-cap-btn"
-                  onClick={() => onNavigate("vizzard://tools")}
-                >
-                  <IconLayoutFocusLeft size={12} />
-                  <span>PDF Studio</span>
                 </button>
                 <button
                   type="button"
@@ -710,6 +759,7 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                 <PermissionShieldPicker
                   mode={settings.ai.permissionMode ?? "ask_necessary"}
                   direction="down"
+                  compact
                   onChange={(permissionMode) =>
                     onUpdateSettings({
                       ai: { ...settings.ai, permissionMode },
@@ -717,6 +767,7 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                   }
                 />
                 <EffortSelectPill
+                  compact
                   value={settings.ai.effort}
                   onChange={(effort) =>
                     onUpdateSettings({
@@ -724,27 +775,29 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                     })
                   }
                 />
-                <VoiceMicButton voice={voice} />
-                <VoiceReplyToggle voice={voice} />
               </div>
 
-              <button
-                type="button"
-                className="studio-send-btn"
-                disabled={!draft.trim() && attachments.length === 0}
-                onClick={() => submitPrompt()}
-                title="Send prompt (Enter)"
-              >
-                <span>Send</span>
-                <IconArrowRight size={14} />
-              </button>
+              <div className="studio-composer-right">
+                <VoiceMicButton voice={voice} compact />
+                <VoiceReplyToggle voice={voice} compact />
+                <button
+                  type="button"
+                  className="studio-send-btn"
+                  disabled={!draft.trim() && attachments.length === 0}
+                  onClick={() => submitPrompt()}
+                  title="Send prompt (Enter)"
+                >
+                  <span>Send</span>
+                  <IconArrowRight size={13} />
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* Suggested Prompts */}
+          {/* Interactive Bento Prompt Cards */}
           <div className="studio-starters-section">
             <div className="studio-starters-head">
-              <span>Suggested prompts</span>
+              <span>Jump right in</span>
             </div>
             <div className="studio-starters-grid">
               {STUDIO_STARTERS.map((s) => (
@@ -752,6 +805,7 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                   key={s.id}
                   type="button"
                   className="studio-starter-card"
+                  onPointerMove={handleCardPointerMove}
                   onClick={() => {
                     setStudioMode(s.mode);
                     submitPrompt(s.prompt);
@@ -759,9 +813,12 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                 >
                   <div className="studio-starter-top">
                     <strong>{s.title}</strong>
-                    <span className="studio-starter-mode">{s.mode}</span>
+                    <span className={`studio-starter-mode mode-${s.mode}`}>{s.mode}</span>
                   </div>
-                  <span>{s.subtitle}</span>
+                  <span className="studio-starter-sub">{s.subtitle}</span>
+                  <span className="studio-starter-arrow" aria-hidden="true">
+                    <IconArrowRight size={13} />
+                  </span>
                 </button>
               ))}
             </div>

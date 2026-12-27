@@ -704,3 +704,12 @@ export const IconChatDots: React.FC<IconProps> = ({ size = 16, className }) => (
     <circle cx="19" cy="12" r="2.7" />
   </svg>
 );
+
+export const IconPlug: React.FC<IconProps> = ({ size = 15, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M12 22v-5" />
+    <path d="M9 8V2" />
+    <path d="M15 8V2" />
+    <path d="M18 8v5a6 6 0 0 1-12 0V8Z" />
+  </svg>
+);

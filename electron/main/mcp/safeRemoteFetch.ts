@@ -34,7 +34,9 @@ async function resolvePinnedAddress(
   if (!addresses.length || addresses.some((item) => !isPublicAddress(item.address))) {
     throw new Error("The remote service resolves to a private or reserved network address.");
   }
-  return addresses[0]!.address;
+  // Prefer IPv4 when both families are returned to avoid IPv6 blackhole stalls on Windows networks.
+  const ipv4 = addresses.find((item) => isIP(item.address) === 4);
+  return (ipv4 ?? addresses[0]!).address;
 }
 
 export { isPublicIpv4Address, isPublicAddress };

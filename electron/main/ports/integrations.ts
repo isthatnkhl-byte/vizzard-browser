@@ -57,13 +57,13 @@ export interface ActivityReader {
 
 export interface McpIntegrationPort {
   listConnectedServers(): Promise<Array<{ slug: string; name: string; status: string }>>;
-  listTools?(serverSlug: string, forceRefresh?: boolean): Promise<Array<{
+  listTools?(serverSlug: string, forceRefresh?: boolean, signal?: AbortSignal): Promise<Array<{
     name: string;
     description?: string;
     inputSchema: Record<string, unknown>;
     readOnly: boolean;
   }>>;
-  refreshTools?(serverSlug: string): Promise<Array<{
+  refreshTools?(serverSlug: string, signal?: AbortSignal): Promise<Array<{
     name: string;
     description?: string;
     inputSchema: Record<string, unknown>;

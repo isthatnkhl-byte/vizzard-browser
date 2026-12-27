@@ -271,22 +271,24 @@ describe("Phase 1-10 Lead Upgrades Verification", () => {
         .filter((r) => r.url.startsWith("/retry/chat/completions"))
         .at(-1);
       expect(retryReq).toBeDefined();
-      const retrySys = String(
-        (retryReq?.body.messages as Array<{ content: string }>)?.[0]?.content ?? "",
-      );
-      expect(retrySys).toContain("Track airline drop");
-      expect(retrySys).toContain("Prefers ANA nonstop to Haneda");
+      const retryMsgs = (retryReq?.body.messages as Array<{ role: string; content: string }>) ?? [];
+      const retrySys = String(retryMsgs[0]?.content ?? "");
+      const retryAll = retryMsgs.map((m) => String(m.content ?? "")).join("\n");
+      expect(retryAll).toContain("Track airline drop");
+      expect(retryAll).toContain("Prefers ANA nonstop to Haneda");
       expect(loop.getState().messages.some((m) => m.text.includes("Recovered cleanly"))).toBe(true);
 
       // Second message -> SentMemoryStore deduplicated mem-fact-1 lazily after first turn succeeded
       capturedRequests.length = 0;
       await loop.sendUserMessage("Also check hotels near Shinjuku", null, { retryDelayMs: 5 });
       const secondReq = capturedRequests.find((r) => r.url.startsWith("/retry/chat/completions"));
-      const secondSys = String(
-        (secondReq?.body.messages as Array<{ content: string }>)?.[0]?.content ?? "",
-      );
-      expect(secondSys).not.toContain("Prefers ANA nonstop to Haneda");
-      expect(secondSys).toContain('\\"alreadyInConversation\\":1');
+      const secondMsgs = (secondReq?.body.messages as Array<{ role: string; content: string }>) ?? [];
+      const secondSys = String(secondMsgs[0]?.content ?? "");
+      const secondAll = secondMsgs.map((m) => String(m.content ?? "")).join("\n");
+      // System message stays strictly byte-identical across turns for KV prefix caching
+      expect(secondSys).toBe(retrySys);
+      expect(secondAll).not.toContain("Prefers ANA nonstop to Haneda");
+      expect(secondAll).toContain('\\"alreadyInConversation\\":1');
 
       // Now verify Anthropic streaming receives moveOwnerFirst-reordered stable cache blocks (`ttl: "1h"`)
       const anthSpec = resolveModelSpec({

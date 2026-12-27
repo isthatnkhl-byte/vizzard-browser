@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import os from "node:os";
 import { join } from "node:path";
-import type {
-  AiProviderConfig,
-  BrowserSettings,
+import {
+  getModelPresetsForProvider,
+  type AiProviderConfig,
+  type BrowserSettings,
   ChatAttachmentSummary,
   ChatLoopState,
   ChatMessageView,
@@ -47,9 +48,14 @@ import {
   SessionCheckpointStore,
   type CheckpointMessage,
 } from "./checkpoint";
-import { isCliAgentProvider } from "./claudeAcpHost";
+import {
+  disposePersistentCliSession,
+  isCliAgentProvider,
+  resolveCliPreset,
+} from "./claudeAcpHost";
 import {
   cacheRetentionForIdle,
+  collapseSupersededTabSnapshots,
   isContextExhausted,
   modelContext,
   pruneEarlierResults,
@@ -207,6 +213,124 @@ export interface ModelToolCall {
 
 const MAX_AGENT_STEPS = 25;
 export const LONG_TASK_CHECKIN_INTERVAL_MS = 5 * 60_000;
+
+const ROUTINE_FOLLOWUP_TOOLS = new Set([
+  "tab_read",
+  "tab_diff",
+  "tab_click",
+  "tab_type",
+  "tab_select",
+  "tab_check",
+  "tab_hover",
+  "tab_scroll",
+  "tab_press_key",
+  "tab_wait",
+]);
+
+/**
+ * Returns `ai.fastModel` only when compatible with the active provider. On CLI agent providers,
+ * stale cross-provider values (e.g. `gemini-3.5-flash-lite` saved before switching to `antigravity-cli`)
+ * are ignored so subprocesses never fail with an unavailable model error.
+ */
+export function resolveEffectiveFastModel(ai: AiProviderConfig): string | undefined {
+  const fast = ai.fastModel?.trim();
+  if (!fast) return undefined;
+  if (isCliAgentProvider(ai.provider)) {
+    const allowed = new Set(getModelPresetsForProvider(ai.provider).map((p) => p.id));
+    if (!allowed.has(fast) && fast !== ai.model.trim()) {
+      return undefined;
+    }
+  }
+  return fast;
+}
+
+/**
+ * Picks a lighter model/effort for fresh CLI/API background, compaction, or subagent workers
+ * without disturbing the main chat's persistent CLI session signature.
+ * On `antigravity-cli`, maps `-(medium|high|xhigh)` suffixes to `-low` or bare models to
+ * `--effort low` (never `"none"`, which `gemini-4-hydrogen` rejects).
+ */
+export function resolveAdaptiveWorkerConfig(
+  ai: AiProviderConfig,
+  purpose: "background" | "delegate" | "compaction",
+): AiProviderConfig {
+  const explicitFast = resolveEffectiveFastModel(ai);
+  if (explicitFast) {
+    const fastSpec = resolveModelSpec({ ...ai, model: explicitFast });
+    const rawEffort = lighterEffort(fastSpec.efforts, ai.effort ?? "medium", purpose);
+    const effort =
+      ai.provider === "antigravity-cli" && rawEffort === "off"
+        ? "off"
+        : ai.provider === "antigravity-cli"
+          ? "low"
+          : rawEffort;
+    return { ...ai, model: explicitFast, effort };
+  }
+  if (ai.provider === "antigravity-cli") {
+    const trimmed = ai.model.trim();
+    if (/-(medium|high|xhigh)$/i.test(trimmed)) {
+      return {
+        ...ai,
+        model: trimmed.replace(/-(medium|high|xhigh)$/i, "-low"),
+        effort: "off",
+      };
+    }
+    return {
+      ...ai,
+      effort: "low",
+    };
+  }
+  const spec = resolveModelSpec({ ...ai, model: ai.model });
+  return {
+    ...ai,
+    effort: lighterEffort(spec.efforts, ai.effort ?? "medium", purpose),
+  };
+}
+
+/**
+ * Tiered effort/model routing for routine error-free follow-up browser steps.
+ * Preserves the primary `model` when `fastModel` is unset (and always for CLI providers)
+ * so KV prefix caching stays warm and CLI subprocesses keep the user-selected model.
+ */
+export function selectStepModelConfig(
+  ai: AiProviderConfig,
+  supportedEfforts: Parameters<typeof lighterEffort>[0],
+  opts: {
+    step: number;
+    casualTurn?: boolean;
+    hasScheduleCache?: boolean;
+    hasAttachments?: boolean;
+    previousStepRoutineOk?: boolean;
+    previousStepHadError?: boolean;
+  },
+): AiProviderConfig {
+  if (opts.hasScheduleCache) return ai;
+  if (isCliAgentProvider(ai.provider) && resolveCliPreset(ai.provider).supportsPersistentStreamJson) {
+    return ai;
+  }
+  if (opts.step === 0) {
+    if (!opts.hasAttachments && opts.casualTurn) {
+      const nextEffort =
+        ai.effort && ["high", "xhigh", "max"].includes(ai.effort) ? ai.effort : ("minimal" as const);
+      return { ...ai, effort: nextEffort };
+    }
+    return ai;
+  }
+  if (!opts.previousStepRoutineOk || opts.previousStepHadError) {
+    return ai;
+  }
+  if (ai.effort === "xhigh" || ai.effort === "max") {
+    return ai;
+  }
+  const fastModel = isCliAgentProvider(ai.provider) ? undefined : resolveEffectiveFastModel(ai);
+  const nextEffort = lighterEffort(supportedEfforts, ai.effort ?? "medium", "delegate");
+  if (!fastModel && nextEffort === ai.effort) return ai;
+  return {
+    ...ai,
+    ...(fastModel ? { model: fastModel } : {}),
+    effort: nextEffort,
+  };
+}
 
 const READ_ONLY_TURN_TOOLS = new Set([
   "tab_list",
@@ -382,7 +506,19 @@ export class AiAgentLoop {
   private readonly workflowScripts: WorkflowScriptsStore;
   private readonly actionCache: ActionLocatorCacheStore;
   private readonly loadedToolGroups = new Set<LazyToolGroupId>();
+  private readonly inFlightPreviews = new Map<string, Promise<void>>();
   private readonly hydratedMcpServers = new Set<string>();
+  private readonly failedMcpHydrateAt = new Map<string, number>();
+  private turnMcpSnapshotCache: {
+    key: string;
+    value: {
+      turnTools: AgentToolDefinition[];
+      hasExternalMcp: boolean;
+      externalServerNames: string[];
+      mcpServers?: PromptContextInput["mcpServers"];
+      connectedApps?: PromptContextInput["connectedApps"];
+    };
+  } | null = null;
   private readonly recallMemory?: (
     query: string,
     sessionId: string,
@@ -1052,6 +1188,34 @@ export class AiAgentLoop {
     this.updateMessageTabPreviewState(msg, tab, { screenshotBase64 });
   }
 
+  /**
+   * Fires a non-blocking, per-tab coalesced preview screenshot update so intermediate
+   * tool calls never stall the next LLM step waiting on `capturePage()`.
+   */
+  private scheduleLiveTabPreviewAsync(
+    tabId: string | undefined,
+    expectedSessionId: string,
+    signal?: AbortSignal,
+    msg?: ChatMessageView,
+    statusText?: string,
+  ): void {
+    if (!tabId || signal?.aborted || this.inFlightPreviews.has(tabId)) return;
+    const task = this.refreshLiveTabPreviewAsync(
+      tabId,
+      expectedSessionId,
+      signal,
+      msg,
+      statusText,
+    )
+      .catch(() => {})
+      .finally(() => {
+        if (this.inFlightPreviews.get(tabId) === task) {
+          this.inFlightPreviews.delete(tabId);
+        }
+      });
+    this.inFlightPreviews.set(tabId, task);
+  }
+
   private async refreshLiveTabPreviewAsync(
     tabId: string | undefined,
     expectedSessionId: string,
@@ -1093,6 +1257,7 @@ export class AiAgentLoop {
     this.lastCachedModel = undefined;
     this.coordinatorGuard.markReplied();
     this.loadedToolGroups.clear();
+    this.turnMcpSnapshotCache = null;
     this.toolExecutor.clearCache();
     this.syncCurrentSessionSnapshot("idle");
     this.publish();
@@ -1125,6 +1290,7 @@ export class AiAgentLoop {
     this.lastCachedModel = undefined;
     this.coordinatorGuard.markReplied();
     this.loadedToolGroups.clear();
+    this.turnMcpSnapshotCache = null;
     this.toolExecutor.clearCache();
     this.syncCurrentSessionSnapshot("idle");
     this.publish();
@@ -1132,6 +1298,7 @@ export class AiAgentLoop {
   }
 
   deleteChat(sessionId: string): void {
+    disposePersistentCliSession(threadPromptCacheKey(sessionId));
     this.chatSessions.delete(sessionId);
     if (this.sessionId === sessionId) {
       const remaining = [...this.chatSessions.values()].sort(
@@ -1154,6 +1321,7 @@ export class AiAgentLoop {
 
   clearSession(): void {
     this.stop();
+    disposePersistentCliSession(threadPromptCacheKey(this.sessionId));
     if (this.threadQueue) {
       void this.threadQueue.clearChat().catch(() => {});
     }
@@ -1169,6 +1337,7 @@ export class AiAgentLoop {
     this.lastCachedModel = undefined;
     this.coordinatorGuard.markReplied();
     this.loadedToolGroups.clear();
+    this.turnMcpSnapshotCache = null;
     this.toolExecutor.clearCache();
     this.publish();
   }
@@ -1552,6 +1721,11 @@ export class AiAgentLoop {
     const turnTabIds = new Set<string>();
     const turnAssistantMsgs: ChatMessageView[] = [];
     const turnStartedAt = Date.now();
+    const turnTimeIso = `${new Date(turnStartedAt).toISOString().slice(0, 16)}:00Z`;
+    const turnMcpCacheKey = `turn-${turnStartedAt}-${crypto.randomUUID().slice(0, 6)}`;
+    this.turnMcpSnapshotCache = null;
+    let previousStepRoutineOk = false;
+    let previousStepHadError = false;
     let checkInElapsedSteps = 0;
     let nextCheckInAt = turnStartedAt + this.longTaskCheckInMs;
 
@@ -1633,19 +1807,20 @@ export class AiAgentLoop {
         nextCheckInAt = Date.now() + this.longTaskCheckInMs;
         scheduleNextCheckInTimer();
       }
-      const activeAiForStep =
-        step === 0 &&
-        !runOpts?.scheduleCache &&
-        !runOpts?.attachments?.length &&
-        isCasualConversationPrompt(latestInstruction)
-          ? {
-              ...ai,
-              effort: ai.effort && ["high", "xhigh", "max"].includes(ai.effort) ? ai.effort : ("minimal" as const),
-            }
-          : ai;
+      const stepSpec = resolveModelSpec(ai);
+      const activeAiForStep = selectStepModelConfig(ai, stepSpec.efforts, {
+        step,
+        casualTurn: isCasualConversationPrompt(latestInstruction),
+        hasScheduleCache: Boolean(runOpts?.scheduleCache),
+        hasAttachments: Boolean(runOpts?.attachments?.length),
+        previousStepRoutineOk,
+        previousStepHadError,
+      });
       const ctx = await this.buildPromptContext(focusTabId, signal, activeAiForStep, {
         prompt: latestInstruction,
         step,
+        turnTimeIso,
+        mcpCacheKey: turnMcpCacheKey,
         skipTabPreRead: lastStepRanTabTool,
         repetitionHint: pendingRepetitionHint,
         scheduleCache: runOpts?.scheduleCache,
@@ -1675,9 +1850,18 @@ export class AiAgentLoop {
       }
 
       const closedTurns = closeInterruptedConversationTurns(scratchConversation);
-      // Always apply earlierResults(requestStartedAt) so the pruned prefix never re-expands on warm steps
-      const timePruned = pruneEarlierResults(closedTurns, this.requestStartedAt).turns;
-      const { turns: prunedTurns } = pruneRecentImages(timePruned);
+      const activeProvider = this.getSettings().ai.provider;
+      const keepPersistentCliPrefix =
+        isCliAgentProvider(activeProvider) &&
+        Boolean(resolveCliPreset(activeProvider).supportsPersistentStreamJson);
+      // Persistent CLI sessions keep history natively in-memory; mutating earlier turns breaks prefixHashes and forces a cold respawn.
+      const prunedTurns = keepPersistentCliPrefix
+        ? closedTurns
+        : pruneRecentImages(
+            collapseSupersededTabSnapshots(
+              pruneEarlierResults(closedTurns, this.requestStartedAt).turns,
+            ).turns,
+          ).turns;
       this.lastActivityAt = Date.now();
 
       const prevTurnMsg = turnAssistantMsgs[turnAssistantMsgs.length - 1];
@@ -1836,12 +2020,20 @@ export class AiAgentLoop {
           if (assistantMsg.tabPreview?.tabId) turnTabIds.add(assistantMsg.tabPreview.tabId);
           const refreshTargets = [...turnTabIds];
           if (refreshTargets.length > 0) {
+            const pending = refreshTargets
+              .map((tid) => this.inFlightPreviews.get(tid))
+              .filter((p): p is Promise<void> => Boolean(p));
             await Promise.race([
-              Promise.allSettled(
-                refreshTargets.map((tid) =>
-                  this.refreshLiveTabPreviewAsync(tid, this.sessionId, signal, assistantMsg, undefined),
-                ),
-              ),
+              (async () => {
+                if (pending.length > 0) {
+                  await Promise.allSettled(pending);
+                }
+                await Promise.allSettled(
+                  refreshTargets.map((tid) =>
+                    this.refreshLiveTabPreviewAsync(tid, this.sessionId, signal, assistantMsg, undefined),
+                  ),
+                );
+              })(),
               new Promise<void>((resolve) => setTimeout(resolve, 1200)),
             ]).catch(() => {});
           }
@@ -2161,10 +2353,7 @@ export class AiAgentLoop {
               ...(typeof tc.input?.url === "string" ? { url: tc.input.url.trim() } : {}),
               statusText: "Reading a background tab",
             });
-            await Promise.race([
-              this.refreshLiveTabPreviewAsync(openedMatch[1], this.sessionId, signal, assistantMsg),
-              new Promise<void>((resolve) => setTimeout(resolve, 1200)),
-            ]).catch(() => {});
+            this.scheduleLiveTabPreviewAsync(openedMatch[1], this.sessionId, signal, assistantMsg);
           }
         }
         if (out.screenshotBase64) {
@@ -2211,11 +2400,7 @@ export class AiAgentLoop {
               ? tc.input.tabId.trim()
               : focusTabId ?? undefined;
           if (previewTabId) turnTabIds.add(previewTabId);
-          const previewTimeoutMs = hasMultipleToolCalls ? 350 : 850;
-          await Promise.race([
-            this.refreshLiveTabPreviewAsync(previewTabId, this.sessionId, signal, assistantMsg),
-            new Promise<void>((resolve) => setTimeout(resolve, previewTimeoutMs)),
-          ]).catch(() => {});
+          this.scheduleLiveTabPreviewAsync(previewTabId, this.sessionId, signal, assistantMsg);
         }
         this.publish();
 
@@ -2231,7 +2416,6 @@ export class AiAgentLoop {
         };
       };
 
-      const hasMultipleToolCalls = modelReply.toolCalls.length > 1;
       const hasCoordinatorTaskCall = modelReply.toolCalls.some((tc) => tc.name === "task");
       const lanePlan = planToolCallExecutionLanes(modelReply.toolCalls, focusTabId);
       const skipPreviewCalls = new WeakSet<(typeof modelReply.toolCalls)[number]>();
@@ -2286,6 +2470,11 @@ export class AiAgentLoop {
         }
       }
 
+      previousStepHadError = batchOutcomes.some((o) => Boolean(o.error));
+      previousStepRoutineOk =
+        !previousStepHadError &&
+        modelReply.toolCalls.length > 0 &&
+        modelReply.toolCalls.every((tc) => ROUTINE_FOLLOWUP_TOOLS.has(tc.name));
       lastStepRanTabTool = modelReply.toolCalls.some((tc) =>
         [
           "tab_read",
@@ -2305,7 +2494,16 @@ export class AiAgentLoop {
         ].includes(tc.name),
       );
       for (const tc of modelReply.toolCalls) {
-        if (["tab_click", "tab_type", "tab_select", "tab_edit_text"].includes(tc.name)) {
+        if (
+          [
+            "tab_click",
+            "tab_type",
+            "tab_select",
+            "tab_edit_text",
+            "tab_find_by_text",
+            "tab_scroll",
+          ].includes(tc.name)
+        ) {
           const targetHost = (() => {
             const id = typeof tc.input?.tabId === "string" ? tc.input.tabId : focusTabId;
             const rawUrl = id ? this.tabPool.getTab(id)?.currentUrl : "";
@@ -2321,11 +2519,19 @@ export class AiAgentLoop {
           if (
             nextCount >= 3 &&
             !modelReply.toolCalls.some(
-              (x) => x.name === "tab_run" || x.name === "save_workflow_script",
+              (x) =>
+                x.name === "tab_run" ||
+                x.name === "save_workflow_script" ||
+                x.name === "tab_scroll_until",
             )
           ) {
-            pendingRepetitionHint =
-              `You have repeated "${tc.name}" ${nextCount} times on ${targetHost}. Switch to a single fast \`tab_run\` loop (and persist it with \`save_workflow_script\` + \`run_workflow_script\`) to complete all remaining items/questions in one go.`;
+            if (tc.name === "tab_find_by_text" || tc.name === "tab_scroll") {
+              pendingRepetitionHint =
+                `You have repeated "${tc.name}" ${nextCount} times on ${targetHost}. Switch to \`tab_scroll_until({ matchText })\`, \`tab_read({ selector })\`, or a single \`tab_run\` loop (using \`page.evaluate(...)\` to inspect or paginate all items at once) instead of repeating step-by-step search/scroll.`;
+            } else {
+              pendingRepetitionHint =
+                `You have repeated "${tc.name}" ${nextCount} times on ${targetHost}. If you are clicking pagination ("Load More" / "Show all") or iterating rows, switch to \`tab_scroll_until({ matchText })\` or a single fast \`tab_run\` loop (and persist it with \`save_workflow_script\` + \`run_workflow_script\`).`;
+            }
           }
         }
       }
@@ -2338,10 +2544,16 @@ export class AiAgentLoop {
         timestamp: Date.now(),
       });
 
-      const reserveThreshold = Math.max(
-        baseBudget.margin,
-        baseBudget.model.contextWindow - baseBudget.compaction.reserveTokens,
-      );
+      const compactionProvider = this.getSettings().ai.provider;
+      const isPersistentCli =
+        isCliAgentProvider(compactionProvider) &&
+        Boolean(resolveCliPreset(compactionProvider).supportsPersistentStreamJson);
+      const reserveThreshold = isPersistentCli
+        ? Math.floor(baseBudget.model.contextWindow * 0.8)
+        : Math.max(
+            baseBudget.margin,
+            baseBudget.model.contextWindow - baseBudget.compaction.reserveTokens,
+          );
       const needsCompaction =
         isContextExhausted({
           contextWindow: baseBudget.model.contextWindow,
@@ -2370,55 +2582,113 @@ export class AiAgentLoop {
    * gets its own incremental cache breakpoint; Layer 3 (`dynamicSystemSuffix`) holds
    * per-turn volatile browser state (`<browser_context>`, `<active_tab>`, rate notices).
    */
-  private async collectMcpSnapshot(): Promise<{
+  private async collectMcpSnapshot(cacheKey?: string, promptHint?: string): Promise<{
     turnTools: AgentToolDefinition[];
     hasExternalMcp: boolean;
     externalServerNames: string[];
     mcpServers?: PromptContextInput["mcpServers"];
     connectedApps?: PromptContextInput["connectedApps"];
   }> {
+    if (cacheKey && this.turnMcpSnapshotCache?.key === cacheKey) {
+      return this.turnMcpSnapshotCache.value;
+    }
     if (!this.integrations?.listConnections) {
-      return {
+      const empty = {
         turnTools: AGENT_TOOL_DEFINITIONS,
         hasExternalMcp: false,
-        externalServerNames: [],
+        externalServerNames: [] as string[],
       };
+      if (cacheKey) this.turnMcpSnapshotCache = { key: cacheKey, value: empty };
+      return empty;
     }
     const connections = await this.integrations.listConnections().catch(() => []);
     if (!connections.length) {
-      return {
+      const empty = {
         turnTools: AGENT_TOOL_DEFINITIONS,
         hasExternalMcp: false,
-        externalServerNames: [],
+        externalServerNames: [] as string[],
       };
+      if (cacheKey) this.turnMcpSnapshotCache = { key: cacheKey, value: empty };
+      return empty;
     }
+
+    // Deduplicate identical (name, endpoint) rows during background startup hydration so duplicate OAuth entries aren't both opened.
+    const primaryHydrateIds = new Set<string>();
+    const bestByKey = new Map<string, (typeof connections)[number]>();
+    for (const conn of connections) {
+      const dedupKey = `${conn.name.trim().toLowerCase()}|${conn.endpoint}`;
+      const prev = bestByKey.get(dedupKey);
+      const score = (c: (typeof connections)[number]) =>
+        (c.status === "connected" ? 100 : c.status === "connecting" ? 50 : c.status === "error" ? 0 : 20) +
+        Math.min(50, c.toolCount ?? 0);
+      if (!prev || score(conn) > score(prev)) bestByKey.set(dedupKey, conn);
+    }
+    for (const conn of bestByKey.values()) primaryHydrateIds.add(conn.id);
+
+    const mentionMatches = [...(promptHint ?? "").matchAll(/@([a-z0-9_-]{2,40})/gi)].map((m) =>
+      m[1]!.toLowerCase(),
+    );
+    const mentionedSet = new Set(mentionMatches);
+    const promptLower = (promptHint ?? "").toLowerCase();
+    const matchesMention = (name: string) => {
+      const norm = name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const compact = name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+      for (const m of mentionedSet) {
+        if (m === norm || m === compact || norm.includes(m) || m.includes(norm)) return true;
+      }
+      return false;
+    };
+    const isStdioConnection = (conn: (typeof connections)[number]) =>
+      conn.endpoint.startsWith("stdio://");
+    const shouldHydrateConn = (conn: (typeof connections)[number]): boolean => {
+      if (!primaryHydrateIds.has(conn.id)) return false;
+      if (mentionedSet.size > 0) return matchesMention(conn.name);
+      // Avoid eagerly spawning heavy npx stdio subprocess trees unless mentioned by name in the prompt.
+      if (isStdioConnection(conn)) {
+        const lowerName = conn.name.toLowerCase();
+        return promptLower.includes(lowerName) || promptLower.includes("external mcp") || promptLower.includes("mcp server");
+      }
+      return true;
+    };
 
     const hydratedEntries = await Promise.all(
       connections.map(async (conn) => {
         let cached = this.integrations?.getCachedTools?.(conn.id) ?? [];
-        if (
+        const failedAt = this.failedMcpHydrateAt.get(conn.id) ?? 0;
+        const retryCooldownActive = failedAt > 0 && Date.now() - failedAt < 30_000;
+        if (cached.length > 0) {
+          this.hydratedMcpServers.add(conn.id);
+          this.failedMcpHydrateAt.delete(conn.id);
+        } else if (conn.status === "connected") {
+          this.hydratedMcpServers.add(conn.id);
+        } else if (
           cached.length === 0 &&
           conn.status !== "error" &&
+          !retryCooldownActive &&
           !this.hydratedMcpServers.has(conn.id) &&
-          this.integrations?.listTools
+          this.integrations?.listTools &&
+          shouldHydrateConn(conn)
         ) {
           let hydrateTimer: ReturnType<typeof setTimeout> | undefined;
           let timedOut = false;
+          const hydrateAbort = new AbortController();
           const fetched = await Promise.race([
-            this.integrations.listTools(conn.id).catch(() => null),
+            this.integrations.listTools(conn.id, false, hydrateAbort.signal).catch(() => null),
             new Promise<null>((resolve) => {
               hydrateTimer = setTimeout(() => {
                 timedOut = true;
+                hydrateAbort.abort(new Error("MCP startup hydrate timed out."));
                 resolve(null);
-              }, 2_500);
+              }, 3_500);
             }),
           ]);
           if (hydrateTimer) clearTimeout(hydrateTimer);
           if (Array.isArray(fetched)) {
             this.hydratedMcpServers.add(conn.id);
+            this.failedMcpHydrateAt.delete(conn.id);
             cached = fetched;
           } else if (!timedOut) {
-            this.hydratedMcpServers.add(conn.id);
+            this.failedMcpHydrateAt.set(conn.id, Date.now());
           }
         }
 
@@ -2445,13 +2715,15 @@ export class AiAgentLoop {
     const mcpServers = hydratedEntries.map((entry) => entry.server);
     const connectedApps = hydratedEntries.map((entry) => entry.app);
 
-    return {
+    const snapshotValue = {
       turnTools: [...AGENT_TOOL_DEFINITIONS, ...EXTERNAL_MCP_TOOL_DEFINITIONS],
       hasExternalMcp: true,
       externalServerNames: connections.map((c) => c.name),
       mcpServers,
       connectedApps,
     };
+    if (cacheKey) this.turnMcpSnapshotCache = { key: cacheKey, value: snapshotValue };
+    return snapshotValue;
   }
 
   private async buildPromptContext(
@@ -2461,6 +2733,8 @@ export class AiAgentLoop {
     opts?: {
       prompt?: string;
       step?: number;
+      turnTimeIso?: string;
+      mcpCacheKey?: string;
       skipTabPreRead?: boolean;
       repetitionHint?: string;
       taskContext?: PromptContextInput["taskContext"];
@@ -2518,7 +2792,7 @@ export class AiAgentLoop {
       !opts?.memoryBrief && this.recallMemory && stepNum === 0 && rawPrompt.trim() && !skipScreenshotForCasualTurn
         ? this.recallMemory(rawPrompt, this.sessionId, signal).catch(() => null)
         : Promise.resolve(null),
-      this.collectMcpSnapshot(),
+      this.collectMcpSnapshot(opts?.mcpCacheKey, rawPrompt),
       activeTabForRead
         ? activeTabForRead.agentDOM.readPage("auto", signal, { promptHint: rawPrompt }).catch(() => null)
         : Promise.resolve(null),
@@ -2573,7 +2847,7 @@ export class AiAgentLoop {
     let moveOwnerFirst = false;
     let requestEnvelopeText = "";
 
-    const nowIso = new Date().toISOString();
+    const nowIso = opts?.turnTimeIso || `${new Date().toISOString().slice(0, 16)}:00Z`;
     if (opts?.observerSources !== undefined || opts?.proactivity) {
       const obs = observerInstruction(promptInput, false, nowIso, opts?.observerSources);
       requestEnvelopeText = obs.text;
@@ -2604,8 +2878,8 @@ export class AiAgentLoop {
       ...(requestEnvelopeText ? [requestEnvelopeText] : []),
       ...(opts?.repetitionHint ? [`<efficiency_hint>${opts.repetitionHint}</efficiency_hint>`] : []),
       `<browser_context>`,
-      `Current local time: ${nowIso}`,
       `Open tabs:\n${tabs.join("\n")}`,
+      `Current local time: ${nowIso}`,
       `</browser_context>`,
     ];
 
@@ -2730,15 +3004,9 @@ export class AiAgentLoop {
     signal?: AbortSignal;
   }): Promise<ModelTurnResponse> {
     const ai = this.getSettings().ai;
-    const modelId = ai.fastModel?.trim() || ai.model;
-    const spec = resolveModelSpec({ ...ai, model: modelId });
-    const effort = lighterEffort(
-      spec.efforts,
-      ai.effort ?? "medium",
-      opts.purpose ?? "background",
-    );
+    const workerAi = resolveAdaptiveWorkerConfig(ai, opts.purpose ?? "background");
     return this.callProvider(
-      { ...ai, model: modelId, effort, backups: [] },
+      { ...workerAi, backups: [] },
       opts.systemText ?? "You are a fast utility assistant.",
       undefined,
       undefined,
@@ -2967,13 +3235,7 @@ export class AiAgentLoop {
     emitUpdate();
 
     const ai = this.getSettings().ai;
-    const workerModel = ai.fastModel?.trim() || ai.model;
-    const spec = resolveModelSpec({ ...ai, model: workerModel });
-    const workerAi: AiProviderConfig = {
-      ...ai,
-      model: workerModel,
-      effort: lighterEffort(spec.efforts, ai.effort ?? "medium", "delegate"),
-    };
+    const workerAi: AiProviderConfig = resolveAdaptiveWorkerConfig(ai, "delegate");
     const workerSessionPrefix = `${req.sessionId}::subagent`;
     const rootThreadId = req.threadId ?? req.sessionId;
 

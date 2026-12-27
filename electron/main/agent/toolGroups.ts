@@ -49,12 +49,11 @@ export const LAZY_TOOL_GROUP_META: Record<LazyToolGroupId, LazyToolGroupMeta> = 
   advanced_browser: {
     id: "advanced_browser",
     label: "Advanced Browser & File I/O",
-    description: "Low-level mouse/drag/scrollbar gestures, PDF/range scroll-until, JS evaluate, downloads, and uploads.",
+    description: "Low-level mouse/drag/scrollbar gestures, JS evaluate, downloads, and uploads.",
     tools: [
       "tab_mouse",
       "tab_interact_element",
       "tab_drag",
-      "tab_scroll_until",
       "tab_evaluate",
       "tab_download",
       "tab_upload",
@@ -82,7 +81,7 @@ export const LOAD_TOOLS_DEFINITION: AgentToolDefinition = {
     "documents (create_file, create_document, create_presentation, create_spreadsheet); " +
     "workflows (save_workflow_script, list_workflow_scripts, run_workflow_script, save_agent_skill); " +
     "delegation (delegate_subagents); " +
-    "advanced_browser (tab_mouse, tab_interact_element, tab_drag, tab_scroll_until, tab_evaluate, tab_download, tab_upload); " +
+    "advanced_browser (tab_mouse, tab_interact_element, tab_drag, tab_evaluate, tab_download, tab_upload); " +
     "external_mcp (external_mcp_servers, external_mcp_tools, external_mcp_call).",
   parameters: {
     type: "object",

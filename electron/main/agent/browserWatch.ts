@@ -6,6 +6,7 @@ import type { WebContents } from "electron";
 import type { CdpSessionController } from "../browser/cdpSession";
 
 export const MAX_BROWSER_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+export const DEFAULT_TEXT_WAIT_TIMEOUT_MS = 12_000;
 const MAX_DOWNLOAD_FILENAME_UTF8 = 218;
 
 export interface QuarantinedDownload {
@@ -366,6 +367,74 @@ function matchUrlCondition(currentUrl: string, expected: string | RegExp): boole
 }
 
 /**
+ * Builds the DOM probe script used by `waitForPageCondition` / `tab_wait`.
+ * Normalizes whitespace and non-breaking spaces (`\u00a0`), checks code-editor
+ * containers (Monaco `.view-lines`, CodeMirror `.cm-content`, Ace `.ace_editor`),
+ * and walks open shadow roots for both `text` and `selector` conditions.
+ */
+export function buildWaitProbeScript(text?: string, selector?: string): string {
+  return `(() => {
+    const normalize = (v) => String(v || '').replace(/[\\s\\u00a0]+/g, ' ').trim();
+    const roots = [document];
+    const seen = new Set();
+    const queue = document.documentElement ? [document.documentElement] : [];
+    while (queue.length && seen.size < 2000) {
+      const el = queue.shift();
+      if (!el || seen.has(el)) continue;
+      seen.add(el);
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+      const children = el.children;
+      if (children) {
+        for (let i = 0; i < children.length && queue.length < 2000; i++) {
+          queue.push(children[i]);
+        }
+      }
+    }
+    const wantText = ${text ? JSON.stringify(text) : "''"};
+    const wantNorm = wantText ? normalize(wantText) : '';
+    let textOk = !wantText;
+    if (!textOk) {
+      const bodyInner = document.body ? document.body.innerText : '';
+      if (bodyInner.includes(wantText) || (wantNorm && normalize(bodyInner).includes(wantNorm))) {
+        textOk = true;
+      }
+      if (!textOk && wantNorm) {
+        for (const root of roots) {
+          if (root !== document && normalize(root.textContent || '').includes(wantNorm)) {
+            textOk = true;
+            break;
+          }
+          const editors = root.querySelectorAll
+            ? root.querySelectorAll('.monaco-editor .view-lines, .monaco-editor .view-line, .cm-content, .ace_editor, [role="code"]')
+            : [];
+          for (let i = 0; i < editors.length; i++) {
+            const edText = normalize(editors[i].textContent || '');
+            if (edText.includes(wantNorm)) {
+              textOk = true;
+              break;
+            }
+          }
+          if (textOk) break;
+        }
+      }
+    }
+    const wantSel = ${selector ? JSON.stringify(selector) : "''"};
+    let selOk = !wantSel;
+    if (!selOk) {
+      for (const root of roots) {
+        try {
+          if (root.querySelector && root.querySelector(wantSel)) {
+            selOk = true;
+            break;
+          }
+        } catch {}
+      }
+    }
+    return textOk && selOk;
+  })()`;
+}
+
+/**
  * Deterministic event-driven wait across WebContents/CDP lifecycle (`load`,
  * `domcontentloaded`, `networkidle`, URL pattern, visible text, CSS selector, or fixed ms).
  */
@@ -379,7 +448,8 @@ export async function waitForPageCondition(
   signal?: AbortSignal,
 ): Promise<TabWaitResult> {
   const startedAt = Date.now();
-  const maxWaitMs = Math.min(30_000, Math.max(50, options.waitMs ?? 5_000));
+  const defaultWaitMs = options.text ? DEFAULT_TEXT_WAIT_TIMEOUT_MS : 5_000;
+  const maxWaitMs = Math.min(30_000, Math.max(50, options.waitMs ?? defaultWaitMs));
 
   if (signal?.aborted) {
     throw new DOMException("Wait aborted", "AbortError");
@@ -508,11 +578,7 @@ export async function waitForPageCondition(
 
       let domOk = true;
       if (urlOk && (options.text || options.selector)) {
-        const probeScript = `(() => {
-          const textOk = ${options.text ? `(document.body ? document.body.innerText : '').includes(${JSON.stringify(options.text)})` : "true"};
-          const selOk = ${options.selector ? `Boolean(document.querySelector(${JSON.stringify(options.selector)}))` : "true"};
-          return textOk && selOk;
-        })()`;
+        const probeScript = buildWaitProbeScript(options.text, options.selector);
         domOk = Boolean(await wc.executeJavaScript(probeScript, true).catch(() => false));
       }
 

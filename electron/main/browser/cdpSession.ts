@@ -2,6 +2,27 @@ import type { WebContents } from "electron";
 
 export const SNAPSHOT_MAX_CHARS = 40_000;
 export const ACTION_SNAPSHOT_MAX_CHARS = 10_000;
+export const FAST_INSERT_CHUNK_SIZE = 512;
+
+export function splitTextIntoSafeChunks(text: string, maxChunkSize = FAST_INSERT_CHUNK_SIZE): string[] {
+  if (!text) return [];
+  const size = Math.max(1, maxChunkSize);
+  if (text.length <= size) return [text];
+  const chunks: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    let end = Math.min(i + size, text.length);
+    if (end < text.length) {
+      const code = text.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        end = end > i + 1 ? end - 1 : Math.min(end + 1, text.length);
+      }
+    }
+    chunks.push(text.slice(i, end));
+    i = end;
+  }
+  return chunks;
+}
 
 export class BrowserTargetChangedError extends Error {
   readonly code = "browser_target_changed";
@@ -1808,11 +1829,21 @@ export class CdpSessionController {
 
   async typeHumanText(
     text: string,
-    opts: { humanLike?: boolean; delayMs?: number; signal?: AbortSignal } = {},
+    opts: { humanLike?: boolean; chunkedInsert?: boolean; delayMs?: number; signal?: AbortSignal } = {},
   ): Promise<void> {
     if (!text) return;
     const isHumanPaced = opts.humanLike === true && text.length <= 160 && /^[\x09\x0a\x0d\x20-\x7e]*$/.test(text);
     if (!isHumanPaced) {
+      if (opts.chunkedInsert) {
+        const chunks = splitTextIntoSafeChunks(text);
+        for (const chunk of chunks) {
+          if (opts.signal?.aborted) {
+            throw new DOMException("Execution stopped", "AbortError");
+          }
+          await this.send("Input.insertText", { text: chunk }, undefined, 5_000, opts.signal);
+        }
+        return;
+      }
       await this.send("Input.insertText", { text }, undefined, 5_000, opts.signal);
       return;
     }
@@ -1879,6 +1910,7 @@ export class CdpSessionController {
     opts: {
       replace?: boolean;
       humanLike?: boolean;
+      chunkedInsert?: boolean;
       delayMs?: number;
       sessionId?: string;
       signal?: AbortSignal;
@@ -1903,6 +1935,7 @@ export class CdpSessionController {
     if (text.length > 0) {
       await this.typeHumanText(text, {
         humanLike: opts.humanLike,
+        chunkedInsert: opts.chunkedInsert,
         delayMs: opts.delayMs,
         signal,
       });

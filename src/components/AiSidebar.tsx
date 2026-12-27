@@ -429,11 +429,15 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
                 const nextProvider = e.target.value as BrowserSettings["ai"]["provider"];
                 const presets = getModelPresetsForProvider(nextProvider);
                 const keepModel = presets.some((p) => p.id === settings.ai.model.trim());
+                const keepFast =
+                  !settings.ai.fastModel?.trim() ||
+                  presets.some((p) => p.id === settings.ai.fastModel?.trim());
                 onUpdateSettings({
                   ai: {
                     ...settings.ai,
                     provider: nextProvider,
                     model: keepModel ? settings.ai.model : getDefaultModelForProvider(nextProvider),
+                    ...(keepFast ? {} : { fastModel: "" }),
                   },
                 });
               }}

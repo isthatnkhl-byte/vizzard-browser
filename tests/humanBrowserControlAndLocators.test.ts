@@ -509,7 +509,7 @@ describe("Human Browser Control & Resilient Locators", () => {
       toolCallId: "tc-read-boxes",
       sessionId: "session-boxes",
       name: "tab_read",
-      input: { tabId: "tab-boxes", includeScreenshot: false },
+      input: { tabId: "tab-boxes", includeScreenshot: false, includeLocations: true },
     });
     expect(readRes.isError).toBeFalsy();
     // Interactive summary lines remain coordinate-free for stable diffs

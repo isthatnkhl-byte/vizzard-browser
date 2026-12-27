@@ -34,6 +34,13 @@ import {
 import { createVizzardApplication, createDesktopShellState, type DesktopShellState } from "./composition";
 import { VizzardSpeechProvider } from "./providers/speechProvider";
 import { ingestAttachmentPaths } from "./agent/attachments";
+import {
+  disposeAllPersistentCliSessions,
+  disposeStandbyCliSession,
+  isCliAgentProvider,
+  prewarmPersistentCliSession,
+  resolveCliPreset,
+} from "./agent/claudeAcpHost";
 import { AdblockEngine, KNOWN_ADBLOCK_EXTENSIONS } from "./browser/adblockEngine";
 import { AppUpdater } from "./browser/appUpdater";
 import { AutofillPopoverController, generateStrongPassword } from "./browser/autofillPopover";
@@ -168,6 +175,10 @@ const ACCENT_HEX_MAP: Record<string, string> = {
   indigo: "#6366f1",
   amber: "#f59e0b",
   rose: "#ec4899",
+  aurora: "#6366f1",
+  sunset: "#f97316",
+  ocean: "#0ea5e9",
+  prism: "#8b5cf6",
 };
 
 const ACCENT_SECONDARY_HEX_MAP: Record<string, string> = {
@@ -177,6 +188,10 @@ const ACCENT_SECONDARY_HEX_MAP: Record<string, string> = {
   indigo: "#818cf8",
   amber: "#fde047",
   rose: "#fb7185",
+  aurora: "#22d3ee",
+  sunset: "#ec4899",
+  ocean: "#10b981",
+  prism: "#f43f5e",
 };
 
 function resolveRuntimeAppVersion(): string {
@@ -363,6 +378,12 @@ function createAppWindow(shellState: DesktopShellState): void {
     onStateChanged: (state) => ipc.publishState("smtc.state", state),
   });
 
+  const initialStartupTheme = IS_INCOGNITO_PROCESS
+    ? "dark"
+    : store.getSettings().theme === "light"
+      ? "light"
+      : "dark";
+  const initialStartupAccent = store.getSettings().accentPreset || "violet";
   mainWindow = new BrowserWindow({
     width: 1460,
     height: 920,
@@ -373,9 +394,9 @@ function createAppWindow(shellState: DesktopShellState): void {
     icon: path.join(__dirname, "../../../assets/vizzard.ico"),
     backgroundColor: IS_INCOGNITO_PROCESS
       ? "#13151a"
-      : store.getSettings().theme === "dark"
-        ? "#101116"
-        : "#f4f3f6",
+      : initialStartupTheme === "light"
+        ? "#000000"
+        : "#ffffff",
     title: IS_INCOGNITO_PROCESS ? "Vizzard — Incognito" : "Vizzard",
   });
   shellState.mainWindow = mainWindow;
@@ -430,7 +451,13 @@ function createAppWindow(shellState: DesktopShellState): void {
       callback({ responseHeaders: details.responseHeaders });
     });
   }
-  uiView.setBackgroundColor(store.getSettings().theme === "dark" ? "#101116" : "#f5f5f7");
+  uiView.setBackgroundColor(
+    IS_INCOGNITO_PROCESS
+      ? "#13151a"
+      : initialStartupTheme === "light"
+        ? "#000000"
+        : "#ffffff",
+  );
   mainWindow.contentView.addChildView(uiView);
   ipc.attachShell(uiView.webContents, {
     trustedDistDir: shellDistDir,
@@ -5095,9 +5122,31 @@ function createAppWindow(shellState: DesktopShellState): void {
     publishAppsState();
     return { ok: true };
   });
+  const syncCliPrewarm = () => {
+    const aiCfg = store.getSettings().ai;
+    if (isCliAgentProvider(aiCfg.provider) && resolveCliPreset(aiCfg.provider).supportsPersistentStreamJson) {
+      const preset = resolveCliPreset(aiCfg.provider);
+      prewarmPersistentCliSession({
+        agentProvider: aiCfg.provider,
+        executablePath: aiCfg.cliExecutablePath || aiCfg.claudeExecutablePath,
+        model: aiCfg.model?.trim() || preset.defaultModel,
+        effort: aiCfg.effort,
+        apiKey: aiCfg.apiKey,
+        streamEvents: true,
+      });
+    } else {
+      disposeStandbyCliSession();
+    }
+  };
+  const startupPrewarmTimer = setTimeout(() => syncCliPrewarm(), 1_500);
+  startupPrewarmTimer.unref?.();
+
   ipc.handle("settings:update", (p) => {
     const activeWsId = store.getWorkspaces().activeWorkspaceId;
     const updated = store.updateSettings(p, activeWsId);
+    if (p.ai !== undefined) {
+      syncCliPrewarm();
+    }
     if (typeof p.adblockEnabled === "boolean") {
       adblock.setEnabled(p.adblockEnabled);
     }
@@ -5189,6 +5238,7 @@ function createAppWindow(shellState: DesktopShellState): void {
   });
   ipc.handle("chat:new", (p) => {
     const state = aiLoop.newChat ? aiLoop.newChat() : (aiLoop.clearSession(), aiLoop.getState());
+    syncCliPrewarm();
     if (p && (p as { openWindow?: boolean }).openWindow) {
       const wsId = (p as { workspaceId?: string }).workspaceId || getEffectiveWorkspaceId();
       const existingChat = tabPool
@@ -5636,9 +5686,14 @@ function createAppWindow(shellState: DesktopShellState): void {
 
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
   if (devServerUrl) {
-    void uiView.webContents.loadURL(devServerUrl);
+    const devUrl = new URL(devServerUrl);
+    devUrl.searchParams.set("theme", initialStartupTheme);
+    devUrl.searchParams.set("accent", initialStartupAccent);
+    void uiView.webContents.loadURL(devUrl.toString());
   } else {
-    void uiView.webContents.loadFile(path.join(__dirname, "../../../dist/index.html"));
+    void uiView.webContents.loadFile(path.join(__dirname, "../../../dist/index.html"), {
+      query: { theme: initialStartupTheme, accent: initialStartupAccent },
+    });
   }
 
   mainWindow.on("close", () => {
@@ -5884,6 +5939,7 @@ function runMainProcess(): void {
   });
 
   app.on("will-quit", () => {
+    disposeAllPersistentCliSessions();
     if (shellState.incognitoTempUserDataDir) {
       try {
         fs.rmSync(shellState.incognitoTempUserDataDir, { recursive: true, force: true });

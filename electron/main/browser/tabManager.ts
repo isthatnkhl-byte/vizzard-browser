@@ -43,6 +43,16 @@ import {
   samePageControl,
 } from "../core/driveStateMachine";
 import { TabOperationsGuard } from "../core/tabOperations";
+
+export function shouldDisableBackgroundThrottling(state: {
+  visible: boolean;
+  inPip: boolean;
+  audible: boolean;
+  agentControlled: boolean;
+  loading: boolean;
+}): boolean {
+  return state.visible || state.inPip || state.audible || state.agentControlled || state.loading;
+}
 import { installWebMcpOnWebContents } from "./webMcp";
 import { TabListenerService, type TabListener } from "../core/tabListenerService";
 import { WITHOUT_PASSKEYS_SCRIPT } from "../network/ssrfGuard";
@@ -428,10 +438,9 @@ export class TabRuntime {
         sandbox: true,
         spellcheck: true,
         preload: this.preloadPath,
-        // Prevent audio from stuttering when this tab is in the background.
-        // Chromium throttles JS timers on hidden tabs; with backgroundThrottling
-        // disabled Spotify's heartbeat and Web Audio nodes keep running normally.
-        backgroundThrottling: false,
+        // Throttling starts enabled for idle background tabs and is selectively disabled
+        // whenever a tab is visible, audible, loading, in PiP, or agent-driven.
+        backgroundThrottling: true,
         ...(targetSession ? { session: targetSession } : {}),
       },
     });
@@ -485,6 +494,7 @@ export class TabRuntime {
         width: this.viewportBounds.width,
         height: this.viewportBounds.height,
       }),
+      getControlPopupPos: () => this.controlPopupPos,
     });
 
     this.overlayEventUnsub?.();
@@ -752,6 +762,7 @@ export class TabRuntime {
       if (force || this.lastAppliedVisible !== false) {
         this.view?.setVisible(false);
         this.lastAppliedVisible = false;
+        this.syncBackgroundThrottling();
       }
     } else {
       const nextRect: LayoutViewportRect = {
@@ -785,6 +796,7 @@ export class TabRuntime {
       if (force || this.lastAppliedVisible !== true) {
         this.view?.setVisible(true);
         this.lastAppliedVisible = true;
+        this.syncBackgroundThrottling();
       }
       if ((becameVisible || force) && !this.topThemeColor) {
         this.scheduleTopThemeSample(90);
@@ -1203,6 +1215,7 @@ export class TabRuntime {
     });
     if (!res.ok) return false;
     this.applyDriveTransition();
+    this.syncBackgroundThrottling();
     return true;
   }
 
@@ -1568,6 +1581,20 @@ export class TabRuntime {
     this.syncCursorOverlayToPage(null);
     this.resolveHandBackWaiters("released");
     this.applyDriveTransition();
+    this.syncBackgroundThrottling();
+  }
+
+  private syncBackgroundThrottling(): void {
+    const wc = this.view?.webContents;
+    if (!wc || wc.isDestroyed() || typeof wc.setBackgroundThrottling !== "function") return;
+    const keepAwake = shouldDisableBackgroundThrottling({
+      visible: this.lastAppliedVisible === true,
+      inPip: this.isInPip,
+      audible: this.isAudible,
+      agentControlled: resolveEffectiveControlMode(this.pageControl) !== "human",
+      loading: this.isLoading,
+    });
+    wc.setBackgroundThrottling(!keepAwake);
   }
 
   setInPip(inPip: boolean): void {
@@ -1576,6 +1603,7 @@ export class TabRuntime {
       this.lastAppliedVisible = null;
       this.lastAppliedBounds = null;
     }
+    this.syncBackgroundThrottling();
     this.onSnapshotChanged();
   }
 
@@ -1897,6 +1925,26 @@ export class TabRuntime {
   private wireWebContentsEvents(): void {
     if (!this.view) return;
     const wc = this.view.webContents;
+    // Account for Electron internal lifecycle hooks plus transient waitForTabReady listeners during redirects.
+    if (
+      typeof wc.getMaxListeners === "function" &&
+      typeof wc.setMaxListeners === "function" &&
+      wc.getMaxListeners() === 10
+    ) {
+      wc.setMaxListeners(16);
+    }
+
+    const syncAudibleState = () => {
+      if (this.released || wc.isDestroyed()) return;
+      const next = wc.isCurrentlyAudible();
+      if (next !== this.isAudible) {
+        this.isAudible = next;
+        this.syncBackgroundThrottling();
+        this.onSnapshotChanged();
+      } else {
+        this.syncBackgroundThrottling();
+      }
+    };
 
     // ── Crash recovery ───────────────────────────────────────────────────
     // YouTube / Spotify trigger GPU-intensive video/audio pipelines.
@@ -2057,6 +2105,7 @@ export class TabRuntime {
         this.isLoading = false;
         this.onSnapshotChanged();
       }
+      syncAudibleState();
       if (this.lastAppliedVisible === true && !this.isInternalPage() && !this.errorInfo) {
         setTimeout(() => {
           if (!this.released && this.lastAppliedVisible === true) {
@@ -2162,14 +2211,6 @@ export class TabRuntime {
       }
     });
 
-    const syncAudibleState = () => {
-      if (this.released || wc.isDestroyed()) return;
-      const next = wc.isCurrentlyAudible();
-      if (next !== this.isAudible) {
-        this.isAudible = next;
-        this.onSnapshotChanged();
-      }
-    };
     wc.on("media-started-playing", () => {
       syncAudibleState();
       setTimeout(syncAudibleState, 120);
@@ -2178,7 +2219,6 @@ export class TabRuntime {
       syncAudibleState();
       setTimeout(syncAudibleState, 80);
     });
-    wc.on("did-stop-loading", syncAudibleState);
 
     wc.on("enter-html-full-screen", () => {
       this.htmlFullscreen = true;

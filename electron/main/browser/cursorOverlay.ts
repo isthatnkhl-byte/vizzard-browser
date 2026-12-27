@@ -493,5 +493,6 @@ export function buildControlPopupScript(opts: ControlPopupScriptOptions): string
         shell.style.transform = 'translateX(-50%)';
       }
     }
+    host.setAttribute('aria-hidden', 'true');
   })()`;
 }

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { resolveEffectiveFastModel, selectStepModelConfig } from "../electron/main/agent/aiLoop";
 import {
   ClaudeAcpHost,
   CLI_AGENT_PRESETS,
@@ -71,6 +72,47 @@ describe("CLI Agent Bot Options (Antigravity, Claude, Codex, Gemini, OpenCode, C
       "--disable-slash-commands",
       "-p=",
     ]);
+
+    // Suffixed agy models already encode effort; omit redundant --effort flag
+    expect(
+      host.buildCliArgs({
+        agentProvider: "antigravity-cli",
+        model: "gemini-4-hydrogen-high",
+        effort: "low",
+        streamEvents: true,
+        prompt: "Inspect page",
+      }),
+    ).toEqual([
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--model",
+      "gemini-4-hydrogen-high",
+      "--disable-slash-commands",
+      "-p=",
+    ]);
+
+    // Stale cross-provider fastModel (gemini-3.5-flash-lite) is ignored on antigravity-cli
+    const agyCfg = {
+      provider: "antigravity-cli" as const,
+      model: "gemini-4-hydrogen",
+      fastModel: "gemini-3.5-flash-lite",
+      apiKey: "",
+      effort: "medium" as const,
+      includeActiveTabScreenshot: false,
+      rateLimiterEnabled: false,
+    };
+    expect(resolveEffectiveFastModel(agyCfg)).toBeUndefined();
+    expect(
+      selectStepModelConfig(agyCfg, ["off", "low", "medium", "high"], {
+        step: 1,
+        previousStepRoutineOk: true,
+      }).model,
+    ).toBe("gemini-4-hydrogen");
+    expect(
+      resolveEffectiveFastModel({ ...agyCfg, fastModel: "gemini-helium-low" }),
+    ).toBe("gemini-helium-low");
 
     expect(
       host.buildCliArgs({

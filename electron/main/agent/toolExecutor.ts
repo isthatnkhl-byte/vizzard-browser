@@ -163,24 +163,26 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   },
   {
     name: "tab_open",
-    description: "Open a new browser tab at a given HTTPS/HTTP URL and claim AI drive control.",
+    description: "Open a new browser tab at a given HTTPS/HTTP URL and claim AI drive control. Returns the initial compact AX/DOM snapshot (`@eN` refs, viewport, text excerpt; no screenshot) by default so you skip a separate `tab_read` turn — pass `observe: false` to skip.",
     parameters: {
       type: "object",
       properties: {
         url: { type: "string", description: "Target URL to open." },
         focus: { type: "boolean", description: "Whether to focus the new tab immediately." },
+        observe: { type: "boolean", description: "Defaults to true: include a compact AX/DOM snapshot with @eN refs immediately after load (no screenshot). Pass false to skip." },
       },
       required: ["url"],
     },
   },
   {
     name: "tab_navigate",
-    description: "Navigate an existing tab to a new URL, paced by the domain rate limiter.",
+    description: "Navigate an existing tab to a new URL, paced by the domain rate limiter. Returns the new compact AX/DOM snapshot (`@eN` refs, viewport, text excerpt; no screenshot) by default so you skip a separate `tab_read` turn — pass `observe: false` to skip.",
     parameters: {
       type: "object",
       properties: {
         tabId: { type: "string" },
         url: { type: "string" },
+        observe: { type: "boolean", description: "Defaults to true: include a compact AX/DOM snapshot with @eN refs immediately after load (no screenshot). Pass false to skip." },
       },
       required: ["tabId", "url"],
     },
@@ -213,6 +215,11 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         tabId: { type: "string" },
         selector: { type: "string" },
         includeScreenshot: { type: "boolean" },
+        includeLocations: {
+          type: "boolean",
+          description:
+            "Include full CSS-pixel bounding boxes for all visible @eN controls (default false: emits boxes only for canvas/iframe/scroll_region/unlabeled controls to save tokens).",
+        },
         full: { type: "boolean" },
         diff: { type: "boolean" },
         offset: { type: "number" },
@@ -346,7 +353,13 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         clickCount: { type: "integer", minimum: 1, maximum: 3 },
         doubleClick: { type: "boolean" },
         modifierKeys: { type: "array", items: { type: "string" } },
-        observe: { type: "boolean" },
+        observe: {
+          anyOf: [
+            { type: "boolean" },
+            { type: "string", enum: ["auto", "diff"] },
+          ],
+          description: 'Defaults to "auto": waits briefly for settle and returns a compact page_diff when navigation or DOM mutation occurs (skips reads on no-op/canvas clicks). Pass true/"diff" to always return a diff, or false to skip.',
+        },
       },
       required: ["tabId"],
     },
@@ -424,10 +437,13 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         expectedVersion: { type: "number" },
         text: { type: "string" },
         replace: { type: "boolean" },
-        humanLike: { type: "boolean" },
+        humanLike: {
+          type: "boolean",
+          description: "Set false for fast chunked Input.insertText on code editors or long text (password fields are verified and excluded from bulk chunking). CodeMirror/Monaco/Ace editors auto-switch to fast insertion when omitted. Batch `[tab_type, tab_click Submit]` in one turn.",
+        },
         delayMs: { type: "number" },
         submit: { type: "boolean" },
-        observe: { type: "boolean" },
+        observe: { type: "boolean", description: "If true, return a compact page_diff after typing." },
       },
       required: ["tabId", "text"],
     },
@@ -500,7 +516,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_wait",
     description:
-      "Wait deterministically for load, domcontentloaded, networkidle, URL pattern, visible text, selector presence, or fixed milliseconds.",
+      "Wait deterministically for page events. Prefer event conditions (`text`, `selector`, `url`, or `load: \"networkidle\"`) over blind `waitMs` sleeps so waiting returns immediately as soon as the UI/judge settles (e.g. `text: \"Accepted\"` instead of `waitMs: 4000`; `text` defaults to 12s timeout and checks normalized whitespace, Monaco/CodeMirror/Ace code editors, and open shadow DOM).",
     parameters: {
       type: "object",
       properties: {
@@ -632,7 +648,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         modifierKeys: { type: "array", items: { type: "string" } },
         steps: { type: "integer", minimum: 1, maximum: 20 },
         expectedVersion: { type: "number" },
-        observe: { type: "boolean" },
+        observe: { type: "boolean", description: "If true, return a compact page_diff after the gesture." },
       },
       required: ["tabId", "gesture"],
     },
@@ -723,7 +739,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_run",
     description:
-      `Execute multi-step browser automation loops (pagination, table extraction, multi-filter sequences) in one isolated zero-network, zero-codegen VM script using frozen \`page\` RPC methods: ${BROWSER_RUN_PAGE_METHODS.join(", ")} (max 20 steps, 60s timeout). Note: \`page.snapshot()\` returns an object \`{ url, text, ... }\`, not a raw string.`,
+      `Execute multi-step browser automation loops (pagination, table extraction, multi-filter sequences) in one isolated zero-network, zero-codegen VM script using frozen \`page\` RPC methods: ${BROWSER_RUN_PAGE_METHODS.join(", ")} (max 20 steps, 60s timeout). Never use bare DOM globals (\`document\`, \`window\`, \`fetch\`) directly. Exact signatures: \`page.evaluate(exprOrFn, ...args)\` accepts a JS string expression OR a pure function \`() => ...\` (no closures over VM variables; runs in the page DOM, read-only probed first — prefer broad selectors like \`a[href]\` or \`button\` filtered by text over guessing URL paths). \`page.click(target)\` (and \`hover\`, \`fill\`, \`type\`) accept either a string (\`"@e12"\` ref or CSS selector) OR an object \`{ role, name, text, selector, elementId, index, x, y }\` (\`fill\`/\`type\` take \`text\` as arg 2). \`page.snapshot()\` returns an object \`{ url, text, ... }\`, not a raw string.`,
     parameters: {
       type: "object",
       properties: {
@@ -1104,13 +1120,21 @@ export const EXTERNAL_MCP_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "external_mcp_tools",
     description:
-      "List tools exposed by a connected external MCP service along with their schemas and read-only annotations.",
+      "List tools exposed by a connected external MCP service. For large tool catalogs (>25 tools), pass `query` to filter matching tools with full inputSchema, or `includeSchemas: false` for a compact catalog.",
     parameters: {
       type: "object",
       properties: {
         serverId: {
           type: "string",
           description: "Connected MCP service ID (UUID), exact name, or namespace slug from external_mcp_servers.",
+        },
+        query: {
+          type: "string",
+          description: "Optional keyword filter matching tool names or descriptions (e.g. 'create page', 'search', 'issues').",
+        },
+        includeSchemas: {
+          type: "boolean",
+          description: "Include full JSON inputSchema for returned tools (defaults to true when filtered or <=25 tools).",
         },
         refresh: {
           type: "boolean",
@@ -1123,7 +1147,7 @@ export const EXTERNAL_MCP_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "external_mcp_call",
     description:
-      "Call a tool on a connected external MCP service. Mutating external tools require owner confirmation.",
+      "Call a tool on a connected external MCP service. Pass tool arguments via `argumentsJson` (preferred for complex/nested objects) or `arguments`. Mutating external tools require owner confirmation unless Autopilot mode is active.",
     parameters: {
       type: "object",
       properties: {
@@ -1135,11 +1159,15 @@ export const EXTERNAL_MCP_TOOL_DEFINITIONS: AgentToolDefinition[] = [
           type: "string",
           description: "Exact tool name returned by external_mcp_tools.",
         },
+        argumentsJson: {
+          type: "string",
+          description: "JSON string encoding the arguments object expected by the remote MCP tool (e.g. '{\"query\":\"test\"}'). Preferred for nested schemas and Gemini.",
+        },
         arguments: {
           type: "object",
           description: "JSON arguments object expected by the remote MCP tool.",
           properties: {
-            _: { type: "string", description: "Tool-specific arguments matching the remote MCP tool schema." },
+            _: { type: "string", description: "Optional JSON-encoded arguments object string when arbitrary object keys cannot be emitted directly." },
           },
         },
       },
@@ -1148,17 +1176,30 @@ export const EXTERNAL_MCP_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   },
 ];
 
-function findExternalServerConnection<T extends { id: string; name: string }>(
+function findExternalServerConnection<
+  T extends { id: string; name: string; status?: string; toolCount?: number },
+>(
   connections: readonly T[],
   serverRef: string,
 ): T | undefined {
   const lower = serverRef.toLowerCase();
-  return connections.find(
+  const matches = connections.filter(
     (c) =>
       c.id === serverRef ||
       c.name.toLowerCase() === lower ||
       c.name.toLowerCase().replace(/[^a-z0-9]+/g, "_") === lower,
   );
+  if (matches.length <= 1) return matches[0];
+  // Prefer live connected entries with discovered tools over stale/duplicate saved entries.
+  const rank = (c: T): number => {
+    let score = 0;
+    if (c.status === "connected") score += 100;
+    else if (c.status === "connecting") score += 50;
+    else if (c.status !== "error") score += 20;
+    score += Math.min(50, c.toolCount ?? 0);
+    return score;
+  };
+  return [...matches].sort((a, b) => rank(b) - rank(a))[0];
 }
 
 const PRESENTATION_TYPES = new Set([
@@ -1400,10 +1441,11 @@ async function resolveFlexibleTabTarget(
     }
   }
 
-  if (rawText || rawSelector) {
+  if (rawText || rawSelector || nameProvided) {
+    const queryText = rawText || (nameProvided ? String(input.name).trim() : "");
     const live = await tab.agentDOM.locateLiveTarget(
       {
-        ...(rawText ? { text: rawText } : {}),
+        ...(queryText ? { text: queryText } : {}),
         ...(rawSelector ? { selector: rawSelector } : {}),
         ...(roleProvided ? { role: String(input.role) } : {}),
         ...(idx !== undefined ? { index: idx } : {}),
@@ -1412,7 +1454,7 @@ async function resolveFlexibleTabTarget(
     );
     if (!live?.found) {
       throw new BrowserTargetChangedError(
-        `No visible element matched ${rawSelector ? `selector ${JSON.stringify(rawSelector)}` : `text ${JSON.stringify(rawText)}`}.`,
+        `No visible element matched ${rawSelector ? `selector ${JSON.stringify(rawSelector)}` : `text ${JSON.stringify(queryText)}`}.`,
       );
     }
     return {
@@ -1430,6 +1472,18 @@ async function resolveFlexibleTabTarget(
   throw new Error("Target requires elementId, role+name, text, selector, or (x, y) coordinates.");
 }
 
+const ALWAYS_LOCATED_ROLES = new Set([
+  "canvas",
+  "iframe",
+  "frame",
+  "embed",
+  "object",
+  "scroll_region",
+  "scrollbar",
+  "slider",
+  "graphics-document",
+]);
+
 function formatElementLocations(
   elements: Array<{
     elementId: string;
@@ -1439,12 +1493,15 @@ function formatElementLocations(
     bounds?: { x: number; y: number; width: number; height: number };
   }>,
   viewport: { width: number; height: number },
-  maxItems = 160,
+  opts: { includeAll?: boolean; maxItems?: number } = {},
 ): string {
   const vpW = viewport.width > 0 ? viewport.width : 1280;
   const vpH = viewport.height > 0 ? viewport.height : 800;
+  const includeAll = opts.includeAll === true;
+  const maxItems = opts.maxItems ?? (includeAll ? 160 : 40);
   const lines: string[] = [];
-  let totalVisible = 0;
+  let totalIncludedCandidates = 0;
+  let omittedRefCount = 0;
 
   for (const el of elements) {
     const b = el.bounds;
@@ -1454,7 +1511,17 @@ function formatElementLocations(
     const visRight = Math.min(vpW, b.x + b.width);
     const visBottom = Math.min(vpH, b.y + b.height);
     if (visRight <= visLeft || visBottom <= visTop) continue;
-    totalVisible += 1;
+    const roleRaw = (el.role || el.tag || "element").toLowerCase();
+    const hasName = Boolean(el.name && el.name.trim().length > 0);
+    const isHighValue =
+      includeAll ||
+      ALWAYS_LOCATED_ROLES.has(roleRaw) ||
+      !hasName;
+    if (!isHighValue) {
+      omittedRefCount += 1;
+      continue;
+    }
+    totalIncludedCandidates += 1;
     if (lines.length >= maxItems) continue;
     const cx = Math.round((visLeft + visRight) / 2);
     const cy = Math.round((visTop + visBottom) / 2);
@@ -1464,8 +1531,13 @@ function formatElementLocations(
       `${el.elementId} ${role}${name}: center=(${cx},${cy}) box=[${Math.round(b.x)},${Math.round(b.y)},${Math.round(b.width)},${Math.round(b.height)}]`,
     );
   }
-  if (totalVisible > lines.length) {
-    lines.push(`... (+${totalVisible - lines.length} more visible elements with bounds)`);
+  if (totalIncludedCandidates > lines.length) {
+    lines.push(`... (+${totalIncludedCandidates - lines.length} more matching visible elements with bounds)`);
+  }
+  if (!includeAll && lines.length > 0 && omittedRefCount > 0) {
+    lines.push(
+      `(${omittedRefCount} named @eN DOM controls omitted — click by @eN ref, or pass includeLocations: true for full coordinates.)`,
+    );
   }
   return lines.join("\n");
 }
@@ -2260,8 +2332,30 @@ export class ToolExecutor {
           }
           this.rateLimiter.recordRateLimitSuccess?.(check.normalized);
           const challengeHook = await this.evaluateChallengeHook(tab, sessionId, signal, opts.toolCallId);
+          let observeSection = "";
+          if (
+            input.observe !== false &&
+            !tab.isInternalPage() &&
+            !challengeHook.paused &&
+            typeof tab.agentDOM?.readPage === "function"
+          ) {
+            const read = await tab.agentDOM.readPage(false, signal, { full: true });
+            const { safeUrl, snapshotText } = this.syncAndFormatTabDiff(tab, read, true);
+            const locationsText = formatElementLocations(read.elements, read.viewport, {
+          includeAll: input.includeLocations === true,
+        });
+            observeSection = [
+              `Title: ${read.title}`,
+              `Viewport: ${read.viewport.width}x${read.viewport.height}`,
+              `Interactive elements (${read.elements.length}):`,
+              wrapUntrusted("interactive_elements", snapshotText),
+              ...(locationsText ? [wrapUntrusted("element_locations", locationsText)] : []),
+              ...(read.textSnippet ? [wrapUntrusted("page_text", read.textSnippet)] : []),
+            ].join("\n\n");
+            void safeUrl;
+          }
           return {
-            output: `Opened tab ${tab.id} at ${redactSensitiveUrlParams(tab.currentUrl)}${rate.notice ? `\nNotice: ${rate.notice}` : ""}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}`,
+            output: `Opened tab ${tab.id} at ${redactSensitiveUrlParams(tab.currentUrl)}${rate.notice ? `\nNotice: ${rate.notice}` : ""}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}${observeSection ? `\n\n${observeSection}` : ""}`,
           };
         } finally {
           rate.release?.();
@@ -2338,8 +2432,29 @@ export class ToolExecutor {
           }
           this.rateLimiter.recordRateLimitSuccess?.(check.normalized);
           const challengeHook = await this.evaluateChallengeHook(resolved.tab, sessionId, signal, opts.toolCallId);
+          let observeSection = "";
+          if (
+            input.observe !== false &&
+            !resolved.tab.isInternalPage() &&
+            !challengeHook.paused &&
+            typeof resolved.tab.agentDOM?.readPage === "function"
+          ) {
+            const read = await resolved.tab.agentDOM.readPage(false, signal, { full: true });
+            const { snapshotText } = this.syncAndFormatTabDiff(resolved.tab, read, true);
+            const locationsText = formatElementLocations(read.elements, read.viewport, {
+          includeAll: input.includeLocations === true,
+        });
+            observeSection = [
+              `Title: ${read.title}`,
+              `Viewport: ${read.viewport.width}x${read.viewport.height}`,
+              `Interactive elements (${read.elements.length}):`,
+              wrapUntrusted("interactive_elements", snapshotText),
+              ...(locationsText ? [wrapUntrusted("element_locations", locationsText)] : []),
+              ...(read.textSnippet ? [wrapUntrusted("page_text", read.textSnippet)] : []),
+            ].join("\n\n");
+          }
           return {
-            output: `Navigated ${resolved.tab.id} to ${redactSensitiveUrlParams(resolved.tab.currentUrl)}${rate.notice ? `\nNotice: ${rate.notice}` : ""}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}`,
+            output: `Navigated ${resolved.tab.id} to ${redactSensitiveUrlParams(resolved.tab.currentUrl)}${rate.notice ? `\nNotice: ${rate.notice}` : ""}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}${observeSection ? `\n\n${observeSection}` : ""}`,
           };
         } finally {
           rate.release?.();
@@ -2405,7 +2520,9 @@ export class ToolExecutor {
               ]
             : [];
 
-        const locationsText = formatElementLocations(read.elements, read.viewport);
+        const locationsText = formatElementLocations(read.elements, read.viewport, {
+          includeAll: input.includeLocations === true,
+        });
         const locationsSection = locationsText
           ? [
               `Element locations (exact visible CSS px; prefer @eN refs when clicking DOM elements):`,
@@ -2602,14 +2719,30 @@ export class ToolExecutor {
           { ignoreCase: input.ignoreCase !== false },
           signal,
         );
+        const scrollNote = res.scroll
+          ? ` (viewport scroll y=${res.scroll.y}/${res.scroll.maxY}px)`
+          : "";
+        const pagNote = res.paginationHints?.length
+          ? ` Pagination controls detected: ${res.paginationHints.map((h) => JSON.stringify(h)).join(", ")}.`
+          : "";
+        if (res.matches.length === 0) {
+          const moreHint =
+            res.scroll && res.scroll.y < res.scroll.maxY
+              ? " The page extends further below — try tab_scroll_until({ matchText }) or tab_scroll."
+              : " Try tab_scroll_until, clicking a pagination control, or searching without punctuation/prefix.";
+          return {
+            output: `No matches found in currently loaded DOM${scrollNote}.${pagNote}${moreHint}`,
+          };
+        }
+        const metaLine = scrollNote || pagNote ? `\n\nDOM state${scrollNote}.${pagNote}` : "";
         return {
           output:
-            res.matches.length === 0
-              ? "No matches found."
-              : wrapUntrusted(
-                  "text_matches",
-                  res.matches.map((m) => `L${m.index}: ${m.context}`).join("\n"),
-                ),
+            wrapUntrusted(
+              "text_matches",
+              res.matches
+                .map((m) => `L${m.index}${m.matchKind ? ` [${m.matchKind}]` : ""}: ${m.context}`)
+                .join("\n"),
+            ) + metaLine,
         };
       }
 
@@ -2729,6 +2862,7 @@ export class ToolExecutor {
         }
         const expectedVersion =
           typeof input.expectedVersion === "number" ? input.expectedVersion : undefined;
+        const urlBeforeClick = resolved.tab.currentUrl;
         let clickRes: { success: boolean; message: string };
         try {
           clickRes = target.elementId
@@ -2824,12 +2958,30 @@ export class ToolExecutor {
               isError: true,
             };
           }
-          if (input.observe === true) {
-            const read = await resolved.tab.agentDOM.readPage(false, signal, { full: false });
-            const { diffOut } = this.syncAndFormatTabDiff(resolved.tab, read, false);
-            return {
-              output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}\n\n${wrapUntrusted("page_diff", diffOut.text)}`,
-            };
+          const observeMode: "none" | "diff" | "auto" =
+            input.observe === false || input.observe === "false"
+              ? "none"
+              : input.observe === true || input.observe === "true" || input.observe === "diff"
+                ? "diff"
+                : "auto";
+          if (observeMode !== "none" && typeof resolved.tab.agentDOM?.readPage === "function") {
+            const settle = await resolved.tab.agentDOM
+              .waitForClickSettle?.(
+                urlBeforeClick,
+                observeMode === "auto" ? { maxWaitMs: 320, quietMs: 90, signal } : { signal },
+              )
+              .catch(() => undefined);
+            const urlChanged =
+              resolved.tab.currentUrl !== urlBeforeClick || Boolean(settle?.navigated);
+            const shouldRead =
+              observeMode === "diff" || urlChanged || Boolean(settle?.domMutated);
+            if (shouldRead) {
+              const read = await resolved.tab.agentDOM.readPage(false, signal, { full: false });
+              const { diffOut } = this.syncAndFormatTabDiff(resolved.tab, read, false);
+              return {
+                output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}\n\n${wrapUntrusted("page_diff", diffOut.text)}`,
+              };
+            }
           }
           if (challengeHook.notice) {
             return { output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${challengeHook.notice}` };
@@ -3057,6 +3209,7 @@ export class ToolExecutor {
             typeof input.expectedVersion === "number" ? input.expectedVersion : undefined,
           replace: Boolean(input.replace),
           humanLike: typeof input.humanLike === "boolean" ? input.humanLike : true,
+          autoFastCodeEditor: typeof input.humanLike !== "boolean",
           delayMs: typeof input.delayMs === "number" ? input.delayMs : undefined,
           submit,
           signal,
@@ -3964,30 +4117,79 @@ export class ToolExecutor {
                 return { page: await readObs(activeTab, true, stepSig!, step.selector) };
               }
               case "click": {
-                if (step.selector) {
+                const isRef = Boolean(step.selector && /^@?e\d+$/i.test(step.selector.trim()));
+                const hasObjectTarget = Boolean(step.role || step.name || step.text);
+                if (isRef && !hasObjectTarget) {
                   requireDomSuccess(
-                    await activeTab.agentDOM.clickElement(step.selector, { signal: stepSig }),
+                    await activeTab.agentDOM.clickElement(step.selector!, { signal: stepSig }),
+                  );
+                } else if (hasObjectTarget || (step.selector && !isRef)) {
+                  const target = await resolveFlexibleTabTarget(
+                    activeTab,
+                    {
+                      selector: step.selector && !isRef ? step.selector : undefined,
+                      role: step.role,
+                      name: step.name,
+                      text: step.text,
+                      index: step.index,
+                      x: step.x,
+                      y: step.y,
+                    },
+                    stepSig,
+                  );
+                  requireDomSuccess(
+                    target.elementId
+                      ? await activeTab.agentDOM.clickElement(target.elementId, { signal: stepSig })
+                      : await activeTab.agentDOM.clickAtAbsolute(Number(target.x), Number(target.y), {
+                          signal: stepSig,
+                        }),
                   );
                 } else if (step.x !== undefined && step.y !== undefined) {
                   requireDomSuccess(
                     await activeTab.agentDOM.clickAtAbsolute(step.x, step.y, { signal: stepSig }),
                   );
                 } else {
-                  throw new Error("Click step requires a selector or (x, y) coordinates.");
+                  throw new Error("Click step requires a selector, target object ({ role, name, text }), or (x, y) coordinates.");
                 }
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "fill":
               case "type": {
+                const isRef = Boolean(step.selector && /^@?e\d+$/i.test(step.selector.trim()));
+                const hasObjectTarget = Boolean(step.role || step.name);
+                let resolvedEl = step.selector;
+                let resolvedX = step.x;
+                let resolvedY = step.y;
+                if (hasObjectTarget || (step.selector && !isRef)) {
+                  const target = await resolveFlexibleTabTarget(
+                    activeTab,
+                    {
+                      selector: step.selector && !isRef ? step.selector : undefined,
+                      role: step.role,
+                      name: step.name,
+                      index: step.index,
+                      x: step.x,
+                      y: step.y,
+                    },
+                    stepSig,
+                    { textField: "textTarget" },
+                  );
+                  resolvedEl = target.elementId;
+                  resolvedX = target.x;
+                  resolvedY = target.y;
+                }
                 requireDomSuccess(
                   await activeTab.agentDOM.typeText(step.text ?? "", {
-                    elementId: step.selector,
+                    elementId: resolvedEl,
+                    x: resolvedX,
+                    y: resolvedY,
                     replace: step.action === "fill",
+                    autoFastCodeEditor: true,
                     signal: stepSig,
                   }),
                 );
-                const targetEntry = step.selector
-                  ? activeTab.agentDOM.getRef?.(step.selector)
+                const targetEntry = resolvedEl
+                  ? activeTab.agentDOM.getRef?.(resolvedEl)
                   : undefined;
                 this.recordTypedInput(
                   activeTab,
@@ -4030,12 +4232,35 @@ export class ToolExecutor {
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "hover": {
+                const isRef = Boolean(step.selector && /^@?e\d+$/i.test(step.selector.trim()));
+                const hasObjectTarget = Boolean(step.role || step.name || step.text);
+                let hoverEl = step.selector;
+                let hoverX = step.x;
+                let hoverY = step.y;
+                if (hasObjectTarget || (step.selector && !isRef)) {
+                  const target = await resolveFlexibleTabTarget(
+                    activeTab,
+                    {
+                      selector: step.selector && !isRef ? step.selector : undefined,
+                      role: step.role,
+                      name: step.name,
+                      text: step.text,
+                      index: step.index,
+                      x: step.x,
+                      y: step.y,
+                    },
+                    stepSig,
+                  );
+                  hoverEl = target.elementId;
+                  hoverX = target.x;
+                  hoverY = target.y;
+                }
                 requireDomSuccess(
                   await activeTab.agentDOM.hoverElement(
                     {
-                      elementId: step.selector,
-                      ...(typeof step.x === "number" ? { x: step.x } : {}),
-                      ...(typeof step.y === "number" ? { y: step.y } : {}),
+                      elementId: hoverEl,
+                      ...(typeof hoverX === "number" ? { x: hoverX } : {}),
+                      ...(typeof hoverY === "number" ? { y: hoverY } : {}),
                     },
                     stepSig,
                   ),
@@ -4180,7 +4405,11 @@ export class ToolExecutor {
         });
 
         if (typeof runOutcome === "string") {
-          return { output: runOutcome };
+          const emptyQueryHint =
+            /Result:\s*\[\s*\]\s*$/.test(runOutcome) && /querySelectorAll\s*\(/.test(code)
+              ? "\nHint: querySelectorAll returned 0 matches. Try querying broader tags (e.g. 'a[href]', 'button') and filtering by text/substring instead of guessing exact URL paths."
+              : "";
+          return { output: `${runOutcome}${emptyQueryHint}` };
         }
         if ("paused" in runOutcome) {
           return {
@@ -4603,10 +4832,47 @@ export class ToolExecutor {
         const refresh = input.refresh === true;
         const tools =
           refresh && this.integrations.refreshTools
-            ? await this.integrations.refreshTools(target.id)
-            : await this.integrations.listTools(target.id, refresh);
+            ? await this.integrations.refreshTools(target.id, signal)
+            : await this.integrations.listTools(target.id, refresh, signal);
+        const queryTokens = String(input.query ?? "")
+          .toLowerCase()
+          .trim()
+          .split(/[^a-z0-9]+/)
+          .filter(Boolean);
+        const filtered =
+          queryTokens.length > 0
+            ? tools.filter((t) => {
+                const hay = `${t.name} ${t.description ?? ""}`.toLowerCase();
+                return queryTokens.every((tok) => hay.includes(tok));
+              })
+            : tools;
+        const includeSchemas =
+          typeof input.includeSchemas === "boolean"
+            ? input.includeSchemas
+            : queryTokens.length > 0 || filtered.length <= 25;
+        if (includeSchemas) {
+          return {
+            output: wrapUntrusted("external_mcp_tools", JSON.stringify(filtered)),
+          };
+        }
+        const compact = filtered.map((t) => ({
+          name: t.name,
+          description: (t.description ?? "").slice(0, 180),
+          readOnly: t.readOnly,
+          required: Array.isArray((t.inputSchema as { required?: unknown })?.required)
+            ? (t.inputSchema as { required: string[] }).required
+            : [],
+        }));
         return {
-          output: wrapUntrusted("external_mcp_tools", JSON.stringify(tools)),
+          output: wrapUntrusted(
+            "external_mcp_tools",
+            JSON.stringify({
+              totalTools: tools.length,
+              returned: compact.length,
+              note: "Compact catalog returned to save context. Call external_mcp_tools with `query` (e.g. 'create page') to fetch full inputSchema for specific tools before calling external_mcp_call.",
+              tools: compact,
+            }),
+          ),
         };
       }
 
@@ -4616,10 +4882,24 @@ export class ToolExecutor {
         }
         let serverRef = String(input.serverId ?? "").trim();
         let toolName = String(input.toolName ?? "").trim();
-        let args =
-          input.arguments && typeof input.arguments === "object" && !Array.isArray(input.arguments)
-            ? (input.arguments as Record<string, unknown>)
-            : {};
+        let args: Record<string, unknown> = {};
+
+        const parseArgsJsonObject = (raw: string, fieldLabel: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } => {
+          const trimmed = raw.trim();
+          if (!trimmed) return { ok: true, value: {} };
+          try {
+            const parsed: unknown = JSON.parse(trimmed);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return { ok: false, error: `${fieldLabel} must decode to a JSON object.` };
+            }
+            return { ok: true, value: parsed as Record<string, unknown> };
+          } catch (parseErr) {
+            return {
+              ok: false,
+              error: `Invalid JSON in ${fieldLabel}: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+            };
+          }
+        };
 
         if (name.startsWith("mcp__")) {
           const rest = name.slice(5);
@@ -4630,6 +4910,25 @@ export class ToolExecutor {
           serverRef = rest.slice(0, sepIdx);
           toolName = rest.slice(sepIdx + 2);
           args = input;
+        } else if (typeof input.argumentsJson === "string" && input.argumentsJson.trim()) {
+          const parsed = parseArgsJsonObject(input.argumentsJson, "argumentsJson");
+          if (!parsed.ok) return { output: parsed.error, isError: true };
+          args = parsed.value;
+        } else if (typeof input.arguments === "string") {
+          const parsed = parseArgsJsonObject(input.arguments, "arguments");
+          if (!parsed.ok) return { output: parsed.error, isError: true };
+          args = parsed.value;
+        } else if (input.arguments && typeof input.arguments === "object" && !Array.isArray(input.arguments)) {
+          const rawObj = input.arguments as Record<string, unknown>;
+          const keys = Object.keys(rawObj);
+          if (keys.length === 1 && keys[0] === "_" && typeof rawObj._ === "string") {
+            // Unwrap Gemini-sanitized placeholder wrapper `{ "_": "{...}" }` cleanly.
+            const parsed = parseArgsJsonObject(rawObj._, "arguments._");
+            if (!parsed.ok) return { output: parsed.error, isError: true };
+            args = parsed.value;
+          } else {
+            args = rawObj;
+          }
         }
 
         if (!serverRef || !toolName) {
@@ -4642,7 +4941,7 @@ export class ToolExecutor {
           return { output: `External MCP server "${serverRef}" was not found.`, isError: true };
         }
 
-        const tools = await this.integrations.listTools(target.id);
+        const tools = await this.integrations.listTools(target.id, false, signal);
         const selected = tools.find((t) => t.name === toolName);
         if (!selected) {
           return {
@@ -4652,12 +4951,12 @@ export class ToolExecutor {
         }
 
         if (!selected.readOnly) {
-          await gate?.admit(true);
           const permMode = this.getSettings()?.ai?.permissionMode ?? "ask_necessary";
           let approved = false;
           if (permMode === "autopilot") {
             approved = true;
           } else if (this.confirmExternalMcpTool) {
+            await gate?.admit(true);
             approved = await this.confirmExternalMcpTool({
               serverId: target.id,
               serverName: target.name,
@@ -4677,6 +4976,7 @@ export class ToolExecutor {
             if (coveredByTrust) {
               approved = true;
             } else {
+              await gate?.admit(true);
               const argPreview = JSON.stringify(args).slice(0, 300);
               const res = await this.userRequests.requestQuestion({
                 sessionId,

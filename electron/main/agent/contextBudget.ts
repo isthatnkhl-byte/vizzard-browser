@@ -341,3 +341,68 @@ export function pruneEarlierResults(
   });
   return { turns: pruned, prunedCount };
 }
+
+const SNAPSHOT_TOOL_NAMES = new Set(["tab_read", "tab_diff"]);
+const SUPERSEDE_TRIGGER_NAMES = new Set(["tab_read", "tab_diff", "tab_navigate"]);
+const COLLAPSE_MIN_CHARS = 400;
+
+/**
+ * Collapses superseded `tab_read` / `tab_diff` results on the same `tabId` once a later
+ * `tab_navigate`, `tab_read`, or `tab_diff` executes on that tab. Leaves the newest snapshot
+ * per tab and multi-tab comparisons intact while keeping stored conversation history untouched.
+ */
+export function collapseSupersededTabSnapshots<T extends TimestampedConversationTurn>(
+  turns: T[],
+  minChars = COLLAPSE_MIN_CHARS,
+): { turns: T[]; collapsedCount: number } {
+  const callTabById = new Map<string, string>();
+  for (const turn of turns) {
+    if (turn.role === "assistant" && turn.toolCalls?.length) {
+      for (const tc of turn.toolCalls) {
+        const rawTab = tc.input?.tabId;
+        if (typeof rawTab === "string" && rawTab.trim()) {
+          callTabById.set(tc.id, rawTab.trim());
+        }
+      }
+    }
+  }
+
+  const seenLaterTabs = new Set<string>();
+  let collapsedCount = 0;
+  const nextTurns = [...turns];
+
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = turns[i]!;
+    if (turn.role !== "user" || !turn.toolResults?.length) continue;
+
+    let changed = false;
+    const nextResults = [...turn.toolResults];
+    for (let j = turn.toolResults.length - 1; j >= 0; j -= 1) {
+      const tr = turn.toolResults[j]!;
+      const tabId = callTabById.get(tr.id);
+      if (!tabId) continue;
+
+      if (
+        SNAPSHOT_TOOL_NAMES.has(tr.name) &&
+        !tr.isError &&
+        seenLaterTabs.has(tabId) &&
+        tr.output.length > minChars
+      ) {
+        changed = true;
+        collapsedCount += 1;
+        nextResults[j] = {
+          ...tr,
+          output: `[Earlier ${tr.name} snapshot on ${tabId} (${tr.output.length} chars) superseded by a newer navigation or read on the same tab.]`,
+        };
+      }
+      if (SUPERSEDE_TRIGGER_NAMES.has(tr.name) && !tr.isError) {
+        seenLaterTabs.add(tabId);
+      }
+    }
+    if (changed) {
+      nextTurns[i] = { ...turn, toolResults: nextResults };
+    }
+  }
+
+  return { turns: collapsedCount > 0 ? nextTurns : turns, collapsedCount };
+}

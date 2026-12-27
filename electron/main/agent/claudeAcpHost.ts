@@ -1,12 +1,23 @@
 import crypto from "node:crypto";
-import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { AiEffortLevel, CliAgentProviderKind } from "../../../shared/types";
-import type { AgentToolDefinition, ModelStreamEvent } from "../ports";
+import type { AgentToolDefinition, ModelStreamEvent, ModelStreamUsage } from "../ports";
 import { toModelRequestError } from "./failureTaxonomy";
 import { AGENT_TOOL_DEFINITIONS } from "./toolExecutor";
 
-const CLI_STREAM_SILENCE_MS = 10 * 60_000;
+const CLI_STREAM_SILENCE_MS = 2 * 60_000;
+const PERSISTENT_CLI_IDLE_TTL_MS = 5 * 60_000;
+const PERSISTENT_CLI_MAX_SESSIONS = 4;
+
+export interface PersistentCliTurnOptions {
+  sessionKey: string;
+  systemSignature: string;
+  dynamicSuffix?: string;
+  serializedTurns: Array<{ role: string; text: string }>;
+}
 
 export interface ClaudeAcpMcpServerConfig {
   command: string;
@@ -27,7 +38,9 @@ export interface ClaudeAcpRunOptions {
   mcpConfigPath?: string;
   streamEvents?: boolean;
   silenceTimeoutMs?: number;
+  persistent?: PersistentCliTurnOptions;
   onDelta?: (textDelta: string) => void;
+  onUsage?: (usage: ModelStreamUsage) => void;
 }
 
 export interface CliAgentPreset {
@@ -36,6 +49,7 @@ export interface CliAgentPreset {
   readonly defaultExecutable: string;
   readonly defaultModel: string;
   readonly apiKeyEnvVar?: string;
+  readonly supportsPersistentStreamJson?: boolean;
   buildArgs(opts: ClaudeAcpRunOptions): string[];
   formatStdinInput?(prompt: string, opts: ClaudeAcpRunOptions): string;
 }
@@ -61,12 +75,16 @@ export const CLI_AGENT_PRESETS: Record<CliAgentProviderKind, CliAgentPreset> = {
     defaultExecutable: "agy",
     defaultModel: "gemini-2.5-pro",
     apiKeyEnvVar: "GEMINI_API_KEY",
+    supportsPersistentStreamJson: true,
     buildArgs(opts) {
       const args = ["--input-format", "stream-json", "--output-format", "stream-json"];
-      if (opts.model?.trim()) {
-        args.push("--model", opts.model.trim());
+      const modelId = opts.model?.trim();
+      if (modelId) {
+        args.push("--model", modelId);
       }
-      const mappedEffort = opts.effort ? VALID_CLI_EFFORT[opts.effort] : undefined;
+      const hasSuffixEffort = Boolean(modelId && /-(low|medium|high|xhigh)$/i.test(modelId));
+      const mappedEffort =
+        !hasSuffixEffort && opts.effort ? VALID_CLI_EFFORT[opts.effort] : undefined;
       if (mappedEffort) {
         args.push("--effort", mappedEffort);
       }
@@ -238,16 +256,18 @@ export function formatVizzardCliToolsSection(
   }));
   return [
     "<vizzard_cli_tools>",
-    "IMPORTANT: You are connected directly to Vizzard (a live desktop Chromium browser) and HAVE FULL LIVE CONTROL over browser tabs, pages, PDFs, DOM elements, clicks, dragging, typing, scrolling, screenshots, and background tasks via ONLY the Vizzard tools listed below.",
+    "IMPORTANT: You are connected directly to Vizzard (a live desktop Chromium browser) and HAVE FULL LIVE CONTROL over browser tabs, pages, PDFs, DOM elements, clicks, dragging, typing, scrolling, and background tasks via ONLY the Vizzard tools listed below.",
     "RULES:",
     "1. NEVER claim you do not have browser-tab tools or cannot inspect/open/control live tabs. You DO have them here.",
     "2. STRICTLY FORBIDDEN: NEVER invoke any of your own built-in IDE/CLI/assistant tools (such as `run_command`, `view_file`, `list_dir`, `grep_search`, `find_by_name`, `write_to_file`, `read_url_content`, `search_web`, `open_browser_url`, `read_browser_page`, `browser_*`, `call_mcp_tool`, or `invoke_subagent`). Headless CLI mode auto-denies built-in tools and aborts with empty output.",
-    "3. Whenever a task requires inspecting or acting on any open webpage, PDF, document, Telegram/chat message, screenshot, click, drag, type, scroll, wait, or background web task, ALWAYS invoke Vizzard tools below.",
-    "4. To invoke one or more Vizzard tools, output a fenced block with tag `vizzard_tool_call` containing valid JSON `{ \"name\": \"<tool_name>\", \"input\": { ... } }` (or a JSON array of calls), and then STOP your message immediately so Vizzard executes them and returns `<vizzard_tool_result>` on the next turn:",
+    "3. Whenever a task requires inspecting or acting on any open webpage, PDF, document, Telegram/chat message, click, drag, type, scroll, wait, or background web task, ALWAYS invoke Vizzard tools below.",
+    "4. TEXT-ONLY SCREENSHOT LIMIT: Headless CLI mode cannot view screenshot pixels (`tab_screenshot` output is stripped to a text placeholder). Do NOT waste turns calling `tab_screenshot` expecting to read images; use `tab_read`, `tab_find_by_text`, `tab_scroll_until`, `tab_scroll`, `tab_read({ selector })`, or `tab_run` instead.",
+    "5. FEWER TURNS & LONG PAGES: `tab_open` and `tab_navigate` return the initial snapshot automatically (`observe` defaults to `true`, pass `false` to skip), and `tab_click` defaults to `observe: \"auto\"` (brief settle wait + compact `page_diff` on navigation/DOM change). Also pass `observe: true` on `tab_type` or `tab_scroll` whenever you need to inspect immediately afterward — skip separate `tab_read` turns! Batch predictable action pairs in one `vizzard_tool_call` JSON array (e.g. `tab_type` with `humanLike: false` for fast chunked code-editor insertion + `tab_click` Submit). After Submit or SPA actions, ALWAYS pass event conditions to `tab_wait` (`text`, `selector`, or `url`, e.g. `text: \"Accepted\"`) instead of blind `waitMs` delays. Prefer `tab_read({ selector })` or `tab_read({ full: false })` when you only need a heading, form, or result banner. On long/paginated pages, prefer `tab_scroll_until({ matchText })` or a single `tab_run` loop (`page.evaluate(\"<expr>\" | () => ...)` with no VM closures and `page.click(\"<selector>\" | { role, name, text, elementId })`; never bare `document`/`window`/`fetch` globals) instead of repeating `Load More` + `tab_find_by_text`.",
+    "6. To invoke one or more Vizzard tools, output a fenced block with tag `vizzard_tool_call` containing valid JSON `{ \"name\": \"<tool_name>\", \"input\": { ... } }` (or a JSON array of calls), and then STOP your message immediately so Vizzard executes them and returns `<vizzard_tool_result>` on the next turn:",
     "```vizzard_tool_call",
     '{"name": "tab_open", "input": {"url": "https://www.google.com"}}',
     "```",
-    "5. Only write your final user-facing answer once no further Vizzard tool calls are needed.",
+    "7. Only write your final user-facing answer once no further Vizzard tool calls are needed.",
     "",
     "AVAILABLE VIZZARD TOOLS:",
     JSON.stringify(compactTools),
@@ -381,6 +401,7 @@ export function extractCliStreamEvent(line: string): {
   error?: string;
   deniedActions?: string[];
   toolError?: { toolName?: string; message?: string };
+  usage?: ModelStreamUsage;
 } {
   const trimmed = line.trim();
   if (!trimmed) return {};
@@ -469,7 +490,26 @@ export function extractCliStreamEvent(line: string): {
           response?: unknown;
           error?: unknown;
           denied_actions?: Array<{ action?: unknown; display_name?: unknown }>;
+          usage?: {
+            input_tokens?: unknown;
+            output_tokens?: unknown;
+            cache_read_tokens?: unknown;
+            total_tokens?: unknown;
+          };
         };
+        const usage =
+          resObj.usage && typeof resObj.usage === "object"
+            ? {
+                inputTokens: Number(resObj.usage.input_tokens ?? 0) || 0,
+                outputTokens: Number(resObj.usage.output_tokens ?? 0) || 0,
+                ...(typeof resObj.usage.cache_read_tokens === "number"
+                  ? { cacheReadTokens: resObj.usage.cache_read_tokens }
+                  : {}),
+                ...(typeof resObj.usage.total_tokens === "number"
+                  ? { totalTokens: resObj.usage.total_tokens }
+                  : {}),
+              }
+            : undefined;
         const deniedActions = Array.isArray(resObj.denied_actions)
           ? resObj.denied_actions
               .map((d) =>
@@ -482,16 +522,23 @@ export function extractCliStreamEvent(line: string): {
               .filter(Boolean)
           : [];
         if (resObj.status === "ERROR" && typeof resObj.error === "string" && resObj.error) {
-          return deniedActions.length > 0
-            ? { error: resObj.error, deniedActions }
-            : { error: resObj.error };
+          return {
+            error: resObj.error,
+            ...(usage ? { usage } : {}),
+            ...(deniedActions.length > 0 ? { deniedActions } : {}),
+          };
         }
         if (typeof resObj.response === "string") {
-          return deniedActions.length > 0
-            ? { finalResult: resObj.response, deniedActions }
-            : { finalResult: resObj.response };
+          return {
+            finalResult: resObj.response,
+            ...(usage ? { usage } : {}),
+            ...(deniedActions.length > 0 ? { deniedActions } : {}),
+          };
         }
-        return deniedActions.length > 0 ? { deniedActions } : {};
+        return {
+          ...(usage ? { usage } : {}),
+          ...(deniedActions.length > 0 ? { deniedActions } : {}),
+        };
       }
       if (ev.event === "init") {
         return {};
@@ -545,10 +592,391 @@ export function extractCliStreamEvent(line: string): {
   }
 }
 
+type AttemptOutcome =
+  | { kind: "ok"; text: string; usage?: ModelStreamUsage }
+  | { kind: "retry_effort"; reason: string }
+  | { kind: "retry_denied"; reason: string; deniedList: string }
+  | { kind: "error"; error: Error; emittedAnyDelta?: boolean };
+
+interface PersistentTurnState {
+  streamEvents: boolean;
+  onDelta?: (delta: string) => void;
+  onUsage?: (usage: ModelStreamUsage) => void;
+  streamedText: string;
+  finalResultText: string;
+  streamResultError: string;
+  deniedTools: Set<string>;
+  lastToolError: string;
+  lastUsage?: ModelStreamUsage;
+  silenceTimedOut: boolean;
+  silenceTimer?: ReturnType<typeof setTimeout>;
+  timeoutMs: number;
+  allowEffortRetry: boolean;
+  allowDeniedRetry: boolean;
+  effort?: AiEffortLevel;
+  secrets: string[];
+  presetLabel: string;
+  presetId: CliAgentProviderKind;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  resolve: (outcome: AttemptOutcome) => void;
+  reject: (err: unknown) => void;
+  settled: boolean;
+  nextPrefixHashes: string[];
+  nextDynamicSuffixHash: string;
+  emittedAnyDelta: boolean;
+}
+
+interface PersistentCliSession {
+  key: string;
+  configSignature: string;
+  signature: string;
+  child: ChildProcessWithoutNullStreams;
+  stdoutDecoder: StringDecoder;
+  stderrDecoder: StringDecoder;
+  lineBuf: string;
+  stderr: string;
+  alive: boolean;
+  busy: boolean;
+  lastUsedAt: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+  prefixHashes: string[];
+  lastDynamicSuffixHash: string;
+  pending: PersistentTurnState | null;
+}
+
+const PERSISTENT_CLI_SESSIONS = new Map<string, PersistentCliSession>();
+let STANDBY_CLI_SESSION: PersistentCliSession | null = null;
+const STANDBY_CLI_SESSION_KEY = "__vz_standby__";
+
+function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function computePersistentConfigSignature(
+  preset: CliAgentPreset,
+  exe: string,
+  opts: Omit<ClaudeAcpRunOptions, "prompt">,
+): string {
+  return sha256Hex(
+    JSON.stringify([
+      preset.id,
+      exe,
+      opts.model?.trim() || "",
+      opts.effort || "off",
+      opts.apiKey?.trim() ? sha256Hex(opts.apiKey.trim()) : "",
+      opts.mcpConfigPath?.trim() || "",
+      opts.mcpServer ? JSON.stringify(opts.mcpServer) : "",
+    ]),
+  );
+}
+
+function computePersistentSignature(
+  configSignature: string,
+  opts: ClaudeAcpRunOptions,
+): string {
+  const toolNames = (opts.tools ?? []).map((t) => t.name).sort().join(",");
+  return sha256Hex(
+    JSON.stringify([
+      configSignature,
+      toolNames,
+      opts.persistent?.systemSignature || "",
+    ]),
+  );
+}
+
+export function resolveCliSpawnCommand(
+  exe: string,
+  args: string[],
+): { file: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  if (process.platform !== "win32") {
+    return { file: exe, args };
+  }
+  const trimmed = exe.trim();
+  const hasSep = /[\\/]/.test(trimmed);
+  let resolved = trimmed;
+  if (!hasSep) {
+    const extList = path.extname(trimmed) ? [""] : [".exe", ".com", ".cmd", ".bat"];
+    const dirs = (process.env.PATH || process.env.Path || "")
+      .split(path.delimiter)
+      .map((d) => d.trim().replace(/^"|"$/g, ""))
+      .filter(Boolean);
+    if (trimmed.toLowerCase() === "agy" && process.env.LOCALAPPDATA) {
+      dirs.unshift(path.join(process.env.LOCALAPPDATA, "agy", "bin"));
+    }
+    outer: for (const dir of dirs) {
+      for (const ext of extList) {
+        const candidate = path.join(dir, `${trimmed}${ext}`);
+        try {
+          if (fs.statSync(candidate).isFile()) {
+            resolved = candidate;
+            break outer;
+          }
+        } catch {
+          // Continue searching PATH
+        }
+      }
+    }
+  }
+  const lower = resolved.toLowerCase();
+  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+    const quoteCmd = (v: string) =>
+      /[\s"&|<>^()]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+    const comspec = process.env.ComSpec || "cmd.exe";
+    const cmdLine = [quoteCmd(resolved), ...args.map(quoteCmd)].join(" ");
+    return {
+      file: comspec,
+      args: ["/d", "/s", "/c", `"${cmdLine}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { file: resolved, args };
+}
+
+function killCliProcess(child: ChildProcessWithoutNullStreams, graceful: boolean): void {
+  if (graceful) {
+    try {
+      child.stdin.end();
+    } catch {
+      // Ignore already closed stdin
+    }
+    const forceTimer = setTimeout(() => {
+      killCliProcess(child, false);
+    }, 1_200);
+    forceTimer.unref?.();
+    return;
+  }
+  try {
+    child.stdin.destroy();
+  } catch {
+    // Ignore
+  }
+  if (process.platform === "win32" && typeof child.pid === "number" && child.exitCode === null) {
+    try {
+      execFile("taskkill", ["/T", "/F", "/PID", String(child.pid)], { windowsHide: true }, () => {});
+    } catch {
+      // Fallback to child.kill() below
+    }
+  }
+  try {
+    child.kill();
+  } catch {
+    // Ignore kill error on already exited child
+  }
+}
+
+function clearPersistentTurnTimers(turn: PersistentTurnState): void {
+  if (turn.silenceTimer) {
+    clearTimeout(turn.silenceTimer);
+    turn.silenceTimer = undefined;
+  }
+  if (turn.onAbort) {
+    turn.signal?.removeEventListener("abort", turn.onAbort);
+    turn.onAbort = undefined;
+  }
+}
+
+function disposeSessionRecord(session: PersistentCliSession, graceful = true): void {
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer);
+    session.idleTimer = undefined;
+  }
+  if (PERSISTENT_CLI_SESSIONS.get(session.key) === session) {
+    PERSISTENT_CLI_SESSIONS.delete(session.key);
+  }
+  if (STANDBY_CLI_SESSION === session) {
+    STANDBY_CLI_SESSION = null;
+  }
+  if (!session.alive) return;
+  session.alive = false;
+  if (session.pending && !session.pending.settled) {
+    const turn = session.pending;
+    session.pending = null;
+    turn.settled = true;
+    clearPersistentTurnTimers(turn);
+    turn.resolve({
+      kind: "error",
+      emittedAnyDelta: turn.emittedAnyDelta,
+      error: toModelRequestError(
+        `${turn.presetLabel} session was closed before completing the turn.`,
+        false,
+        turn.secrets,
+      ),
+    });
+  }
+  killCliProcess(session.child, graceful);
+}
+
+function armSessionIdleTimer(session: PersistentCliSession): void {
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer);
+    session.idleTimer = undefined;
+  }
+  if (!session.alive || session.busy) return;
+  session.idleTimer = setTimeout(() => {
+    disposeSessionRecord(session, true);
+  }, PERSISTENT_CLI_IDLE_TTL_MS);
+  session.idleTimer.unref?.();
+}
+
+function evictOverflowSessions(): void {
+  while (PERSISTENT_CLI_SESSIONS.size >= PERSISTENT_CLI_MAX_SESSIONS) {
+    let oldest: PersistentCliSession | null = null;
+    for (const s of PERSISTENT_CLI_SESSIONS.values()) {
+      if (s.busy) continue;
+      if (!oldest || s.lastUsedAt < oldest.lastUsedAt) oldest = s;
+    }
+    if (!oldest) break;
+    disposeSessionRecord(oldest, true);
+  }
+}
+
+export function disposePersistentCliSession(sessionKey: string): void {
+  if (!sessionKey) return;
+  const session = PERSISTENT_CLI_SESSIONS.get(sessionKey);
+  if (session) disposeSessionRecord(session, true);
+}
+
+export function disposeStandbyCliSession(): void {
+  if (STANDBY_CLI_SESSION) {
+    disposeSessionRecord(STANDBY_CLI_SESSION, false);
+  }
+}
+
+export function disposeAllPersistentCliSessions(): void {
+  disposeStandbyCliSession();
+  for (const session of [...PERSISTENT_CLI_SESSIONS.values()]) {
+    disposeSessionRecord(session, false);
+  }
+}
+
+export function getPersistentCliSessionCount(): number {
+  return PERSISTENT_CLI_SESSIONS.size;
+}
+
+export function hasStandbyCliSession(): boolean {
+  return Boolean(STANDBY_CLI_SESSION?.alive && !STANDBY_CLI_SESSION.busy);
+}
+
+/**
+ * Pre-spawns a single standby CLI subprocess (e.g. `agy.exe --input-format stream-json`)
+ * so its ~6s init completes before the user submits Turn 1 of a new chat.
+ * Note: `agy.exe --server` rejects headless `stream-json` mode, so standby pre-warming
+ * is the supported way to eliminate Turn 1 cold startup.
+ */
+export function prewarmPersistentCliSession(
+  opts: Omit<ClaudeAcpRunOptions, "prompt" | "persistent">,
+): boolean {
+  const preset = resolveCliPreset(opts.agentProvider);
+  if (!preset.supportsPersistentStreamJson || !preset.formatStdinInput) {
+    disposeStandbyCliSession();
+    return false;
+  }
+  const host = new ClaudeAcpHost();
+  let exe: string;
+  try {
+    exe = host.resolveExecutable({ ...opts, prompt: "" });
+  } catch {
+    return false;
+  }
+  const configSignature = computePersistentConfigSignature(preset, exe, opts);
+  if (
+    STANDBY_CLI_SESSION &&
+    STANDBY_CLI_SESSION.alive &&
+    !STANDBY_CLI_SESSION.busy &&
+    STANDBY_CLI_SESSION.configSignature === configSignature
+  ) {
+    armSessionIdleTimer(STANDBY_CLI_SESSION);
+    return false;
+  }
+  disposeStandbyCliSession();
+  const standby = host.spawnPersistentSessionRecord(
+    preset,
+    exe,
+    { ...opts, prompt: "" },
+    STANDBY_CLI_SESSION_KEY,
+    configSignature,
+    configSignature,
+    true,
+  );
+  STANDBY_CLI_SESSION = standby;
+  armSessionIdleTimer(standby);
+  return true;
+}
+
+function buildOutcomeFromTurn(
+  turn: PersistentTurnState,
+  stderrText: string,
+  exitCode: number | null,
+): AttemptOutcome {
+  if (turn.silenceTimedOut) {
+    return {
+      kind: "error",
+      emittedAnyDelta: turn.emittedAnyDelta,
+      error: toModelRequestError(
+        `${turn.presetLabel} stopped responding for ${turn.timeoutMs / 1000} seconds, so the request timed out. [request phase: stream]`,
+        false,
+        turn.secrets,
+      ),
+    };
+  }
+  const rawErr = turn.streamResultError || stderrText.trim();
+  const isCleanTurn = exitCode === null ? !turn.streamResultError : exitCode === 0 && !turn.streamResultError;
+  if (isCleanTurn) {
+    const text =
+      turn.finalResultText && turn.finalResultText.length > turn.streamedText.length
+        ? turn.finalResultText
+        : turn.streamedText || turn.finalResultText;
+    if (text.trim()) {
+      return { kind: "ok", text, ...(turn.lastUsage ? { usage: turn.lastUsage } : {}) };
+    }
+    if (turn.allowDeniedRetry && turn.deniedTools.size > 0) {
+      return {
+        kind: "retry_denied",
+        reason: turn.lastToolError || "Built-in CLI tools were auto-denied in headless mode.",
+        deniedList: [...turn.deniedTools].join(", "),
+      };
+    }
+    const deniedNote =
+      turn.deniedTools.size > 0
+        ? ` Headless mode auto-denied built-in CLI tool(s): ${[...turn.deniedTools].join(", ")}.`
+        : "";
+    const toolErrNote = turn.lastToolError ? ` Detail: ${turn.lastToolError}` : "";
+    const stderrDetail = stderrText.trim() ? ` Stderr: ${stderrText.trim().slice(0, 240)}` : "";
+    const message = deniedNote
+      ? `${turn.presetLabel} returned an empty response.${deniedNote}${toolErrNote}`
+      : `${turn.presetLabel} returned an empty response.${stderrDetail}`;
+    return {
+      kind: "error",
+      emittedAnyDelta: turn.emittedAnyDelta,
+      error: toModelRequestError(message, false, turn.secrets),
+    };
+  }
+  if (
+    turn.allowEffortRetry &&
+    turn.presetId === "antigravity-cli" &&
+    turn.effort &&
+    turn.effort !== "off" &&
+    /--effort is not supported|invalid model selection.*--effort/i.test(rawErr)
+  ) {
+    return { kind: "retry_effort", reason: rawErr };
+  }
+  return {
+    kind: "error",
+    emittedAnyDelta: turn.emittedAnyDelta,
+    error: toModelRequestError(
+      rawErr || `${turn.presetLabel} exited with code ${exitCode}`,
+      false,
+      turn.secrets,
+    ),
+  };
+}
+
 /**
  * Local CLI Agent Host (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, Custom CLI):
  * Pipes prompts safely over stdin instead of CLI args so untrusted web content can never
  * trigger Windows cmd.exe metacharacter injection, and normalizes all CLI output streams.
+ * Supports persistent multi-turn `stream-json` sessions for CLIs that opt in (e.g. `agy`).
  */
 export class ClaudeAcpHost {
   buildCliArgs(opts: ClaudeAcpRunOptions): string[] {
@@ -573,6 +1001,376 @@ export class ClaudeAcpHost {
     return exe;
   }
 
+  spawnPersistentSessionRecord(
+    preset: CliAgentPreset,
+    exe: string,
+    opts: ClaudeAcpRunOptions,
+    key: string,
+    configSignature: string,
+    signature: string,
+    isStandby = false,
+  ): PersistentCliSession {
+    if (!isStandby) {
+      evictOverflowSessions();
+    }
+    const args = this.buildCliArgs(opts);
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (opts.apiKey?.trim() && preset.apiKeyEnvVar) {
+      env[preset.apiKeyEnvVar] = opts.apiKey.trim();
+    }
+    const cmd = resolveCliSpawnCommand(exe, args);
+    const child = spawn(cmd.file, cmd.args, {
+      env,
+      shell: false,
+      ...(cmd.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const session: PersistentCliSession = {
+      key,
+      configSignature,
+      signature,
+      child,
+      stdoutDecoder: new StringDecoder("utf8"),
+      stderrDecoder: new StringDecoder("utf8"),
+      lineBuf: "",
+      stderr: "",
+      alive: true,
+      busy: false,
+      lastUsedAt: Date.now(),
+      prefixHashes: [],
+      lastDynamicSuffixHash: "",
+      pending: null,
+    };
+
+    const armTurnSilence = (turn: PersistentTurnState) => {
+      if (turn.silenceTimer) clearTimeout(turn.silenceTimer);
+      turn.silenceTimer = setTimeout(() => {
+        turn.silenceTimedOut = true;
+        disposeSessionRecord(session, false);
+      }, turn.timeoutMs);
+      turn.silenceTimer.unref?.();
+    };
+
+    const handleLine = (line: string) => {
+      const turn = session.pending;
+      if (!turn || turn.settled || !line.trim()) return;
+      const parsed = extractCliStreamEvent(line);
+      if (parsed.error) turn.streamResultError = parsed.error;
+      if (parsed.usage) {
+        turn.lastUsage = parsed.usage;
+        turn.onUsage?.(parsed.usage);
+      }
+      if (parsed.deniedActions) {
+        for (const a of parsed.deniedActions) turn.deniedTools.add(a);
+      }
+      if (parsed.toolError) {
+        if (parsed.toolError.toolName) turn.deniedTools.add(parsed.toolError.toolName);
+        if (parsed.toolError.message) turn.lastToolError = parsed.toolError.message;
+      }
+      if (parsed.delta) {
+        turn.streamedText += parsed.delta;
+        turn.emittedAnyDelta = true;
+        if (turn.streamEvents) turn.onDelta?.(parsed.delta);
+      } else if (parsed.finalResult) {
+        turn.finalResultText = parsed.finalResult;
+        if (turn.streamEvents && parsed.finalResult.length > turn.streamedText.length) {
+          if (!turn.streamedText) {
+            turn.streamedText = parsed.finalResult;
+            turn.emittedAnyDelta = true;
+            turn.onDelta?.(parsed.finalResult);
+          } else if (parsed.finalResult.startsWith(turn.streamedText)) {
+            const tail = parsed.finalResult.slice(turn.streamedText.length);
+            turn.streamedText = parsed.finalResult;
+            if (tail) {
+              turn.emittedAnyDelta = true;
+              turn.onDelta?.(tail);
+            }
+          }
+        }
+      }
+      let turnCompleted = false;
+      try {
+        const rawEv = JSON.parse(line) as { event?: unknown; result?: unknown };
+        turnCompleted = rawEv?.event === "result" && Boolean(rawEv?.result && typeof rawEv.result === "object");
+      } catch {
+        turnCompleted = false;
+      }
+      if (turnCompleted) {
+        session.pending = null;
+        session.busy = false;
+        session.lastUsedAt = Date.now();
+        turn.settled = true;
+        clearPersistentTurnTimers(turn);
+        const outcome = buildOutcomeFromTurn(turn, session.stderr, null);
+        session.stderr = "";
+        if (outcome.kind === "ok") {
+          session.prefixHashes = turn.nextPrefixHashes;
+          session.lastDynamicSuffixHash = turn.nextDynamicSuffixHash;
+          armSessionIdleTimer(session);
+        } else {
+          disposeSessionRecord(session, true);
+        }
+        turn.resolve(outcome);
+      }
+    };
+
+    child.stdout.on("data", (d: Buffer | string) => {
+      if (session.pending && !session.pending.settled) {
+        armTurnSilence(session.pending);
+      }
+      const chunk = typeof d === "string" ? d : session.stdoutDecoder.write(d);
+      session.lineBuf += chunk;
+      const lines = session.lineBuf.split(/\r?\n/);
+      session.lineBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        handleLine(line);
+      }
+    });
+
+    child.stderr.on("data", (d: Buffer | string) => {
+      if (session.pending && !session.pending.settled) {
+        armTurnSilence(session.pending);
+      }
+      session.stderr += typeof d === "string" ? d : session.stderrDecoder.write(d);
+    });
+
+    child.on("error", (err) => {
+      session.alive = false;
+      if (PERSISTENT_CLI_SESSIONS.get(session.key) === session) {
+        PERSISTENT_CLI_SESSIONS.delete(session.key);
+      }
+      if (STANDBY_CLI_SESSION === session) {
+        STANDBY_CLI_SESSION = null;
+      }
+      const turn = session.pending;
+      if (turn && !turn.settled) {
+        session.pending = null;
+        session.busy = false;
+        turn.settled = true;
+        clearPersistentTurnTimers(turn);
+        turn.resolve({
+          kind: "error",
+          emittedAnyDelta: turn.emittedAnyDelta,
+          error: toModelRequestError(
+            `Could not launch ${preset.label} (${exe}): ${err.message}. Verify executable path in Settings.`,
+            false,
+            turn.secrets,
+          ),
+        });
+      }
+    });
+
+    child.on("close", (code) => {
+      const stdoutTail = session.stdoutDecoder.end();
+      const stderrTail = session.stderrDecoder.end();
+      if (stdoutTail) session.lineBuf += stdoutTail;
+      if (stderrTail) session.stderr += stderrTail;
+      if (session.lineBuf.trim()) {
+        handleLine(session.lineBuf);
+        session.lineBuf = "";
+      }
+      session.alive = false;
+      if (session.idleTimer) {
+        clearTimeout(session.idleTimer);
+        session.idleTimer = undefined;
+      }
+      if (PERSISTENT_CLI_SESSIONS.get(session.key) === session) {
+        PERSISTENT_CLI_SESSIONS.delete(session.key);
+      }
+      if (STANDBY_CLI_SESSION === session) {
+        STANDBY_CLI_SESSION = null;
+      }
+      const turn = session.pending;
+      if (turn && !turn.settled) {
+        session.pending = null;
+        session.busy = false;
+        turn.settled = true;
+        clearPersistentTurnTimers(turn);
+        turn.resolve(buildOutcomeFromTurn(turn, session.stderr, code));
+      }
+    });
+
+    if (!isStandby) {
+      PERSISTENT_CLI_SESSIONS.set(session.key, session);
+    }
+    return session;
+  }
+
+  private runPersistentTurn(
+    preset: CliAgentPreset,
+    exe: string,
+    opts: ClaudeAcpRunOptions,
+    fullPrompt: string,
+    allowEffortRetry: boolean,
+    allowDeniedRetry: boolean,
+  ): Promise<AttemptOutcome> {
+    const persistent = opts.persistent!;
+    const configSignature = computePersistentConfigSignature(preset, exe, opts);
+    const signature = computePersistentSignature(configSignature, opts);
+    const turnHashes = persistent.serializedTurns.map((t) => sha256Hex(`${t.role}:${t.text}`));
+    const dynamicSuffix = (persistent.dynamicSuffix || "").trim();
+    const dynamicSuffixHash = sha256Hex(dynamicSuffix);
+    const secrets = opts.apiKey ? [opts.apiKey] : [];
+
+    const existing = PERSISTENT_CLI_SESSIONS.get(persistent.sessionKey);
+    let canReuse = false;
+    let deltaPayload = "";
+    if (
+      existing &&
+      existing.alive &&
+      !existing.busy &&
+      existing.signature === signature &&
+      turnHashes.length > existing.prefixHashes.length &&
+      existing.prefixHashes.every((h, idx) => turnHashes[idx] === h)
+    ) {
+      const newUserTurns = persistent.serializedTurns
+        .slice(existing.prefixHashes.length)
+        .filter((t) => t.role !== "assistant" && t.text.trim().length > 0)
+        .map((t) => t.text);
+      if (newUserTurns.length > 0) {
+        canReuse = true;
+        const parts: string[] = [];
+        if (dynamicSuffix && dynamicSuffixHash !== existing.lastDynamicSuffixHash) {
+          parts.push(`[Updated browser context]\n${dynamicSuffix}`);
+        }
+        parts.push(...newUserTurns);
+        deltaPayload = parts.join("\n\n");
+      }
+    }
+
+    let activeSession: PersistentCliSession;
+    let claimedStandby = false;
+    if (canReuse && existing) {
+      activeSession = existing;
+    } else {
+      if (existing) disposeSessionRecord(existing, true);
+      if (
+        STANDBY_CLI_SESSION &&
+        STANDBY_CLI_SESSION.alive &&
+        !STANDBY_CLI_SESSION.busy &&
+        STANDBY_CLI_SESSION.configSignature === configSignature
+      ) {
+        activeSession = STANDBY_CLI_SESSION;
+        STANDBY_CLI_SESSION = null;
+        if (activeSession.idleTimer) {
+          clearTimeout(activeSession.idleTimer);
+          activeSession.idleTimer = undefined;
+        }
+        evictOverflowSessions();
+        activeSession.key = persistent.sessionKey;
+        activeSession.signature = signature;
+        activeSession.prefixHashes = [];
+        activeSession.lastDynamicSuffixHash = "";
+        PERSISTENT_CLI_SESSIONS.set(persistent.sessionKey, activeSession);
+        claimedStandby = true;
+      } else {
+        activeSession = this.spawnPersistentSessionRecord(
+          preset,
+          exe,
+          opts,
+          persistent.sessionKey,
+          configSignature,
+          signature,
+          false,
+        );
+      }
+    }
+
+    if (activeSession.idleTimer) {
+      clearTimeout(activeSession.idleTimer);
+      activeSession.idleTimer = undefined;
+    }
+    activeSession.busy = true;
+    activeSession.lastUsedAt = Date.now();
+    activeSession.stderr = "";
+
+    const promptToSend = canReuse ? deltaPayload : fullPrompt;
+
+    return new Promise<AttemptOutcome>((resolve, reject) => {
+      const turn: PersistentTurnState = {
+        streamEvents: Boolean(opts.streamEvents),
+        onDelta: opts.onDelta,
+        onUsage: opts.onUsage,
+        streamedText: "",
+        finalResultText: "",
+        streamResultError: "",
+        deniedTools: new Set<string>(),
+        lastToolError: "",
+        silenceTimedOut: false,
+        timeoutMs: opts.silenceTimeoutMs ?? CLI_STREAM_SILENCE_MS,
+        allowEffortRetry,
+        allowDeniedRetry,
+        effort: opts.effort,
+        secrets,
+        presetLabel: preset.label,
+        presetId: preset.id,
+        signal: opts.signal,
+        resolve,
+        reject,
+        settled: false,
+        nextPrefixHashes: turnHashes,
+        nextDynamicSuffixHash: dynamicSuffixHash,
+        emittedAnyDelta: false,
+      };
+
+      const onAbort = () => {
+        if (turn.settled) return;
+        turn.settled = true;
+        activeSession.pending = null;
+        activeSession.busy = false;
+        clearPersistentTurnTimers(turn);
+        disposeSessionRecord(activeSession, false);
+        reject(new DOMException(`${preset.label} run aborted`, "AbortError"));
+      };
+      turn.onAbort = onAbort;
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+      turn.silenceTimer = setTimeout(() => {
+        turn.silenceTimedOut = true;
+        disposeSessionRecord(activeSession, false);
+      }, turn.timeoutMs);
+      turn.silenceTimer.unref?.();
+
+      activeSession.pending = turn;
+
+      try {
+        const stdinPayload = preset.formatStdinInput
+          ? preset.formatStdinInput(promptToSend, opts)
+          : `${promptToSend}\n`;
+        activeSession.child.stdin.write(stdinPayload);
+      } catch (err) {
+        if (!turn.settled) {
+          turn.settled = true;
+          activeSession.pending = null;
+          activeSession.busy = false;
+          clearPersistentTurnTimers(turn);
+          disposeSessionRecord(activeSession, false);
+          resolve({
+            kind: "error",
+            emittedAnyDelta: false,
+            error: toModelRequestError(
+              err instanceof Error ? err.message : String(err),
+              false,
+              secrets,
+            ),
+          });
+        }
+      }
+    }).then((outcome) => {
+      if (
+        (canReuse || claimedStandby) &&
+        outcome.kind === "error" &&
+        !outcome.emittedAnyDelta &&
+        !opts.signal?.aborted
+      ) {
+        // Warm/standby session dropped before emitting output; retry cleanly once on a fresh cold spawn
+        return this.runPersistentTurn(preset, exe, opts, fullPrompt, allowEffortRetry, allowDeniedRetry);
+      }
+      return outcome;
+    });
+  }
+
   async runPrompt(opts: ClaudeAcpRunOptions): Promise<string> {
     const preset = resolveCliPreset(opts.agentProvider);
     const exe = this.resolveExecutable(opts);
@@ -591,33 +1389,38 @@ export class ClaudeAcpHost {
       basePrompt = `${formatVizzardCliToolsSection(opts.tools)}\n\n${basePrompt}`;
     }
 
-    type AttemptOutcome =
-      | { kind: "ok"; text: string }
-      | { kind: "retry_effort"; reason: string }
-      | { kind: "retry_denied"; reason: string; deniedList: string }
-      | { kind: "error"; error: Error };
-
     const runAttempt = (
       attemptOpts: ClaudeAcpRunOptions,
       promptText: string,
       allowEffortRetry: boolean,
       allowDeniedRetry: boolean,
-    ): Promise<AttemptOutcome> =>
-      new Promise((resolve, reject) => {
+    ): Promise<AttemptOutcome> => {
+      if (
+        attemptOpts.persistent?.sessionKey &&
+        preset.supportsPersistentStreamJson &&
+        preset.formatStdinInput &&
+        promptText === basePrompt
+      ) {
+        return this.runPersistentTurn(
+          preset,
+          exe,
+          attemptOpts,
+          promptText,
+          allowEffortRetry,
+          allowDeniedRetry,
+        );
+      }
+      return new Promise((resolve, reject) => {
         const args = this.buildCliArgs(attemptOpts);
         const env: NodeJS.ProcessEnv = { ...process.env };
         if (attemptOpts.apiKey?.trim() && preset.apiKeyEnvVar) {
           env[preset.apiKeyEnvVar] = attemptOpts.apiKey.trim();
         }
-        const spawnArgs =
-          process.platform === "win32"
-            ? args.map((arg) =>
-                /[\s"&|<>^()]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg,
-              )
-            : args;
-        const child = spawn(exe, spawnArgs, {
+        const cmd = resolveCliSpawnCommand(exe, args);
+        const child = spawn(cmd.file, cmd.args, {
           env,
-          shell: process.platform === "win32",
+          shell: false,
+          ...(cmd.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
           stdio: ["pipe", "pipe", "pipe"],
         });
 
@@ -670,6 +1473,9 @@ export class ClaudeAcpHost {
           if (parsed.toolError) {
             if (parsed.toolError.toolName) deniedTools.add(parsed.toolError.toolName);
             if (parsed.toolError.message) lastToolError = parsed.toolError.message;
+          }
+          if (parsed.usage) {
+            attemptOpts.onUsage?.(parsed.usage);
           }
           if (parsed.delta) {
             streamedText += parsed.delta;
@@ -825,6 +1631,7 @@ export class ClaudeAcpHost {
           // Ignore broken pipe; child close handler will report error
         }
       });
+    };
 
     let currentOpts: ClaudeAcpRunOptions = opts;
     let currentPrompt = basePrompt;
@@ -965,6 +1772,10 @@ export class ClaudeAcpHost {
         rawAccum += delta;
         pending += delta;
         flushStreamingFilter(false);
+      },
+      onUsage: (usage) => {
+        queue.push({ type: "usage", usage });
+        wake();
       },
     })
       .then((text) => {

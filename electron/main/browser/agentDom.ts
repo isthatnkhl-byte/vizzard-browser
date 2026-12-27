@@ -223,6 +223,7 @@ export interface AgentDomHost {
   isControlActiveForAgent(): boolean;
   setAgentCursor(cursor: AgentCursorState | null): void;
   getViewportBounds(): { width: number; height: number };
+  getControlPopupPos?: () => { x: number; y: number } | null;
 }
 
 const INTERACTIVE_AX_ROLES = new Set<string>([
@@ -551,11 +552,14 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
   }
 
   const textRoot = scopeSel && scopeEl && scopeEl !== document ? scopeEl : document.body;
-  const bodyText = clip(textRoot ? (textRoot.innerText || textRoot.textContent || '') : '', 12000);
+  const rawBodyText = textRoot ? (textRoot.innerText || textRoot.textContent || '') : '';
+  const bodyText = clip(rawBodyText, 12000);
   return {
     elements,
+    domElementsTruncated: elements.length >= 360,
     focused,
     bodyText,
+    bodyTextLength: rawBodyText.length,
     scroll: {
       x: Math.round(window.scrollX || 0),
       y: Math.round(window.scrollY || 0),
@@ -1875,40 +1879,50 @@ export class AgentDomService {
           deviceScaleFactor: 1,
         };
 
-        // Primary path: Zero-mutation CDP Accessibility.getFullAXTree
-        if (this.cdp.isAttached()) {
-          let axBundles = await this.cdp.fetchAllAccessibilityTrees(signal).catch(() => []);
-          if (scopeSelector && axBundles.length > 0) {
-            const rootBackendId = await this.cdp
-              .querySelectorBackendNode(scopeSelector, undefined, signal)
-              .catch(() => null);
-            axBundles = rootBackendId
-              ? filterAxBundlesBySubtree(axBundles, rootBackendId)
-              : [];
-          }
-          if (axBundles.length > 0) {
-            const parsed = buildSemanticRefsFromAXTrees(axBundles, this.secrets);
-            entries = parsed.refs;
-            summaryLines = parsed.summaryLines;
-            if (parsed.focusedIndex !== undefined && entries[parsed.focusedIndex]) {
-              const f = entries[parsed.focusedIndex];
-              focusedElement = {
-                ref: f.ref,
-                version: f.version,
-                role: f.role,
-                label: f.name,
-                sensitive: f.isSensitive,
-              };
-            }
+        // Primary path: run zero-mutation CDP Accessibility.getFullAXTree (plus optional scope query)
+        // concurrently with the readonly DOM/text/scroll snapshot to nearly halve readPage latency.
+        const axPromise = this.cdp.isAttached()
+          ? Promise.all([
+              this.cdp.fetchAllAccessibilityTrees(signal).catch(() => []),
+              scopeSelector
+                ? this.cdp.querySelectorBackendNode(scopeSelector, undefined, signal).catch(() => null)
+                : Promise.resolve(null),
+            ]).then(([bundles, rootBackendId]) =>
+              scopeSelector && bundles.length > 0
+                ? rootBackendId
+                  ? filterAxBundlesBySubtree(bundles, rootBackendId)
+                  : []
+                : bundles,
+            )
+          : Promise.resolve([]);
+
+        const domSnippetPromise =
+          !wc.isDestroyed() && typeof wc.executeJavaScript === "function"
+            ? withTimeout(
+                wc.executeJavaScript(buildReadonlyDomSnapshotScript(scopeSelector), true),
+                8_000,
+                "readPage.textSnapshot",
+              ).catch(() => null)
+            : Promise.resolve(null);
+
+        const [axBundles, domSnippetRaw] = await Promise.all([axPromise, domSnippetPromise]);
+        if (axBundles.length > 0) {
+          const parsed = buildSemanticRefsFromAXTrees(axBundles, this.secrets);
+          entries = parsed.refs;
+          summaryLines = parsed.summaryLines;
+          if (parsed.focusedIndex !== undefined && entries[parsed.focusedIndex]) {
+            const f = entries[parsed.focusedIndex];
+            focusedElement = {
+              ref: f.ref,
+              version: f.version,
+              role: f.role,
+              label: f.name,
+              sensitive: f.isSensitive,
+            };
           }
         }
 
-        // Always capture visible text, viewport scroll bounds, and supplemental non-ARIA clickable/scrollable elements
-        const domSnippet = (await withTimeout(
-          wc.executeJavaScript(buildReadonlyDomSnapshotScript(scopeSelector), true),
-          8_000,
-          "readPage.textSnapshot",
-        ).catch(() => null)) as {
+        const domSnippet = domSnippetRaw as {
           selectorError?: string;
           elements?: Array<{
             fallbackKey: string;
@@ -1926,6 +1940,8 @@ export class AgentDomService {
           }>;
           focused?: Record<string, unknown> | null;
           bodyText?: string;
+          bodyTextLength?: number;
+          domElementsTruncated?: boolean;
           scroll?: { x: number; y: number; maxX: number; maxY: number };
           viewport?: { width: number; height: number; deviceScaleFactor: number };
         } | null;
@@ -1952,6 +1968,7 @@ export class AgentDomService {
           bodyText = redactBrowserText(domSnippet.bodyText, this.secrets);
         }
 
+        let elementsCapped = Boolean(domSnippet?.domElementsTruncated);
         // Supplement CDP AXTree with non-ARIA clickable cards and scrollable containers
         if (Array.isArray(domSnippet?.elements)) {
           const existingSignature = new Set(
@@ -1959,8 +1976,14 @@ export class AgentDomService {
           );
           let seq = scopeSelector ? this.refs.size : entries.length;
           for (const el of domSnippet.elements) {
-            if (seq >= 520 && el.role !== "scroll_region") break;
-            if (seq >= 560) break;
+            if (seq >= 520 && el.role !== "scroll_region") {
+              elementsCapped = true;
+              break;
+            }
+            if (seq >= 560) {
+              elementsCapped = true;
+              break;
+            }
             const role = el.role || el.tag;
             const name = redactBrowserText(el.name ?? "", this.secrets);
             const sig = `${role}:${name.toLowerCase()}`;
@@ -2046,7 +2069,16 @@ export class AgentDomService {
         const mode = opts.full === false ? "action" : "full";
         const joinedSummary = summaryLines.join("\n");
         const clipped = clipBrowserOutput(joinedSummary, mode, opts.offset ?? 0);
-        const clippedBody = clipBrowserOutput(bodyText, mode === "action" ? 4000 : 12000);
+        const bodyLimit = mode === "action" ? 4000 : 12000;
+        const clippedBody = clipBrowserOutput(bodyText, bodyLimit);
+        const totalBodyChars = Math.max(domSnippet?.bodyTextLength ?? 0, bodyText.length);
+        const bodyTruncated = clippedBody.truncated || totalBodyChars > bodyLimit;
+        const summaryWithNotice = elementsCapped
+          ? `${clipped.text}\n[notice: interactive elements hit cap (${elements.length} shown); use tab_find_by_text, tab_scroll_until, tab_read({ selector }), or tab_click({ text }) for off-list items.]`
+          : clipped.text;
+        const textWithNotice = bodyTruncated
+          ? `${clippedBody.text}\n\n[notice: visible text truncated (showing excerpt of ${totalBodyChars} chars); use tab_find_by_text, tab_scroll_until, or tab_read({ selector }) to inspect off-screen or middle sections.]`
+          : clippedBody.text;
 
         const safeUrl = redactBrowserUrl(wc.getURL(), this.secrets);
         const safeTitle = redactBrowserText(wc.getTitle(), this.secrets);
@@ -2086,12 +2118,12 @@ export class AgentDomService {
           url: safeUrl,
           title: safeTitle,
           loaderId,
-          summaryLines: clipped.text ? clipped.text.split("\n") : [],
-          formattedSnapshot: clipped.text,
+          summaryLines: summaryWithNotice ? summaryWithNotice.split("\n") : [],
+          formattedSnapshot: summaryWithNotice,
           ...(opts.diff ? { diffResult } : {}),
-          truncated: clipped.truncated,
+          truncated: clipped.truncated || elementsCapped,
           elements,
-          textSnippet: clippedBody.text,
+          textSnippet: textWithNotice,
           focusedElement,
           viewport,
           screenshotBase64: shot?.base64,
@@ -2127,32 +2159,185 @@ export class AgentDomService {
     query: string,
     opts: { ignoreCase?: boolean; limit?: number; regexp?: boolean } = {},
     signal?: AbortSignal,
-  ): Promise<{ matches: Array<{ index: number; line: string; context: string }> }> {
+  ): Promise<{
+    matches: Array<{
+      index: number;
+      line: string;
+      context: string;
+      matchKind?: "exact" | "boundary" | "partial";
+    }>;
+    scroll?: { x: number; y: number; maxX: number; maxY: number };
+    paginationHints?: string[];
+  }> {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
       this.assertActive(signal);
-      const rawText = (await this.host.webContents.executeJavaScript(
-        `document.body ? document.body.innerText : ""`,
+      const rawPayload = (await this.host.webContents.executeJavaScript(
+        `(() => {
+          const texts = [];
+          const paginationHints = [];
+          const seenHint = new Set();
+          const pushHint = (label) => {
+            const clean = String(label || '').replace(/\\s+/g, ' ').trim();
+            if (!clean || clean.length > 60) return;
+            const key = clean.toLowerCase();
+            if (!seenHint.has(key) && paginationHints.length < 4) {
+              seenHint.add(key);
+              paginationHints.push(clean);
+            }
+          };
+          const roots = [document];
+          for (let i = 0; i < roots.length; i++) {
+            const r = roots[i];
+            if (!r || !r.querySelectorAll) continue;
+            for (const el of r.querySelectorAll('*')) {
+              if (el.shadowRoot) roots.push(el.shadowRoot);
+              if (el.tagName === 'IFRAME') {
+                try {
+                  if (el.contentDocument) roots.push(el.contentDocument);
+                } catch {}
+              }
+            }
+          }
+          const cardTexts = [];
+          for (const root of roots) {
+            if (!root || !root.querySelectorAll) continue;
+            const body = root === document ? document.body : root.body;
+            if (body && (body.innerText || body.textContent)) {
+              texts.push(String(body.innerText || body.textContent || ''));
+            }
+            for (const btn of root.querySelectorAll('button, a, [role="button"]')) {
+              const lbl = String(btn.innerText || btn.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+              if (/\\b(load more|show all|show more|next page|view all|see more)\\b/i.test(lbl)) {
+                pushHint(lbl);
+              }
+            }
+            for (const card of root.querySelectorAll('h1, h2, h3, h4, a, button, li, tr, article, section, [role="button"], [role="link"], [role="listitem"], [role="row"], [role="option"], [role="tab"], [role="menuitem"], [aria-label]')) {
+              const aria = card.getAttribute?.('aria-label') || '';
+              const ttl = card.getAttribute?.('title') || '';
+              const raw = String(card.innerText || card.textContent || aria || ttl || '').replace(/\\s+/g, ' ').trim();
+              const combined = aria && raw && !raw.toLowerCase().includes(aria.toLowerCase()) ? raw + ' [' + aria + ']' : (raw || aria || ttl);
+              if (combined && combined.length <= 320) cardTexts.push(combined);
+            }
+          }
+          const docEl = document.documentElement || document.body;
+          const maxX = docEl ? Math.max(0, Math.round((docEl.scrollWidth || 0) - window.innerWidth)) : 0;
+          const maxY = docEl ? Math.max(0, Math.round((docEl.scrollHeight || 0) - window.innerHeight)) : 0;
+          return {
+            bodyText: texts.join('\\n'),
+            cardTexts: cardTexts.slice(0, 1800),
+            paginationHints,
+            scroll: {
+              x: Math.round(window.scrollX || 0),
+              y: Math.round(window.scrollY || 0),
+              maxX,
+              maxY,
+            },
+          };
+        })()`,
         true,
-      )) as string;
-      const bodyText = redactBrowserText(String(rawText || ""), this.secrets);
+      )) as
+        | string
+        | {
+            bodyText?: string;
+            cardTexts?: string[];
+            paginationHints?: string[];
+            scroll?: { x: number; y: number; maxX: number; maxY: number };
+          };
+      const payload = typeof rawPayload === "string" ? { bodyText: rawPayload } : (rawPayload ?? {});
+      const bodyText = redactBrowserText(String(payload.bodyText || ""), this.secrets);
       const lines = bodyText.split(/\r?\n/);
       const flags = opts.ignoreCase !== false ? "i" : "";
-      const re = opts.regexp
-        ? new RegExp(query, flags)
-        : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags);
-      const limit = Math.min(50, Math.max(1, opts.limit ?? 15));
-      const matches: Array<{ index: number; line: string; context: string }> = [];
+      const normalizeSplitTokens = (s: string) =>
+        s
+          .replace(/\s+/g, " ")
+          .replace(/#\s+(?=\d)/g, "#")
+          .trim();
+      const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const queryNorm = normalizeSplitTokens(query);
+      const escapedNorm = escapeRe(queryNorm);
+      const hashDigits = !opts.regexp && /^#\d+$/.test(queryNorm);
+      const startsWord = /^[A-Za-z0-9]/.test(queryNorm);
+      const endsWord = /[A-Za-z0-9]$/.test(queryNorm);
+      const re = opts.regexp ? new RegExp(query, flags) : new RegExp(escapeRe(query), flags);
+      const splitRe = opts.regexp
+        ? re
+        : hashDigits
+          ? new RegExp(`${escapedNorm}(?!\\d)`, flags)
+          : new RegExp(escapedNorm, flags);
+      const boundaryRe = opts.regexp
+        ? re
+        : hashDigits
+          ? new RegExp(`${escapedNorm}(?!\\d)`, flags)
+          : new RegExp(
+              `${startsWord ? "(?<![A-Za-z0-9])" : ""}${escapedNorm}${endsWord ? "(?![A-Za-z0-9])" : ""}`,
+              flags,
+            );
+      const scoreText = (raw: string, exactCandidate?: string): 0 | 1 | 2 | 3 => {
+        if (!raw) return 0;
+        const norm = normalizeSplitTokens(raw);
+        if (!opts.regexp && queryNorm.length > 0) {
+          const cmpQ = opts.ignoreCase !== false ? queryNorm.toLowerCase() : queryNorm;
+          const cmpCand = opts.ignoreCase !== false ? normalizeSplitTokens(exactCandidate ?? raw).toLowerCase() : normalizeSplitTokens(exactCandidate ?? raw);
+          if (cmpCand === cmpQ || cmpCand === `#${cmpQ}`) return 3;
+        }
+        if (boundaryRe.test(norm)) {
+          return opts.regexp ? 2 : 2;
+        }
+        if (!hashDigits && (re.test(raw) || (queryNorm.length > 0 && splitRe.test(norm)))) {
+          return 1;
+        }
+        return 0;
+      };
+      const scoreToKind = (s: 1 | 2 | 3): "exact" | "boundary" | "partial" =>
+        s === 3 ? "exact" : s === 2 ? "boundary" : "partial";
+      const limit = Math.min(50, Math.max(1, opts.limit ?? 20));
+      const rankedByKey = new Map<
+        string,
+        { index: number; line: string; context: string; score: 1 | 2 | 3; matchKind: "exact" | "boundary" | "partial" }
+      >();
+      const recordCandidate = (index: number, line: string, context: string, score: 0 | 1 | 2 | 3) => {
+        if (score === 0) return;
+        const key = context.toLowerCase();
+        const prev = rankedByKey.get(key);
+        if (!prev || score > prev.score) {
+          rankedByKey.set(key, { index, line, context, score, matchKind: scoreToKind(score) });
+        }
+      };
       for (let i = 0; i < lines.length; i++) {
-        if (re.test(lines[i])) {
+        const lineText = lines[i];
+        const joinedPair =
+          i + 1 < lines.length ? normalizeSplitTokens(`${lineText} ${lines[i + 1]}`) : "";
+        const lineScore = scoreText(lineText, lineText);
+        const pairScore = lineScore >= 2 ? 0 : queryNorm.length > 0 ? scoreText(joinedPair) : 0;
+        const best = (Math.max(lineScore, pairScore) as 0 | 1 | 2 | 3);
+        if (best > 0) {
+          const hitSplit = pairScore > lineScore;
           const ctx = lines
-            .slice(Math.max(0, i - 1), Math.min(lines.length, i + 2))
-            .join(" | ");
-          matches.push({ index: i + 1, line: lines[i].trim(), context: ctx.trim() });
-          if (matches.length >= limit) break;
+            .slice(Math.max(0, i - 1), Math.min(lines.length, i + (hitSplit ? 3 : 2)))
+            .join(" | ")
+            .trim();
+          recordCandidate(i + 1, lineText.trim(), ctx, best);
         }
       }
-      return { matches };
+      if (Array.isArray(payload.cardTexts)) {
+        for (let i = 0; i < payload.cardTexts.length; i++) {
+          const card = redactBrowserText(normalizeSplitTokens(payload.cardTexts[i]), this.secrets);
+          const sc = scoreText(card, card);
+          if (sc > 0) {
+            recordCandidate(lines.length + i + 1, card, card, sc);
+          }
+        }
+      }
+      const matches = [...rankedByKey.values()]
+        .sort((a, b) => b.score - a.score || a.index - b.index)
+        .slice(0, limit)
+        .map(({ index, line, context, matchKind }) => ({ index, line, context, matchKind }));
+      return {
+        matches,
+        ...(payload.scroll ? { scroll: payload.scroll } : {}),
+        ...(payload.paginationHints?.length ? { paginationHints: payload.paginationHints } : {}),
+      };
     });
   }
 
@@ -2192,6 +2377,144 @@ export class AgentDomService {
       }
     }
     this.lastCursorPos = { x: targetX, y: targetY };
+  }
+
+  private isPointNearControlPopup(x: number, y: number, vpWidth?: number): boolean {
+    const saved = this.host.getControlPopupPos?.() ?? null;
+    if (saved && typeof saved.x === "number" && typeof saved.y === "number") {
+      // Generous padding around popup shell (min 296px, max 420px, ~76px tall)
+      return x >= saved.x - 16 && x <= saved.x + 440 && y >= saved.y - 16 && y <= saved.y + 112;
+    }
+    const width = vpWidth && vpWidth > 0 ? vpWidth : this.host.getViewportBounds().width || 1280;
+    const center = width / 2;
+    // Default position: top: 12px, left: 50%, transform: translateX(-50%)
+    return y >= 0 && y <= 116 && x >= center - 224 && x <= center + 224;
+  }
+
+  private async withControlPopupPassThrough<T>(
+    hitX: number,
+    hitY: number,
+    fn: () => Promise<T>,
+    vpWidth?: number,
+  ): Promise<T> {
+    if (!this.isPointNearControlPopup(hitX, hitY, vpWidth)) {
+      return await fn();
+    }
+    const wc = this.host.webContents;
+    const canExec = !wc.isDestroyed() && typeof wc.executeJavaScript === "function";
+    let hidden = false;
+    try {
+      if (canExec) {
+        hidden = Boolean(
+          await withTimeout(
+            wc.executeJavaScript(
+              `(() => { const h = document.getElementById('__vz-control-popup-host'); if (!h) return false; h.dataset.vzPrevPe = h.style.pointerEvents || ''; h.style.pointerEvents = 'none'; if (h.shadowRoot) { const s = h.shadowRoot.querySelector('.shell'); if (s) { s.dataset.vzPrevPe = s.style.pointerEvents || ''; s.style.pointerEvents = 'none'; } } return true; })()`,
+              true,
+            ),
+            1_000,
+            "popupPassThrough.hide",
+          ).catch(() => false),
+        );
+      }
+      return await fn();
+    } finally {
+      if (hidden && canExec && !wc.isDestroyed()) {
+        await withTimeout(
+          wc.executeJavaScript(
+            `(() => { const h = document.getElementById('__vz-control-popup-host'); if (!h) return; h.style.pointerEvents = h.dataset.vzPrevPe || ''; delete h.dataset.vzPrevPe; if (h.shadowRoot) { const s = h.shadowRoot.querySelector('.shell'); if (s) { s.style.pointerEvents = s.dataset.vzPrevPe || ''; delete s.dataset.vzPrevPe; } } })()`,
+            true,
+          ),
+          1_000,
+          "popupPassThrough.restore",
+        ).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Brief post-click DOM/URL settle wait (up to `maxWaitMs`, default 420ms) so
+   * `observe: true` captures SPA route transitions after clicks without extra `tab_wait` turns.
+   */
+  async waitForClickSettle(
+    urlBefore: string,
+    opts: { maxWaitMs?: number; navMaxWaitMs?: number; quietMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ navigated: boolean; domMutated: boolean }> {
+    this.assertActive(opts.signal);
+    const wc = this.host.webContents;
+    if (wc.isDestroyed() || typeof wc.executeJavaScript !== "function") {
+      return { navigated: false, domMutated: false };
+    }
+    const maxWaitMs = Math.max(80, Math.min(1_200, Math.round(opts.maxWaitMs ?? 420)));
+    const navMaxWaitMs = Math.max(maxWaitMs, Math.min(2_000, Math.round(opts.navMaxWaitMs ?? 950)));
+    const quietMs = Math.max(40, Math.min(250, Math.round(opts.quietMs ?? 100)));
+    const settled = await withTimeout(
+      wc.executeJavaScript(
+        `new Promise((resolve) => {
+          const startUrl = ${JSON.stringify(urlBefore || "")};
+          const maxMs = ${maxWaitMs};
+          const navMaxMs = ${navMaxWaitMs};
+          const quietMs = ${quietMs};
+          let done = false;
+          let domMutated = false;
+          let navExtended = false;
+          let quietTimer;
+          let hardTimer;
+          let obs;
+          const isOverlay = (node) => {
+            const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+            if (!el || !el.closest) return false;
+            return Boolean(el.closest('#__vz-cursor-overlay-host, #__vz-control-popup-host, #__vz-watermark-host, [data-vz-overlay]'));
+          };
+          const finish = () => {
+            if (done) return;
+            const navigatedNow = location.href !== startUrl;
+            const bodyLen = document.body && document.body.innerText ? document.body.innerText.trim().length : 0;
+            if (!navExtended && navigatedNow && (document.readyState !== 'complete' || bodyLen < 40)) {
+              navExtended = true;
+              if (hardTimer) clearTimeout(hardTimer);
+              hardTimer = setTimeout(() => { done = true; try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true }); }, Math.max(120, navMaxMs - maxMs));
+              if (quietTimer) clearTimeout(quietTimer);
+              quietTimer = setTimeout(() => { done = true; try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true }); }, Math.max(quietMs, 140));
+              return;
+            }
+            done = true;
+            if (quietTimer) clearTimeout(quietTimer);
+            if (hardTimer) clearTimeout(hardTimer);
+            try { obs?.disconnect(); } catch {}
+            resolve({ navigated: navigatedNow, domMutated: domMutated || navigatedNow });
+          };
+          const bump = () => {
+            if (quietTimer) clearTimeout(quietTimer);
+            quietTimer = setTimeout(finish, quietMs);
+          };
+          hardTimer = setTimeout(finish, maxMs);
+          try {
+            obs = new MutationObserver((mutations) => {
+              for (const m of mutations) {
+                if (!isOverlay(m.target)) {
+                  domMutated = true;
+                  bump();
+                  break;
+                }
+              }
+            });
+            if (document.body) obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+          } catch {}
+          bump();
+        })`,
+        true,
+      ),
+      navMaxWaitMs + 350,
+      "clickSettle",
+    ).catch(() => null);
+    if (settled && typeof settled === "object") {
+      const s = settled as { navigated?: unknown; domMutated?: unknown };
+      return {
+        navigated: Boolean(s.navigated),
+        domMutated: Boolean(s.domMutated || s.navigated),
+      };
+    }
+    return { navigated: false, domMutated: false };
   }
 
   async clickElement(
@@ -2258,12 +2581,14 @@ export class AgentDomService {
         });
         let dialogNote = "";
         try {
-          const outcome = await this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
-            button,
-            clickCount,
-            modifiers,
-            signal: opts.signal,
-          });
+          const outcome = await this.withControlPopupPassThrough(hitX, hitY, () =>
+            this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
+              button,
+              clickCount,
+              modifiers,
+              signal: opts.signal,
+            }),
+          );
           if (outcome?.dialogOpened) {
             dialogNote = ` [Dialog opened: ${outcome.dialogOpened.type} ${JSON.stringify(outcome.dialogOpened.message)} — call tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.]`;
           }
@@ -2283,15 +2608,19 @@ export class AgentDomService {
       }
 
       if (target.fallbackKey) {
-        const located = (await this.host.webContents.executeJavaScript(
-          `(() => {
-            const el = globalThis.__vzReadonlyNodes?.get(${JSON.stringify(target.fallbackKey)});
-            if (!el || !el.isConnected) return { found: false };
-            el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-            const r = el.getBoundingClientRect();
-            return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-          })()`,
-          true,
+        const located = (await withTimeout(
+          this.host.webContents.executeJavaScript(
+            `(() => {
+              const el = globalThis.__vzReadonlyNodes?.get(${JSON.stringify(target.fallbackKey)});
+              if (!el || !el.isConnected) return { found: false };
+              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+              const r = el.getBoundingClientRect();
+              return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+            })()`,
+            true,
+          ),
+          4_000,
+          "clickElement.fallbackLocate",
         )) as { found: boolean; x?: number; y?: number };
 
         if (!located?.found || located.x === undefined || located.y === undefined) {
@@ -2310,22 +2639,26 @@ export class AgentDomService {
         let dialogNote = "";
         try {
           if (this.cdp.isAttached()) {
-            const outcome = await this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
-              button,
-              clickCount,
-              modifiers,
-              signal: opts.signal,
-            });
+            const outcome = await this.withControlPopupPassThrough(hitX, hitY, () =>
+              this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
+                button,
+                clickCount,
+                modifiers,
+                signal: opts.signal,
+              }),
+            );
             if (outcome?.dialogOpened) {
               dialogNote = ` [Dialog opened: ${outcome.dialogOpened.type} ${JSON.stringify(outcome.dialogOpened.message)} — call tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.]`;
             }
           } else {
-            await this.clickAtAbsoluteInternal(hitX, hitY, {
-              button,
-              clickCount,
-              modifiers,
-              signal: opts.signal,
-            });
+            await this.withControlPopupPassThrough(hitX, hitY, () =>
+              this.clickAtAbsoluteInternal(hitX, hitY, {
+                button,
+                clickCount,
+                modifiers,
+                signal: opts.signal,
+              }),
+            );
           }
         } finally {
           this.host.setAgentCursor({
@@ -2394,17 +2727,34 @@ export class AgentDomService {
       let dialogNote = "";
       try {
         if (this.cdp.isAttached()) {
-          const outcome = await this.cdp.dispatchTrustedMouseClick(targetX, targetY, {
-            button,
-            clickCount,
-            modifiers,
-            signal: opts.signal,
-          });
+          const outcome = await this.withControlPopupPassThrough(
+            targetX,
+            targetY,
+            () =>
+              this.cdp.dispatchTrustedMouseClick(targetX, targetY, {
+                button,
+                clickCount,
+                modifiers,
+                signal: opts.signal,
+              }),
+            vp?.width,
+          );
           if (outcome?.dialogOpened) {
             dialogNote = ` [Dialog opened: ${outcome.dialogOpened.type} ${JSON.stringify(outcome.dialogOpened.message)} — call tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.]`;
           }
         } else {
-          await this.clickAtAbsoluteInternal(targetX, targetY, { button, clickCount, modifiers, signal: opts.signal });
+          await this.withControlPopupPassThrough(
+            targetX,
+            targetY,
+            () =>
+              this.clickAtAbsoluteInternal(targetX, targetY, {
+                button,
+                clickCount,
+                modifiers,
+                signal: opts.signal,
+              }),
+            vp?.width,
+          );
         }
       } finally {
         this.host.setAgentCursor({
@@ -2555,6 +2905,79 @@ export class AgentDomService {
     });
   }
 
+  private async probeTypingTarget(
+    opts: { backendNodeId?: number; sessionId?: string; signal?: AbortSignal } = {},
+  ): Promise<{ isPassword: boolean; isCodeEditor: boolean }> {
+    const fnBody = `function() {
+      let el = this && this.nodeType === 1 ? this : document.activeElement;
+      while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+      }
+      if (!el || el.nodeType !== 1) return { isPassword: false, isCodeEditor: false };
+      const type = String(el.getAttribute?.('type') || el.type || '').toLowerCase();
+      const ac = String(el.getAttribute?.('autocomplete') || '').toLowerCase();
+      const isPassword =
+        type === 'password' ||
+        ac.includes('password') ||
+        ac.includes('one-time-code') ||
+        ac.includes('cc-');
+      const cls = String(el.className || '').toLowerCase();
+      const isCodeEditor = Boolean(
+        !isPassword && (
+          el.closest?.('.cm-editor, .cm-content, .monaco-editor, .ace_editor, [role="code"], [data-language]') ||
+          (el.tagName === 'TEXTAREA' && (cls.includes('inputarea') || cls.includes('ace_text-input') || el.hasAttribute?.('data-code'))) ||
+          (el.tagName === 'PRE' && el.isContentEditable)
+        )
+      );
+      return { isPassword, isCodeEditor };
+    }`;
+    if (opts.backendNodeId && this.cdp.isAttached()) {
+      try {
+        const resolved = await this.cdp.send<{ object?: { objectId?: string } }>(
+          "DOM.resolveNode",
+          { backendNodeId: opts.backendNodeId },
+          opts.sessionId,
+          1_500,
+          opts.signal,
+        );
+        const objectId = resolved?.object?.objectId;
+        if (objectId) {
+          const out = await this.cdp.send<{
+            result?: { value?: { isPassword?: boolean; isCodeEditor?: boolean } };
+          }>(
+            "Runtime.callFunctionOn",
+            { objectId, returnByValue: true, functionDeclaration: fnBody },
+            opts.sessionId,
+            1_500,
+            opts.signal,
+          );
+          if (out?.result?.value) {
+            return {
+              isPassword: Boolean(out.result.value.isPassword),
+              isCodeEditor: Boolean(out.result.value.isCodeEditor),
+            };
+          }
+        }
+      } catch {
+        // Fall through to activeElement probe
+      }
+    }
+    const wc = this.host.webContents;
+    if (wc.isDestroyed() || typeof wc.executeJavaScript !== "function") {
+      return { isPassword: false, isCodeEditor: false };
+    }
+    const out = await withTimeout(
+      wc.executeJavaScript(`(${fnBody}).call(document.activeElement)`, true),
+      1_500,
+      "probeTypingTarget",
+    ).catch(() => null);
+    if (out && typeof out === "object") {
+      const v = out as { isPassword?: boolean; isCodeEditor?: boolean };
+      return { isPassword: Boolean(v.isPassword), isCodeEditor: Boolean(v.isCodeEditor) };
+    }
+    return { isPassword: false, isCodeEditor: false };
+  }
+
   async typeText(
     text: string,
     opts: {
@@ -2563,6 +2986,7 @@ export class AgentDomService {
       y?: number;
       replace?: boolean;
       humanLike?: boolean;
+      autoFastCodeEditor?: boolean;
       delayMs?: number;
       submit?: boolean;
       expectedVersion?: number;
@@ -2585,6 +3009,20 @@ export class AgentDomService {
               signal: opts.signal,
             })
             .catch(() => null);
+          const probe = entry.isSensitive
+            ? { isPassword: true, isCodeEditor: false }
+            : await this.probeTypingTarget({
+                backendNodeId: entry.backendNodeId,
+                sessionId: entry.sessionId,
+                signal: opts.signal,
+              });
+          const isSensitiveTarget = entry.isSensitive || probe.isPassword;
+          const fastEditor = Boolean(
+            !isSensitiveTarget && probe.isCodeEditor && (opts.humanLike === false || opts.autoFastCodeEditor),
+          );
+          const useChunkedInsert =
+            !isSensitiveTarget && (opts.humanLike === false || fastEditor);
+          const effectiveHumanLike = isSensitiveTarget || fastEditor ? false : Boolean(opts.humanLike);
           if (box) {
             await this.animateCursorTo(box.centerX, box.centerY, "Typing", opts.signal);
             this.host.setAgentCursor({
@@ -2595,7 +3033,7 @@ export class AgentDomService {
               visible: true,
             });
             // Real mouse click wakes up custom SPA/React/contenteditable inputs that ignore DOM.focus alone
-            if (opts.humanLike && !entry.isSensitive && box.width > 4 && box.height > 4) {
+            if (effectiveHumanLike && !isSensitiveTarget && box.width > 4 && box.height > 4) {
               await this.cdp
                 .dispatchTrustedMouseClick(box.centerX, box.centerY, {
                   button: "left",
@@ -2608,7 +3046,8 @@ export class AgentDomService {
           }
           await this.cdp.focusAndTypeBackendNode(entry.backendNodeId, text, {
             replace: opts.replace,
-            humanLike: Boolean(opts.humanLike) && !entry.isSensitive,
+            humanLike: effectiveHumanLike,
+            chunkedInsert: useChunkedInsert,
             delayMs: opts.delayMs,
             sessionId: entry.sessionId,
             signal: opts.signal,
@@ -2656,8 +3095,19 @@ export class AgentDomService {
             }
           }
           if (this.cdp.isAttached() && text.length > 0) {
+            const probe = entry.isSensitive
+              ? { isPassword: true, isCodeEditor: false }
+              : await this.probeTypingTarget({ signal: opts.signal });
+            const isSensitiveTarget = entry.isSensitive || probe.isPassword;
+            const fastEditor = Boolean(
+              !isSensitiveTarget && probe.isCodeEditor && (opts.humanLike === false || opts.autoFastCodeEditor),
+            );
+            const useChunkedInsert =
+              !isSensitiveTarget && (opts.humanLike === false || fastEditor);
+            const effectiveHumanLike = isSensitiveTarget || fastEditor ? false : Boolean(opts.humanLike);
             await this.cdp.typeHumanText(text, {
-              humanLike: opts.humanLike,
+              humanLike: effectiveHumanLike,
+              chunkedInsert: useChunkedInsert,
               delayMs: opts.delayMs,
               signal: opts.signal,
             });
@@ -2704,8 +3154,16 @@ export class AgentDomService {
           });
         }
         if (text.length > 0) {
+          const probe = await this.probeTypingTarget({ signal: opts.signal });
+          const fastEditor = Boolean(
+            !probe.isPassword && probe.isCodeEditor && (opts.humanLike === false || opts.autoFastCodeEditor),
+          );
+          const useChunkedInsert =
+            !probe.isPassword && (opts.humanLike === false || fastEditor);
+          const effectiveHumanLike = probe.isPassword || fastEditor ? false : Boolean(opts.humanLike);
           await this.cdp.typeHumanText(text, {
-            humanLike: opts.humanLike,
+            humanLike: effectiveHumanLike,
+            chunkedInsert: useChunkedInsert,
             delayMs: opts.delayMs,
             signal: opts.signal,
           });
@@ -4661,7 +5119,31 @@ export class AgentDomService {
             const sel = ${JSON.stringify(opts.selector ?? "")};
             const el = sel ? document.querySelector(sel) : (globalThis.__vzLastScrollbarScroller || document.body);
             const root = el || document.body;
-            const text = root ? String(root.innerText || root.textContent || '') : '';
+            const texts = [];
+            if (root) texts.push(String(root.innerText || root.textContent || ''));
+            const roots = [root || document];
+            for (let i = 0; i < roots.length; i++) {
+              const r = roots[i];
+              if (!r || !r.querySelectorAll) continue;
+              for (const n of r.querySelectorAll('*')) {
+                if (n.shadowRoot) roots.push(n.shadowRoot);
+                if (n.tagName === 'IFRAME') {
+                  try { if (n.contentDocument?.body) roots.push(n.contentDocument.body); } catch {}
+                }
+              }
+            }
+            for (let i = 1; i < roots.length; i++) {
+              const r = roots[i];
+              if (r && (r.innerText || r.textContent)) texts.push(String(r.innerText || r.textContent || ''));
+            }
+            for (const r of roots) {
+              if (!r || !r.querySelectorAll) continue;
+              for (const ctl of r.querySelectorAll('[aria-label], [title]')) {
+                const lbl = String(ctl.getAttribute('aria-label') || ctl.getAttribute('title') || '').trim();
+                if (lbl && lbl.length <= 160) texts.push(lbl);
+              }
+            }
+            const text = texts.join('\\n');
             const scroller = el && el !== document.body ? el : (document.scrollingElement || document.documentElement);
             const sy = scroller ? Math.round(scroller.scrollTop || 0) : 0;
             const my = scroller ? Math.max(0, Math.round((scroller.scrollHeight || 0) - (scroller.clientHeight || 0))) : 0;
@@ -4673,11 +5155,32 @@ export class AgentDomService {
 
     const seenLines = new Set<string>();
     const collected: string[] = [];
-    let foundStart = !cmpMatch;
+    let foundExact = !cmpMatch;
     let foundEnd = false;
+    let partialFallback: { sy: number; my: number; step: number; text: string } | null = null;
     let stepsTaken = 0;
     let lastScrollY = -1;
     let stagnantCount = 0;
+
+    const normalizeSplit = (s: string) =>
+      s
+        .replace(/\s+/g, " ")
+        .replace(/#\s+(?=\d)/g, "#")
+        .trim();
+    const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const normMatch = normalizeSplit(matchNeedle);
+    const escapedMatch = escapeRe(normMatch);
+    const hashDigits = /^#\d+$/.test(normMatch);
+    const startsWord = /^[A-Za-z0-9]/.test(normMatch);
+    const endsWord = /[A-Za-z0-9]$/.test(normMatch);
+    const boundaryRe = normMatch
+      ? hashDigits
+        ? new RegExp(`${escapedMatch}(?!\\d)`, cs ? "" : "i")
+        : new RegExp(
+            `${startsWord ? "(?<![A-Za-z0-9])" : ""}${escapedMatch}${endsWord ? "(?![A-Za-z0-9])" : ""}`,
+            cs ? "" : "i",
+          )
+      : null;
 
     for (let step = 0; step <= maxScrolls; step += 1) {
       this.assertActive(opts.signal);
@@ -4687,36 +5190,66 @@ export class AgentDomService {
         .map((l) => redactBrowserText(l.trim(), this.secrets))
         .filter(Boolean);
 
-      for (const line of lines) {
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
         const hay = cs ? line : line.toLowerCase();
-        if (!foundStart && cmpMatch && hay.includes(cmpMatch)) {
-          foundStart = true;
+        const pairNorm =
+          i + 1 < lines.length ? normalizeSplit(`${line} ${lines[i + 1]}`) : normalizeSplit(line);
+        const pairHay = cs ? pairNorm : pairNorm.toLowerCase();
+        if (!foundExact && cmpMatch) {
+          const hitBoundary = boundaryRe
+            ? boundaryRe.test(normalizeSplit(line)) || boundaryRe.test(pairNorm)
+            : false;
+          if (hitBoundary) {
+            foundExact = true;
+          } else if (
+            !hashDigits &&
+            !partialFallback &&
+            (hay.includes(cmpMatch) || pairHay.includes(cmpMatch))
+          ) {
+            partialFallback = {
+              sy: slice.sy,
+              my: slice.my,
+              step: stepsTaken,
+              text: lines.slice(Math.max(0, i - 1), Math.min(lines.length, i + 12)).join("\n").slice(0, 12_000),
+            };
+          }
         }
-        if (foundStart) {
+        if (foundExact) {
           if (!seenLines.has(line)) {
             seenLines.add(line);
             collected.push(line);
           }
-          if (cmpUntil && hay.includes(cmpUntil)) {
+          if (cmpUntil && (hay.includes(cmpUntil) || pairHay.includes(cmpUntil))) {
             foundEnd = true;
           }
         }
       }
 
-      if ((foundStart && !cmpUntil) || foundEnd || step === maxScrolls) {
-        if (foundStart && cmpMatch) {
+      if ((foundExact && !cmpUntil) || foundEnd || step === maxScrolls) {
+        const usePartial = !foundExact && Boolean(partialFallback);
+        const finalFound = foundExact || usePartial;
+        if (finalFound && cmpMatch) {
           await this.locateLiveTarget({ text: matchNeedle }, opts.signal).catch(() => null);
         }
         const pct = slice.my > 0 ? Math.round((slice.sy / slice.my) * 100) : 0;
         const body = collected.join("\n").slice(0, 12_000);
+        const partialPct =
+          partialFallback && partialFallback.my > 0
+            ? Math.round((partialFallback.sy / partialFallback.my) * 100)
+            : 0;
         return {
           success: true,
-          found: foundStart,
+          found: finalFound,
           stepsTaken,
-          extractedText: body || slice.text.slice(0, 6_000),
-          message: foundStart
+          extractedText:
+            body ||
+            (usePartial ? partialFallback!.text : slice.text.slice(0, 12_000)),
+          message: foundExact
             ? `Found ${cmpMatch ? JSON.stringify(matchNeedle) : "target content"}${foundEnd ? ` through ${JSON.stringify(untilNeedle)}` : ""} after ${stepsTaken} scroll(s) [${slice.sy}/${slice.my} (${pct}%)]`
-            : `Reached step limit (${stepsTaken} scrolls, ${pct}%) without matching ${JSON.stringify(matchNeedle)}`,
+            : usePartial
+              ? `No exact/word-boundary match for ${JSON.stringify(matchNeedle)}; returning earliest partial match seen at scroll ${partialFallback!.step} [${partialFallback!.sy}/${partialFallback!.my} (${partialPct}%)]`
+              : `Reached step limit (${stepsTaken} scrolls, ${pct}%) without matching ${JSON.stringify(matchNeedle)}`,
         };
       }
 
@@ -4753,15 +5286,18 @@ export class AgentDomService {
       await sleepAbortable(70, opts.signal);
     }
 
+    const usePartial = !foundExact && Boolean(partialFallback);
     const tail = collected.join("\n").slice(0, 12_000);
     return {
       success: true,
-      found: foundStart,
+      found: foundExact || usePartial,
       stepsTaken,
-      extractedText: tail,
-      message: foundStart
+      extractedText: tail || (usePartial ? partialFallback!.text : ""),
+      message: foundExact
         ? `Collected content starting at ${JSON.stringify(matchNeedle)} after ${stepsTaken} scroll(s).`
-        : `Scrolled ${stepsTaken} step(s) to container edge without matching ${JSON.stringify(matchNeedle)}.`,
+        : usePartial
+          ? `Scrolled to edge; no exact/word-boundary match for ${JSON.stringify(matchNeedle)}, returning earliest partial match seen at scroll ${partialFallback!.step}.`
+          : `Scrolled ${stepsTaken} step(s) to container edge without matching ${JSON.stringify(matchNeedle)}.`,
     };
   }
 }

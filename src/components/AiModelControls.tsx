@@ -65,6 +65,34 @@ export const ModelPresetSelect: React.FC<ModelPresetSelectProps> = ({
   }, [provider, value, includeEmptyOption, presets]);
 
   if (bare) {
+    if (customMode) {
+      return (
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          <input
+            className="field-input"
+            style={{ width: 155, height: 22, padding: "0 6px", fontSize: 11.5 }}
+            placeholder={placeholder}
+            aria-label={`${ariaLabel} custom input`}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+          />
+          <button
+            type="button"
+            className="studio-select-bare"
+            style={{ fontSize: 11, opacity: 0.75, cursor: "pointer" }}
+            title="Switch back to preset list"
+            onClick={() => {
+              setCustomMode(false);
+              if (!isKnownPreset) {
+                onChange(includeEmptyOption ? "" : (presets[0]?.id ?? ""));
+              }
+            }}
+          >
+            Presets
+          </button>
+        </span>
+      );
+    }
     return (
       <select
         className={className || "studio-select-bare"}
@@ -73,7 +101,10 @@ export const ModelPresetSelect: React.FC<ModelPresetSelectProps> = ({
         value={isKnownPreset ? trimmed : CUSTOM_SENTINEL}
         onChange={(e) => {
           const picked = e.target.value;
-          if (picked === CUSTOM_SENTINEL) return;
+          if (picked === CUSTOM_SENTINEL) {
+            setCustomMode(true);
+            return;
+          }
           onChange(picked);
         }}
       >
@@ -85,6 +116,7 @@ export const ModelPresetSelect: React.FC<ModelPresetSelectProps> = ({
         {!isKnownPreset && trimmed && (
           <option value={CUSTOM_SENTINEL}>{trimmed}</option>
         )}
+        <option value={CUSTOM_SENTINEL}>Custom model ID...</option>
       </select>
     );
   }
