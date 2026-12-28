@@ -4,6 +4,11 @@ import type { BrowserHandoffInput } from "../../../shared/browserHandoff";
 import type { AgentCursorState } from "../../../shared/types";
 import type { TabOperationsGuard } from "../core/tabOperations";
 import {
+  computeBrowserTargetKey,
+  verifyBrowserTargetBinding,
+  type BrowserTargetBindingProof,
+} from "../trust/approvalTargets";
+import {
   BrowserScriptWritesError,
 } from "../agent/browserRun";
 import {
@@ -11,8 +16,16 @@ import {
   type TabWaitOptions,
   type TabWaitResult,
 } from "../agent/browserWatch";
+import { BrowserActionError } from "../ports/computer";
+import {
+  createCdpPrivateTransport,
+  createDevtoolsPrivateController,
+  normalizeExactOrigin,
+  type DevtoolsPrivateController,
+} from "./devtoolsPrivate";
 import {
   createPageDiffer,
+  filterSnapshotLines,
   type PageDifferFormatResult,
 } from "./pageDiff";
 import {
@@ -20,6 +33,7 @@ import {
   BrowserTargetChangedError,
   CdpSessionController,
   SNAPSHOT_MAX_CHARS,
+  SPECIAL_VALUE_INPUT_TYPES,
   clipBrowserOutput,
   formatOpenDialogMessage,
   parseKeyComboString,
@@ -71,6 +85,7 @@ export interface IndexedElement {
   expanded?: boolean;
   focused?: boolean;
   selected?: boolean;
+  isNew?: boolean;
   valuePreview?: string;
   scroll?: { x: number; y: number; maxX: number; maxY: number };
   bounds: { x: number; y: number; width: number; height: number };
@@ -435,17 +450,46 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
 
   const seen = new Set();
   const elements = [];
+  const hiddenControlNames = [];
   const vpW = window.innerWidth || 1280;
   const vpH = window.innerHeight || 800;
+  const isElementVisible = (el) => {
+    if (!el || el.nodeType !== 1) return true;
+    const t = el.tagName ? el.tagName.toLowerCase() : '';
+    if (t === 'script' || t === 'style' || t === 'noscript' || t === 'template') return false;
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 32) {
+      depth += 1;
+      const st = getComputedStyle(cur);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
+      if (parseFloat(st.opacity || '1') === 0) return false;
+      if (st.display !== 'contents') {
+        if (typeof cur.checkVisibility === 'function') {
+          try {
+            if (!cur.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+          } catch {}
+        }
+        if (typeof cur.getBoundingClientRect === 'function') {
+          const r = cur.getBoundingClientRect();
+          if (r && (r.width > 0 || r.height > 0) && (r.right < -500 || r.left > Math.max(vpW * 4, 5000))) return false;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  };
   const pushDomEl = (el, opts) => {
     if (seen.has(el)) return;
     seen.add(el);
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const style = getComputedStyle(el);
-    if (style.visibility === 'hidden' || style.display === 'none') return;
     const tag = el.tagName.toLowerCase();
     if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return;
+    if (!isElementVisible(el) || rect.width <= 0 || rect.height <= 0) {
+      const hiddenName = clip(el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '', 120).toLowerCase();
+      if (hiddenName && hiddenControlNames.length < 200) hiddenControlNames.push(hiddenName);
+      return;
+    }
     if (tag === 'iframe' && (rect.width < 40 || rect.height < 40)) return;
     if (tag === 'canvas' && (rect.width < 24 || rect.height < 24)) return;
     const fallbackKey = (scopeSel ? 'ro-s-' : 'ro-') + (seq++);
@@ -454,6 +498,13 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
     const role = opts.forceRole || el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? 'textbox' : tag);
     const rawName = el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('placeholder') || el.innerText || el.textContent || '';
     const val = (tag === 'input' || tag === 'textarea' || tag === 'select') && !sensitive ? (el.value ?? '') : '';
+    const selectOptions = tag === 'select' && el.options
+      ? Array.from(el.options).slice(0, 12).map((o) => {
+          const lbl = clip((o.text || o.value || '').trim(), 28);
+          return o.disabled ? lbl + ' (disabled)' : lbl;
+        }).filter(Boolean)
+      : undefined;
+    const isPortalOption = Boolean(el.closest && el.closest('[role="listbox"], [role="menu"], [role="dialog"]'));
     const inViewport = rect.bottom >= 0 && rect.top <= vpH && rect.right >= 0 && rect.left <= vpW;
     elements.push({
       fallbackKey,
@@ -466,6 +517,8 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
       disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true' || undefined,
       checked: typeof el.checked === 'boolean' ? el.checked : undefined,
       valuePreview: sensitive ? (el.value ? '[REDACTED]' : undefined) : (val ? clip(val, 60) : undefined),
+      selectOptions: selectOptions && selectOptions.length ? selectOptions : undefined,
+      isPortalOption: isPortalOption || undefined,
       scrollHint: opts.scrollHint || undefined,
       inViewport,
       bounds: {
@@ -533,7 +586,11 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
     return r.width >= 8 && r.height >= 8 && r.width < vpW * 0.98 && r.height < vpH * 0.98;
   }
 
-  elements.sort((a, b) => Number(!!b.inViewport) - Number(!!a.inViewport));
+  elements.sort((a, b) => {
+    const portalDiff = Number(!!b.isPortalOption) - Number(!!a.isPortalOption);
+    if (portalDiff !== 0) return portalDiff;
+    return Number(!!b.inViewport) - Number(!!a.inViewport);
+  });
 
   const docEl = document.documentElement || document.body;
   const maxX = docEl ? Math.max(0, Math.round((docEl.scrollWidth || 0) - window.innerWidth)) : 0;
@@ -552,10 +609,42 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
   }
 
   const textRoot = scopeSel && scopeEl && scopeEl !== document ? scopeEl : document.body;
-  const rawBodyText = textRoot ? (textRoot.innerText || textRoot.textContent || '') : '';
+  let rawBodyText = '';
+  const visibleNameChunks = [];
+  if (textRoot && typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+    const visCache = new WeakMap();
+    const checkCached = (node) => {
+      if (!node || node.nodeType !== 1) return true;
+      if (visCache.has(node)) return visCache.get(node);
+      const ok = isElementVisible(node);
+      visCache.set(node, ok);
+      return ok;
+    };
+    const walker = document.createTreeWalker(textRoot, NodeFilter.SHOW_TEXT);
+    const chunks = [];
+    let walked = 0;
+    let totalLen = 0;
+    let tnode;
+    while ((tnode = walker.nextNode()) && walked < 6000) {
+      walked += 1;
+      const val = (tnode.nodeValue || '').trim();
+      if (!val) continue;
+      if (!checkCached(tnode.parentElement)) continue;
+      chunks.push(val);
+      totalLen += val.length + 1;
+      if (visibleNameChunks.length < 4000) visibleNameChunks.push(val.toLowerCase());
+      if (totalLen > 120000) break;
+    }
+    rawBodyText = chunks.join(' ');
+  } else {
+    rawBodyText = textRoot ? (textRoot.innerText || textRoot.textContent || '') : '';
+  }
   const bodyText = clip(rawBodyText, 12000);
+  const visibleFoldedText = (visibleNameChunks.length ? visibleNameChunks.join(' ') : rawBodyText.toLowerCase()).replace(/\\s+/g, ' ');
   return {
     elements,
+    hiddenControlNames,
+    visibleFoldedText: visibleFoldedText.slice(0, 24000),
     domElementsTruncated: elements.length >= 360,
     focused,
     bodyText,
@@ -654,6 +743,8 @@ export class AgentDomService {
   private readonly differ = createPageDiffer();
   private diffResetGeneration = 0;
   private refSequence = 0;
+  private prevNodeSignatures = new Set<string>();
+  private hasSnapshotHistory = false;
   private lastCursorPos: { x: number; y: number } | null = null;
   private lastScreenshotViewport: { width: number; height: number } | null = null;
   private lastScreenshotCrop: { x: number; y: number; width: number; height: number } | null = null;
@@ -854,6 +945,8 @@ export class AgentDomService {
     return this.cdp.evalInOverlayWorld(expression, bindingName);
   }
   private privateDocumentOrigin: string | undefined;
+  private sealedDocumentState: { loaderId: string; origin: string } | undefined;
+  private devtoolsPrivate: DevtoolsPrivateController | undefined;
   private handoffAccounts: Array<{ value: string; origin: string; at: number }> = [];
   private handoffTyped:
     | { value: string; origin: string; field: number; fresh: boolean; at: number }
@@ -883,6 +976,116 @@ export class AgentDomService {
 
   clearSecrets(): void {
     this.secrets.clear();
+  }
+
+  getDevtoolsPrivate(): DevtoolsPrivateController {
+    if (!this.devtoolsPrivate) {
+      this.devtoolsPrivate = createDevtoolsPrivateController(
+        createCdpPrivateTransport(this.cdp),
+        {
+          onNavigationShift: (newLoaderId) => {
+            if (this.sealedDocumentState && this.sealedDocumentState.loaderId !== newLoaderId) {
+              this.sealedDocumentState = undefined;
+            }
+          },
+          fallbackCopySelection: (sig) => this.cdp.copySelectionText(sig),
+        },
+      );
+    }
+    return this.devtoolsPrivate;
+  }
+
+  sealDocument(loaderId: string, originOrUrl: string): void {
+    const normalized = normalizeExactOrigin(originOrUrl) ?? originOrUrl;
+    this.sealedDocumentState = { loaderId, origin: normalized };
+  }
+
+  isDocumentSealed(): boolean {
+    return Boolean(this.sealedDocumentState);
+  }
+
+  getSealedDocumentInfo(): { loaderId: string; origin: string } | undefined {
+    return this.sealedDocumentState ? { ...this.sealedDocumentState } : undefined;
+  }
+
+  clearDocumentSealOnNavigation(newLoaderId?: string): void {
+    if (!newLoaderId || this.sealedDocumentState?.loaderId !== newLoaderId) {
+      this.sealedDocumentState = undefined;
+    }
+    this.devtoolsPrivate?.clearWorlds();
+  }
+
+  async maskSecrets(
+    on: boolean,
+    opts: { allFields?: boolean; snapshot?: boolean; signal?: AbortSignal } = {},
+  ): Promise<void> {
+    await this.cdp.ensureAttached(opts.signal);
+    await this.getDevtoolsPrivate().mask(
+      on,
+      [...this.secrets],
+      opts.allFields ?? false,
+      opts.snapshot ?? false,
+      opts.signal,
+    );
+  }
+
+  async injectPrivateValue(input: {
+    origin: string;
+    value: string;
+    mode?: "insert" | "code" | "choose";
+    selector?: string;
+    choices?: readonly string[];
+    isSecret?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{ ok: boolean; loaderId: string; origin: string }> {
+    const expectedOrigin = normalizeExactOrigin(input.origin);
+    if (!expectedOrigin) {
+      throw new BrowserActionError(
+        "browser_target_changed",
+        "Private credential injection requires a valid HTTP(S) origin.",
+      );
+    }
+    const mode = input.mode ?? "insert";
+    const isSecret = input.isSecret !== false;
+    const prevPrivate = this.privateDocumentOrigin;
+    this.privateDocumentOrigin = expectedOrigin;
+    try {
+      await this.cdp.ensureAttached(input.signal);
+      const priv = this.getDevtoolsPrivate();
+      const field = await priv.focused(input.signal);
+      if (!field) {
+        return { ok: false, loaderId: "", origin: expectedOrigin };
+      }
+
+      let ok = false;
+      if (mode === "code") {
+        ok = await priv.code(
+          field,
+          expectedOrigin,
+          input.selector ?? "@focused",
+          input.value,
+          input.signal,
+        );
+      } else if (mode === "choose") {
+        const tag = await priv.arm(field, expectedOrigin, isSecret, input.signal);
+        if (!tag) return { ok: false, loaderId: field.topLoaderId, origin: expectedOrigin };
+        ok = await priv.choose(field, expectedOrigin, input.choices ?? [input.value], input.signal);
+      } else {
+        const tag = await priv.arm(field, expectedOrigin, isSecret, input.signal);
+        if (!tag) return { ok: false, loaderId: field.topLoaderId, origin: expectedOrigin };
+        ok = await priv.insert(field, expectedOrigin, input.value, input.signal);
+      }
+
+      if (ok && isSecret && input.value) {
+        this.secrets.add(input.value);
+      }
+      if (this.secrets.size > 0 && field.topLoaderId) {
+        this.sealedDocumentState = { loaderId: field.topLoaderId, origin: expectedOrigin };
+      }
+      return { ok, loaderId: field.topLoaderId, origin: expectedOrigin };
+    } finally {
+      this.privateDocumentOrigin = prevPrivate;
+    }
   }
 
   setPrivateDocument(originOrUrl?: string): void {
@@ -967,7 +1170,7 @@ export class AgentDomService {
     await this.cdp.ensureAttached(signal);
 
     if (input.type === "copy") {
-      return await this.cdp.copySelectionText(signal);
+      return await this.getDevtoolsPrivate().copySelection(signal);
     }
 
     const size =
@@ -1428,6 +1631,10 @@ export class AgentDomService {
   resetDiffState(): void {
     this.diffResetGeneration += 1;
     this.differ.reset();
+    this.prevNodeSignatures.clear();
+    this.hasSnapshotHistory = false;
+    this.lastScreenshotMarks.clear();
+    this.lastScreenshotCrop = null;
   }
 
   getDiffResetGeneration(): number {
@@ -1442,6 +1649,8 @@ export class AgentDomService {
     this.refs.clear();
     this.refVersions.clear();
     this.differ.reset();
+    this.sealedDocumentState = undefined;
+    this.devtoolsPrivate?.clearWorlds();
     this.cdp.dispose();
   }
 
@@ -1559,6 +1768,12 @@ export class AgentDomService {
     }
     const wc = this.host.webContents;
     if (wc.isDestroyed()) return null;
+
+    const maskForSealed = Boolean(this.sealedDocumentState && this.secrets.size > 0);
+    if (maskForSealed) {
+      await this.maskSecrets(true, { allFields: false, snapshot: false, signal }).catch(() => {});
+    }
+    try {
 
     const cssSize = await this.getCssViewportSize(signal);
     const vpW = cssSize && cssSize.width > 0 ? cssSize.width : 1280;
@@ -1831,6 +2046,11 @@ export class AgentDomService {
     } finally {
       await cleanupSomOverlay();
     }
+    } finally {
+      if (maskForSealed) {
+        await this.maskSecrets(false).catch(() => {});
+      }
+    }
   }
 
   async readPage(
@@ -1842,6 +2062,9 @@ export class AgentDomService {
       diff?: boolean;
       selector?: string;
       promptHint?: string;
+      filter?: string;
+      maxDepth?: number;
+      compact?: boolean;
     } = {},
   ): Promise<PageReadResult> {
     const rev = this.host.agentOperations.getGeneration();
@@ -1935,12 +2158,16 @@ export class AgentDomService {
             disabled?: boolean;
             checked?: boolean;
             valuePreview?: string;
+            selectOptions?: string[];
+            isPortalOption?: boolean;
             scrollHint?: string;
             bounds: { x: number; y: number; width: number; height: number };
           }>;
           focused?: Record<string, unknown> | null;
           bodyText?: string;
           bodyTextLength?: number;
+          hiddenControlNames?: string[];
+          visibleFoldedText?: string;
           domElementsTruncated?: boolean;
           scroll?: { x: number; y: number; maxX: number; maxY: number };
           viewport?: { width: number; height: number; deviceScaleFactor: number };
@@ -1968,19 +2195,57 @@ export class AgentDomService {
           bodyText = redactBrowserText(domSnippet.bodyText, this.secrets);
         }
 
+        // Cross-filter CDP AXTree ghost nodes that are hidden via opacity:0 / visibility:hidden / display:none / offscreen decoys
+        if (entries.length > 0 && Array.isArray(domSnippet?.hiddenControlNames) && domSnippet.hiddenControlNames.length > 0) {
+          const hiddenSet = new Set(domSnippet.hiddenControlNames.map((s) => s.toLowerCase().trim()).filter(Boolean));
+          const visibleFolded = (domSnippet.visibleFoldedText ?? "").toLowerCase();
+          const visibleDomNames = new Set(
+            (domSnippet.elements ?? []).map((e) => (e.name ?? "").toLowerCase().trim()).filter(Boolean),
+          );
+          const droppedRefs = new Set<string>();
+          entries = entries.filter((entry) => {
+            const norm = entry.name.toLowerCase().replace(/\s+/g, " ").trim();
+            if (!norm) return true;
+            if (visibleDomNames.has(norm) || (visibleFolded && visibleFolded.includes(norm))) {
+              return true;
+            }
+            if (hiddenSet.has(norm)) {
+              droppedRefs.add(entry.ref);
+              return false;
+            }
+            return true;
+          });
+          if (droppedRefs.size > 0) {
+            summaryLines = summaryLines.filter((line) => {
+              const m = /\s(@e\d+)\]$/.exec(line);
+              return !m || !droppedRefs.has(m[1]!);
+            });
+          }
+        }
+
         let elementsCapped = Boolean(domSnippet?.domElementsTruncated);
         // Supplement CDP AXTree with non-ARIA clickable cards and scrollable containers
         if (Array.isArray(domSnippet?.elements)) {
           const existingSignature = new Set(
             entries.map((e) => `${e.role}:${e.name.toLowerCase()}`),
           );
-          let seq = scopeSelector ? this.refs.size : entries.length;
+          let seq = 0;
+          for (const existing of entries) {
+            const match = /^@e(\d+)$/.exec(existing.ref);
+            if (match) seq = Math.max(seq, Number(match[1]));
+          }
+          if (scopeSelector) {
+            for (const existingRef of this.refs.keys()) {
+              const match = /^@e(\d+)$/.exec(existingRef);
+              if (match) seq = Math.max(seq, Number(match[1]));
+            }
+          }
           for (const el of domSnippet.elements) {
-            if (seq >= 520 && el.role !== "scroll_region") {
+            if (entries.length >= 520 && el.role !== "scroll_region") {
               elementsCapped = true;
               break;
             }
-            if (seq >= 560) {
+            if (entries.length >= 560) {
               elementsCapped = true;
               break;
             }
@@ -2036,6 +2301,9 @@ export class AgentDomService {
             const attrs: string[] = [role];
             if (name) attrs.push(JSON.stringify(name));
             if (val !== undefined) attrs.push(`value=${JSON.stringify(val)}`);
+            if (el.selectOptions && el.selectOptions.length > 0) {
+              attrs.push(`[${el.selectOptions.join(" | ")}]`);
+            }
             if (el.checked) attrs.push("checked");
             if (el.disabled) attrs.push("disabled");
             if (el.scrollHint) attrs.push(el.scrollHint);
@@ -2050,6 +2318,28 @@ export class AgentDomService {
         await this.hydrateControlBoxes(entries, signal);
         this.syncRefsRegistry(entries, Boolean(scopeSelector));
 
+        const nextSigs = new Set<string>();
+        const newRefs = new Set<string>();
+        for (const e of entries) {
+          const sig = e.backendNodeId
+            ? `ax:${e.sessionId ?? "root"}:${e.backendNodeId}:${e.role}:${e.name}`
+            : `dom:${e.role}:${e.name}:${e.value ?? ""}`;
+          nextSigs.add(sig);
+          if (this.hasSnapshotHistory && !scopeSelector && !this.prevNodeSignatures.has(sig)) {
+            newRefs.add(e.ref);
+          }
+        }
+        if (!scopeSelector) {
+          this.prevNodeSignatures = nextSigs;
+          this.hasSnapshotHistory = true;
+        }
+        if (newRefs.size > 0) {
+          summaryLines = summaryLines.map((line) => {
+            const m = /^(.*?\s)(@e\d+)\]$/.exec(line);
+            return m && newRefs.has(m[2]!) ? `${m[1]}${m[2]} *]` : line;
+          });
+        }
+
         const elements: IndexedElement[] = entries.map((e) => ({
           elementId: e.ref,
           refVersion: e.version,
@@ -2062,12 +2352,22 @@ export class AgentDomService {
           expanded: e.expanded,
           focused: e.focused,
           selected: e.selected,
+          isNew: newRefs.has(e.ref) ? true : undefined,
           valuePreview: e.value,
           bounds: e.controlBox ?? { x: 0, y: 0, width: 0, height: 0 },
         }));
 
+        const effectiveSummaryLines =
+          opts.filter || opts.maxDepth !== undefined || opts.compact
+            ? filterSnapshotLines(summaryLines, {
+                filter: opts.filter,
+                maxDepth: opts.maxDepth,
+                compact: opts.compact,
+              })
+            : summaryLines;
+
         const mode = opts.full === false ? "action" : "full";
-        const joinedSummary = summaryLines.join("\n");
+        const joinedSummary = effectiveSummaryLines.join("\n");
         const clipped = clipBrowserOutput(joinedSummary, mode, opts.offset ?? 0);
         const bodyLimit = mode === "action" ? 4000 : 12000;
         const clippedBody = clipBrowserOutput(bodyText, bodyLimit);
@@ -2447,74 +2747,145 @@ export class AgentDomService {
     const maxWaitMs = Math.max(80, Math.min(1_200, Math.round(opts.maxWaitMs ?? 420)));
     const navMaxWaitMs = Math.max(maxWaitMs, Math.min(2_000, Math.round(opts.navMaxWaitMs ?? 950)));
     const quietMs = Math.max(40, Math.min(250, Math.round(opts.quietMs ?? 100)));
-    const settled = await withTimeout(
-      wc.executeJavaScript(
-        `new Promise((resolve) => {
-          const startUrl = ${JSON.stringify(urlBefore || "")};
-          const maxMs = ${maxWaitMs};
-          const navMaxMs = ${navMaxWaitMs};
-          const quietMs = ${quietMs};
-          let done = false;
-          let domMutated = false;
-          let navExtended = false;
-          let quietTimer;
-          let hardTimer;
-          let obs;
-          const isOverlay = (node) => {
-            const el = node && node.nodeType === 1 ? node : node && node.parentElement;
-            if (!el || !el.closest) return false;
-            return Boolean(el.closest('#__vz-cursor-overlay-host, #__vz-control-popup-host, #__vz-watermark-host, [data-vz-overlay]'));
-          };
-          const finish = () => {
-            if (done) return;
-            const navigatedNow = location.href !== startUrl;
-            const bodyLen = document.body && document.body.innerText ? document.body.innerText.trim().length : 0;
-            if (!navExtended && navigatedNow && (document.readyState !== 'complete' || bodyLen < 40)) {
-              navExtended = true;
-              if (hardTimer) clearTimeout(hardTimer);
-              hardTimer = setTimeout(() => { done = true; try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true }); }, Math.max(120, navMaxMs - maxMs));
-              if (quietTimer) clearTimeout(quietTimer);
-              quietTimer = setTimeout(() => { done = true; try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true }); }, Math.max(quietMs, 140));
-              return;
+    const settleStartedAt = Date.now();
+    const inflightDataIds = new Set<string>();
+    const unsubscribeNet = this.cdp.isAttached()
+      ? this.cdp.onEvent((method, params) => {
+          const reqId = typeof params.requestId === "string" ? params.requestId : undefined;
+          if (!reqId) return;
+          if (method === "Network.requestWillBeSent") {
+            const reqType = typeof params.type === "string" ? params.type : "";
+            if (reqType === "XHR" || reqType === "Fetch") {
+              inflightDataIds.add(reqId);
             }
-            done = true;
-            if (quietTimer) clearTimeout(quietTimer);
-            if (hardTimer) clearTimeout(hardTimer);
-            try { obs?.disconnect(); } catch {}
-            resolve({ navigated: navigatedNow, domMutated: domMutated || navigatedNow });
-          };
-          const bump = () => {
-            if (quietTimer) clearTimeout(quietTimer);
-            quietTimer = setTimeout(finish, quietMs);
-          };
-          hardTimer = setTimeout(finish, maxMs);
-          try {
-            obs = new MutationObserver((mutations) => {
-              for (const m of mutations) {
-                if (!isOverlay(m.target)) {
-                  domMutated = true;
-                  bump();
-                  break;
+          } else if (method === "Network.loadingFinished" || method === "Network.loadingFailed") {
+            inflightDataIds.delete(reqId);
+          }
+        })
+      : undefined;
+    if (this.cdp.isAttached()) {
+      await this.cdp.send("Network.enable", {}, undefined, 500, opts.signal).catch(() => {});
+    }
+    let settled: unknown;
+    try {
+      settled = await withTimeout(
+        wc.executeJavaScript(
+          `new Promise((resolve) => {
+            const startUrl = ${JSON.stringify(urlBefore || "")};
+            const maxMs = ${maxWaitMs};
+            const navMaxMs = ${navMaxWaitMs};
+            const quietMs = ${quietMs};
+            let done = false;
+            let domMutated = false;
+            let navExtended = false;
+            let quietTimer;
+            let hardTimer;
+            let obs;
+            const lastStylePulse = new WeakMap();
+            const isOverlay = (node) => {
+              const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+              if (!el || !el.closest) return false;
+              return Boolean(el.closest('#__vz-cursor-overlay-host, #__vz-control-popup-host, #__vz-watermark-host, [data-vz-overlay]'));
+            };
+            const isMeaningfulMutation = (m) => {
+              if (!m || isOverlay(m.target)) return false;
+              if (m.type === 'attributes') {
+                const el = m.target;
+                const name = m.attributeName || '';
+                if (!el || !el.getAttribute) return false;
+                const curVal = el.getAttribute(name);
+                if (m.oldValue !== null && m.oldValue !== undefined && curVal === m.oldValue) return false;
+                if (name === 'style' || name === 'class') {
+                  const now = Date.now();
+                  const rec = lastStylePulse.get(el) || {};
+                  const prev = rec[name] || 0;
+                  rec[name] = now;
+                  lastStylePulse.set(el, rec);
+                  if (prev > 0 && now - prev < 200) return false;
                 }
               }
-            });
-            if (document.body) obs.observe(document.body, { childList: true, subtree: true, attributes: true });
-          } catch {}
-          bump();
-        })`,
-        true,
-      ),
-      navMaxWaitMs + 350,
-      "clickSettle",
-    ).catch(() => null);
-    if (settled && typeof settled === "object") {
-      const s = settled as { navigated?: unknown; domMutated?: unknown };
-      return {
-        navigated: Boolean(s.navigated),
-        domMutated: Boolean(s.domMutated || s.navigated),
-      };
+              return true;
+            };
+            const finish = () => {
+              if (done) return;
+              const navigatedNow = location.href !== startUrl;
+              const bodyLen = document.body && document.body.innerText ? document.body.innerText.trim().length : 0;
+              if (!navExtended && navigatedNow && (document.readyState !== 'complete' || bodyLen < 40)) {
+                navExtended = true;
+                if (hardTimer) clearTimeout(hardTimer);
+                hardTimer = setTimeout(() => { done = true; try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true }); }, Math.max(120, navMaxMs - maxMs));
+                if (quietTimer) clearTimeout(quietTimer);
+                quietTimer = setTimeout(() => { done = true; try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true }); }, Math.max(quietMs, 140));
+                return;
+              }
+              done = true;
+              if (quietTimer) clearTimeout(quietTimer);
+              if (hardTimer) clearTimeout(hardTimer);
+              try { obs?.disconnect(); } catch {}
+              resolve({ navigated: navigatedNow, domMutated: domMutated || navigatedNow });
+            };
+            const bump = () => {
+              if (quietTimer) clearTimeout(quietTimer);
+              quietTimer = setTimeout(finish, quietMs);
+            };
+            hardTimer = setTimeout(finish, maxMs);
+            try {
+              obs = new MutationObserver((mutations) => {
+                for (const m of mutations) {
+                  if (isMeaningfulMutation(m)) {
+                    domMutated = true;
+                    bump();
+                    break;
+                  }
+                }
+              });
+              const observedDocs = new Set();
+              const attachDoc = (doc) => {
+                if (!doc || observedDocs.has(doc) || !doc.body) return;
+                observedDocs.add(doc);
+                try {
+                  obs.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeOldValue: true });
+                } catch {}
+                try {
+                  const frames = doc.querySelectorAll ? doc.querySelectorAll('iframe, frame') : [];
+                  for (const fr of frames) {
+                    try {
+                      if (fr.contentDocument) attachDoc(fr.contentDocument);
+                    } catch {}
+                  }
+                } catch {}
+              };
+              attachDoc(document);
+            } catch {}
+            bump();
+          })`,
+          true,
+        ),
+        navMaxWaitMs + 350,
+        "clickSettle",
+      ).catch(() => null);
+
+      const base = settled && typeof settled === "object"
+        ? (settled as { navigated?: boolean; domMutated?: boolean })
+        : { navigated: false, domMutated: false };
+      if ((base.navigated || base.domMutated) && inflightDataIds.size > 0) {
+        const deadline = settleStartedAt + Math.max(navMaxWaitMs, 1_100);
+        while (inflightDataIds.size > 0 && Date.now() < deadline && !opts.signal?.aborted) {
+          await new Promise((r) => setTimeout(r, 35));
+        }
+        // Let the DOM paint any synchronous render after the XHR settles
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      if (settled && typeof settled === "object") {
+        return {
+          navigated: Boolean(base.navigated),
+          domMutated: Boolean(base.domMutated),
+        };
+      }
+      return { navigated: false, domMutated: false };
+    } finally {
+      unsubscribeNet?.();
     }
-    return { navigated: false, domMutated: false };
   }
 
   async clickElement(
@@ -2571,6 +2942,19 @@ export class AgentDomService {
           : this.computeVisibleBoxCenter(box, await this.getCssViewportSize(opts.signal));
         const hitX = Math.round(basePt.x + (opts.offsetX ?? 0));
         const hitY = Math.round(basePt.y + (opts.offsetY ?? 0));
+        if (!hasOffset && typeof this.cdp.verifyClickReceiver === "function") {
+          const check = await this.cdp.verifyClickReceiver(target.backendNodeId, hitX, hitY, {
+            sessionId: target.sessionId,
+            frameId: target.frameId,
+            signal: opts.signal,
+          });
+          if (check.blocked) {
+            return {
+              success: false,
+              message: check.reason || `Target ${target.ref} is blocked or disabled.`,
+            };
+          }
+        }
         await this.animateCursorTo(hitX, hitY, clickLabel, opts.signal);
         this.host.setAgentCursor({
           x: hitX,
@@ -2907,7 +3291,7 @@ export class AgentDomService {
 
   private async probeTypingTarget(
     opts: { backendNodeId?: number; sessionId?: string; signal?: AbortSignal } = {},
-  ): Promise<{ isPassword: boolean; isCodeEditor: boolean }> {
+  ): Promise<{ isPassword: boolean; isCodeEditor: boolean; inputType?: string }> {
     const fnBody = `function() {
       let el = this && this.nodeType === 1 ? this : document.activeElement;
       while (el && el.shadowRoot && el.shadowRoot.activeElement) {
@@ -2929,7 +3313,7 @@ export class AgentDomService {
           (el.tagName === 'PRE' && el.isContentEditable)
         )
       );
-      return { isPassword, isCodeEditor };
+      return { isPassword, isCodeEditor, inputType: type || undefined };
     }`;
     if (opts.backendNodeId && this.cdp.isAttached()) {
       try {
@@ -2943,7 +3327,7 @@ export class AgentDomService {
         const objectId = resolved?.object?.objectId;
         if (objectId) {
           const out = await this.cdp.send<{
-            result?: { value?: { isPassword?: boolean; isCodeEditor?: boolean } };
+            result?: { value?: { isPassword?: boolean; isCodeEditor?: boolean; inputType?: string } };
           }>(
             "Runtime.callFunctionOn",
             { objectId, returnByValue: true, functionDeclaration: fnBody },
@@ -2955,6 +3339,7 @@ export class AgentDomService {
             return {
               isPassword: Boolean(out.result.value.isPassword),
               isCodeEditor: Boolean(out.result.value.isCodeEditor),
+              inputType: out.result.value.inputType,
             };
           }
         }
@@ -2972,8 +3357,12 @@ export class AgentDomService {
       "probeTypingTarget",
     ).catch(() => null);
     if (out && typeof out === "object") {
-      const v = out as { isPassword?: boolean; isCodeEditor?: boolean };
-      return { isPassword: Boolean(v.isPassword), isCodeEditor: Boolean(v.isCodeEditor) };
+      const v = out as { isPassword?: boolean; isCodeEditor?: boolean; inputType?: string };
+      return {
+        isPassword: Boolean(v.isPassword),
+        isCodeEditor: Boolean(v.isCodeEditor),
+        inputType: v.inputType,
+      };
     }
     return { isPassword: false, isCodeEditor: false };
   }
@@ -2992,7 +3381,7 @@ export class AgentDomService {
       expectedVersion?: number;
       signal?: AbortSignal;
     } = {},
-  ): Promise<{ success: boolean; message: string }> {
+  ): Promise<{ success: boolean; message: string; isSensitive?: boolean }> {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
       this.assertActive(opts.signal);
@@ -3017,6 +3406,24 @@ export class AgentDomService {
                 signal: opts.signal,
               });
           const isSensitiveTarget = entry.isSensitive || probe.isPassword;
+          if (!isSensitiveTarget && probe.inputType && SPECIAL_VALUE_INPUT_TYPES.has(probe.inputType)) {
+            const setRes = await this.cdp.setSpecialInputValueBackendNode(
+              entry.backendNodeId,
+              text,
+              entry.sessionId,
+              opts.signal,
+            );
+            if (!setRes.ok) {
+              return { success: false, message: setRes.error || `Failed to set ${probe.inputType} input.` };
+            }
+            if (opts.submit) {
+              await this.cdp.dispatchTrustedKeyPress("Enter", { signal: opts.signal });
+            }
+            return {
+              success: true,
+              message: `Set ${probe.inputType} value ${JSON.stringify(setRes.value ?? text)} on ${entry.ref}${opts.submit ? " and submitted" : ""}`,
+            };
+          }
           const fastEditor = Boolean(
             !isSensitiveTarget && probe.isCodeEditor && (opts.humanLike === false || opts.autoFastCodeEditor),
           );
@@ -3067,6 +3474,7 @@ export class AgentDomService {
           return {
             success: true,
             message: `Typed ${text.length} chars into ${entry.ref}${opts.submit ? " and submitted" : ""}`,
+            ...(isSensitiveTarget ? { isSensitive: true } : {}),
           };
         }
         if (entry.fallbackKey) {
@@ -3094,11 +3502,13 @@ export class AgentDomService {
               await this.cdp.dispatchTrustedMouseClick(located.x, located.y, { holdMs: 8, signal: opts.signal }).catch(() => {});
             }
           }
+          let fallbackSensitive = Boolean(entry.isSensitive);
           if (this.cdp.isAttached() && text.length > 0) {
             const probe = entry.isSensitive
               ? { isPassword: true, isCodeEditor: false }
               : await this.probeTypingTarget({ signal: opts.signal });
             const isSensitiveTarget = entry.isSensitive || probe.isPassword;
+            fallbackSensitive = isSensitiveTarget;
             const fastEditor = Boolean(
               !isSensitiveTarget && probe.isCodeEditor && (opts.humanLike === false || opts.autoFastCodeEditor),
             );
@@ -3125,6 +3535,7 @@ export class AgentDomService {
           return {
             success: true,
             message: `Typed ${text.length} chars into ${entry.ref}${opts.submit ? " and submitted" : ""}`,
+            ...(fallbackSensitive ? { isSensitive: true } : {}),
           };
         }
       }
@@ -3252,9 +3663,19 @@ export class AgentDomService {
             if (!el || !el.isConnected || el.tagName.toLowerCase() !== 'select') return { ok: false, error: 'Not a select element' };
             const r = el.getBoundingClientRect();
             const opts = Array.from(el.options);
+            const enabledLabels = () => opts.filter((o) => !o.disabled).map((o) => (o.text || o.value || '').trim()).filter(Boolean);
             const wanted = ${JSON.stringify(option)};
-            const idx = typeof wanted === 'number' ? wanted : opts.findIndex(o => o.value === wanted || o.text.trim() === wanted);
-            if (idx < 0 || idx >= opts.length) return { ok: false, error: 'Option not found' };
+            let idx = typeof wanted === 'number' ? wanted : opts.findIndex(o => !o.disabled && (o.value === wanted || o.text.trim() === wanted));
+            if (idx < 0 && typeof wanted !== 'number') {
+              const lower = String(wanted).toLocaleLowerCase();
+              idx = opts.findIndex(o => !o.disabled && (o.value.toLocaleLowerCase() === lower || o.text.trim().toLocaleLowerCase() === lower));
+              if (idx < 0) {
+                const disabledHit = opts.find(o => o.disabled && (o.value === wanted || o.text.trim() === wanted || o.value.toLocaleLowerCase() === lower || o.text.trim().toLocaleLowerCase() === lower));
+                if (disabledHit) return { ok: false, error: 'Option "' + (disabledHit.text || disabledHit.value).trim() + '" is disabled. Available options: ' + enabledLabels().join(', ') };
+              }
+            }
+            if (idx < 0 || idx >= opts.length) return { ok: false, error: 'Option not found. Available options: ' + enabledLabels().join(', ') };
+            if (opts[idx].disabled) return { ok: false, error: 'Option "' + (opts[idx].text || opts[idx].value).trim() + '" is disabled. Available options: ' + enabledLabels().join(', ') };
             el.selectedIndex = idx;
             el.dispatchEvent(new Event('input', { bubbles: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -3897,8 +4318,14 @@ export class AgentDomService {
         }
       }
 
-      if ((action === "copy" || action === "cut") && isSensitive) {
-        return { success: false, message: "Cannot copy or cut from a password/sensitive input." };
+      if (action === "copy" || action === "cut") {
+        if (!isSensitive) {
+          const probe = await this.probeTypingTarget({ signal: opts.signal }).catch(() => ({ isPassword: false, isCodeEditor: false }));
+          if (probe.isPassword) isSensitive = true;
+        }
+        if (isSensitive) {
+          return { success: false, message: "Cannot copy or cut from a password/sensitive input." };
+        }
       }
 
       const wc = this.host.webContents;
@@ -4167,6 +4594,106 @@ export class AgentDomService {
   }
 
   /**
+   * Computes a signed HMAC-SHA256 browser approval binding over the live page URL,
+   * semantic target controls, monotonic `refVersion`, and form destination so redirects
+   * or DOM swaps between card display and Approve tap abort with `browser_target_changed`.
+   */
+  async computeApprovalTargetBinding(
+    query: {
+      selector?: string;
+      x?: number;
+      y?: number;
+      enter?: boolean;
+      action: string;
+      dialog?: string | null;
+      secret?: Buffer | string;
+    },
+    signal?: AbortSignal,
+  ): Promise<BrowserTargetBindingProof> {
+    const inspected = await this.inspectTarget(
+      { selector: query.selector, x: query.x, y: query.y, enter: query.enter },
+      signal,
+    );
+    const liveUrl = this.host.webContents.getURL();
+    const refVersion =
+      typeof inspected.identity?.version === "number" ? inspected.identity.version : undefined;
+    const key =
+      typeof inspected.identity?.ref === "string"
+        ? inspected.identity.ref
+        : typeof query.selector === "string"
+          ? query.selector
+          : null;
+    return computeBrowserTargetKey(
+      {
+        url: liveUrl,
+        dialog: query.dialog ?? null,
+        action: query.action,
+        key,
+        details: {
+          controls: inspected.controls,
+          submits: inspected.submits ?? null,
+          backendNodeId: inspected.identity?.backendNodeId ?? null,
+          loaderId: inspected.identity?.loaderId ?? null,
+          sessionId: typeof inspected.identity?.ref === "string" ? (this.refs.get(inspected.identity.ref)?.sessionId ?? null) : null,
+          isSensitive: Boolean(inspected.isSensitive),
+        },
+        refVersion,
+      },
+      query.secret,
+    );
+  }
+
+  /**
+   * Re-inspects the live page and verifies it still matches the approved HMAC-SHA256 binding.
+   */
+  async verifyApprovalTargetBinding(
+    saved: BrowserTargetBindingProof,
+    query: {
+      selector?: string;
+      x?: number;
+      y?: number;
+      enter?: boolean;
+      action: string;
+      dialog?: string | null;
+      secret?: Buffer | string;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ valid: true }> {
+    const inspected = await this.inspectTarget(
+      { selector: query.selector, x: query.x, y: query.y, enter: query.enter },
+      signal,
+    );
+    const liveUrl = this.host.webContents.getURL();
+    const refVersion =
+      typeof inspected.identity?.version === "number" ? inspected.identity.version : undefined;
+    const key =
+      typeof inspected.identity?.ref === "string"
+        ? inspected.identity.ref
+        : typeof query.selector === "string"
+          ? query.selector
+          : null;
+    return verifyBrowserTargetBinding(
+      saved,
+      {
+        url: liveUrl,
+        dialog: query.dialog ?? null,
+        action: query.action,
+        key,
+        details: {
+          controls: inspected.controls,
+          submits: inspected.submits ?? null,
+          backendNodeId: inspected.identity?.backendNodeId ?? null,
+          loaderId: inspected.identity?.loaderId ?? null,
+          sessionId: typeof inspected.identity?.ref === "string" ? (this.refs.get(inspected.identity.ref)?.sessionId ?? null) : null,
+          isSensitive: Boolean(inspected.isSensitive),
+        },
+        refVersion,
+      },
+      query.secret,
+    );
+  }
+
+  /**
    * Resolves a link or control `href` safely for `tab_download`, or returns `null` when non-link control.
    */
   async resolveLinkHref(selectorOrRef: string, signal?: AbortSignal): Promise<string | null> {
@@ -4262,8 +4789,33 @@ export class AgentDomService {
     const rev = this.host.agentOperations.getGeneration();
     return this.host.agentOperations.run(rev, async () => {
       this.assertActive(opts.signal);
+      if (this.privateDocumentOrigin) {
+        throw new BrowserLockedError();
+      }
       const readOnly = opts.readOnly ?? true;
       await this.cdp.ensureAttached(opts.signal);
+
+      const seal = this.sealedDocumentState;
+      if (seal) {
+        const currentTop = await this.getDevtoolsPrivate()
+          .getTopFrame(opts.signal)
+          .catch(() => undefined);
+        if (!this.sealedDocumentState) {
+          // Navigation callback inside getTopFrame already cleared the seal.
+        } else if (
+          currentTop?.loaderId &&
+          seal.loaderId &&
+          currentTop.loaderId !== seal.loaderId
+        ) {
+          this.sealedDocumentState = undefined;
+          this.devtoolsPrivate?.clearWorlds();
+        } else {
+          throw new BrowserActionError(
+            "browser_script_paused",
+            "JavaScript evaluation is paused after private credential entry until navigation.",
+          );
+        }
+      }
 
       const res = await this.cdp.send<{
         result?: { subtype?: string; value?: unknown };
@@ -4392,12 +4944,18 @@ export class AgentDomService {
           3_000,
           opts.signal,
         );
-        const steps = 6;
+        const steps = 10;
         for (let i = 1; i <= steps; i += 1) {
           const mx = Math.round(start.x + ((end.x - start.x) * i) / steps);
           const my = Math.round(start.y + ((end.y - start.y) * i) / steps);
           this.host.setAgentCursor({ x: mx, y: my, label: "Drag", clicking: true, visible: true });
-          await this.cdp.dispatchTrustedMouseMove(mx, my, opts.signal);
+          await this.cdp.send(
+            "Input.dispatchMouseEvent",
+            { type: "mouseMoved", x: mx, y: my, button: "left", buttons: 1 },
+            undefined,
+            3_000,
+            opts.signal,
+          );
         }
         await this.cdp.send(
           "Input.dispatchMouseEvent",

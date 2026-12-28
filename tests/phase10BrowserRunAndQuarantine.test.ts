@@ -25,7 +25,7 @@ import { TabOperationsGuard } from "../electron/main/core/tabOperations";
 import { ToolExecutor } from "../electron/main/agent/toolExecutor";
 
 describe("Phase 10.1 & 10.2 — Zero-Network, Zero-Codegen tab_run VM Sandbox & Hard Budgets", () => {
-  it("exposes exact 22 frozen page methods and blocks eval, new Function, require, process, fetch, and WebSocket", async () => {
+  it("exposes exact 23 frozen page methods and blocks eval, new Function, require, process, fetch, and WebSocket", async () => {
     const prevSecret = process.env.VIZZARD_TEST_SECRET;
     process.env.VIZZARD_TEST_SECRET = "TOP_SECRET_SHOULD_NOT_LEAK";
     try {
@@ -81,7 +81,7 @@ describe("Phase 10.1 & 10.2 — Zero-Network, Zero-Codegen tab_run VM Sandbox & 
       expect(typeof result).toBe("string");
       const text = result as string;
       expect(text).toContain("Console:\nsandbox check ok");
-      expect(text).toContain('"methodCount": 22');
+      expect(text).toContain('"methodCount": 23');
       expect(text).toContain('"pageFrozen": true');
       expect(text).toContain('"evalBlocked": true');
       expect(text).toContain('"fnBlocked": true');
@@ -91,7 +91,8 @@ describe("Phase 10.1 & 10.2 — Zero-Network, Zero-Codegen tab_run VM Sandbox & 
       expect(text).toContain('"fetchType": "undefined"');
       expect(text).toContain('"wsType": "undefined"');
       expect(text).not.toContain("TOP_SECRET_SHOULD_NOT_LEAK");
-      expect(BROWSER_RUN_PAGE_METHODS.length).toBe(22);
+      expect(BROWSER_RUN_PAGE_METHODS.length).toBe(23);
+      expect(BROWSER_RUN_PAGE_METHODS).toContain("scrollUntil");
     } finally {
       if (prevSecret === undefined) delete process.env.VIZZARD_TEST_SECRET;
       else process.env.VIZZARD_TEST_SECRET = prevSecret;

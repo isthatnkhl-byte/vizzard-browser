@@ -1,0 +1,24 @@
+Vizzard Browser
+Copyright 2026 Vizzard Contributors
+
+This product is licensed under the Apache License, Version 2.0.
+See LICENSE for the full license text.
+
+================================================================================
+Third-Party Notices
+================================================================================
+
+Nod
+Copyright 2026 n8n GmbH
+Licensed under the Apache License, Version 2.0.
+
+This product includes software and data developed at n8n GmbH
+(https://n8n.io/), including:
+  - Modified/adapted modules under electron/main/trust/{trustBasis,approvals,approvalTargets}.ts,
+    electron/main/vault/vaultCrypto.ts, electron/main/security/redaction.ts,
+    and electron/main/browser/devtoolsPrivate.ts
+    (see individual file headers and THIRD_PARTY_NOTICES.md for details).
+
+Note on excluded GPL-3.0-or-later components from Nod:
+  Vizzard does NOT include Spellophone, eSpeak NG, or Nod's
+  src/providers/local-speech/phonemizer-worker.ts.

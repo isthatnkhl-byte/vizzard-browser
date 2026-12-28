@@ -5,7 +5,12 @@ import path from "node:path";
 import type { WebContents } from "electron";
 import { isIncognitoWorkspace, type BrowserSettings } from "../../../shared/types";
 import type { AgentToolDefinition, McpIntegrationPort, TaskPort, ToolExecutionOutput } from "../ports";
+import type { ApprovalPort } from "../ports/approvals";
 import type { TrustGatePort } from "../ports/trust";
+import type { RichApprovalService } from "../trust/approvals";
+
+type ToolApprovalService = ApprovalPort &
+  Partial<Pick<RichApprovalService, "confirm" | "decline" | "executeConfirmed">>;
 import {
   getRootSessionId,
   isSubagentSessionId,
@@ -17,7 +22,7 @@ import {
   inspectTabForChallenge,
 } from "../browser/challengeDetector";
 import type { TabPoolManager, TabRuntime } from "../browser/tabManager";
-import { createTabPageDiffer } from "../browser/pageDiff";
+import { createTabPageDiffer, filterSnapshotLines } from "../browser/pageDiff";
 import {
   assertSafeUrlForLLM,
   redactSensitiveUrlParams,
@@ -35,6 +40,7 @@ import {
   type AddressResolver,
 } from "../network/ssrfGuard";
 import type { KeepOutStore } from "../security/keepOutStore";
+import { createErrorRedactor, redactSecretText } from "../security/redaction";
 import { buildReaderUrl } from "../documents/filePreview";
 import {
   generateDocxBuffer,
@@ -44,12 +50,14 @@ import {
 } from "../documents/officeFormats";
 import { getCurrentAdmissionGate } from "./admissions";
 import {
+  BROWSER_RUN_MAX_OUTPUT_CHARS,
   BROWSER_RUN_PAGE_METHODS,
   BrowserScriptWritesError,
   runBrowserScript,
   stepCommitsState,
   type BrowserRunAction,
 } from "./browserRun";
+import type { createContextOutput } from "./contextOutput";
 import {
   DownloadQuarantine,
   MAX_BROWSER_DOWNLOAD_BYTES,
@@ -208,21 +216,20 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_read",
     description:
-      "Read the Accessibility tree semantic elements with @eN refs (zero DOM mutation), exact live CSS viewport button/input/iframe/canvas coordinates (`<untrusted_element_locations>` with `center=(x,y) box=[x,y,w,h]`), focused element info, and visible text excerpt. AXTree-first: screenshots are skipped by default on normal DOM pages and auto-attached only when the AX tree is sparse (<5 controls) or a <canvas>/game <iframe> dominates the viewport. Pass `includeScreenshot: true` (or `tab_screenshot`) to force a 1:1 CSS-pixel screenshot, or `false` to always suppress it.",
+      "Read AXTree elements with @eN refs, trimmed CSS boxes, focused element, and visible text. AXTree-first (0 screenshots on normal DOM pages; pass includeScreenshot: true/false to override).",
     parameters: {
       type: "object",
       properties: {
         tabId: { type: "string" },
         selector: { type: "string" },
         includeScreenshot: { type: "boolean" },
-        includeLocations: {
-          type: "boolean",
-          description:
-            "Include full CSS-pixel bounding boxes for all visible @eN controls (default false: emits boxes only for canvas/iframe/scroll_region/unlabeled controls to save tokens).",
-        },
+        includeLocations: { type: "boolean", description: "Include CSS boxes for all visible @eN controls." },
         full: { type: "boolean" },
         diff: { type: "boolean" },
         offset: { type: "number" },
+        filter: { type: "string", description: "Substring or /regex/flags filter keeping enclosing headers." },
+        maxDepth: { type: "number" },
+        compact: { type: "boolean" },
       },
       required: ["tabId"],
     },
@@ -230,15 +237,14 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_screenshot",
     description:
-      "Capture a fresh 1:1 CSS-pixel viewport JPEG screenshot of any tab (origin 0,0 = top-left of webpage only, excluding browser sidebars/toolbars). Optionally pass `selector` or `rect` (`{x,y,width,height}`) to crop tightly around a game canvas/modal (use `fromCrop: true` in `tab_click`/`tab_type` to auto-map local crop pixels back to CSS viewport pixels), and/or `annotate: true` to draw numbered Set-of-Mark badges clickable via `tab_click({ mark })`.",
+      "Capture 1:1 CSS viewport JPEG of a tab. Optional selector/rect crop (use fromCrop: true when clicking) and annotate: true Set-of-Mark badges (click via mark).",
     parameters: {
       type: "object",
       properties: {
         tabId: { type: "string" },
-        selector: { type: "string", description: "Optional CSS selector whose visible box to crop." },
+        selector: { type: "string" },
         rect: {
           type: "object",
-          description: "Optional CSS viewport crop rectangle.",
           properties: {
             x: { type: "number" },
             y: { type: "number" },
@@ -247,7 +253,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
           },
           required: ["x", "y", "width", "height"],
         },
-        annotate: { type: "boolean", description: "When true, overlays numbered Set-of-Mark boxes clickable via tab_click({ mark })." },
+        annotate: { type: "boolean" },
       },
       required: ["tabId"],
     },
@@ -262,6 +268,9 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         tabId: { type: "string" },
         full: { type: "boolean" },
         includeScreenshot: { type: "boolean" },
+        filter: { type: "string" },
+        maxDepth: { type: "number" },
+        compact: { type: "boolean" },
       },
       required: ["tabId"],
     },
@@ -330,43 +339,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_click",
     description:
-      "Click by semantic ref (`@e12`, preferred — re-resolves live box right at click time), accessible role/name (supports substring fallback), visible text (`text`), CSS `selector`, or webpage-only 1:1 CSS viewport pixel coordinates `(x, y)` matching `<untrusted_element_locations>` / `tab_screenshot` `width x height` (never `0..1000` normalized and never outer browser chrome/sidebars). Uses human-like pointer motion and native trusted CDP input.",
-    parameters: {
-      type: "object",
-      properties: {
-        tabId: { type: "string" },
-        elementId: { type: "string" },
-        role: { type: "string", description: "Accessibility role, such as button, link, or clickable." },
-        name: { type: "string", description: "Accessible name or visible label from tab_read." },
-        text: { type: "string", description: "Visible text or aria-label substring to locate dynamically on screen." },
-        selector: { type: "string", description: "CSS selector target (pierces open shadow DOM)." },
-        index: { type: "integer", minimum: 0, description: "Zero-based match index when multiple controls match." },
-        expectedVersion: { type: "number" },
-        x: { type: "number", description: "Webpage-only CSS viewport X pixel (0..viewportWidth-1), matching tab_screenshot 1:1 (or crop-local X if fromCrop=true)." },
-        y: { type: "number", description: "Webpage-only CSS viewport Y pixel (0..viewportHeight-1), matching tab_screenshot 1:1 (or crop-local Y if fromCrop=true)." },
-        fromCrop: { type: "boolean", description: "Set true when (x, y) were read inside the latest cropped tab_screenshot so cropOffset is added automatically." },
-        mark: { type: "integer", minimum: 1, description: "Set-of-Mark badge number from the latest tab_screenshot({ annotate: true })." },
-        intent: { type: "string", description: "Optional stable intent label (e.g. 'submit checkout') cached in SQLite for fast 1-step self-healing reuse on repeat visits." },
-        offsetX: { type: "number" },
-        offsetY: { type: "number" },
-        button: { type: "string", enum: ["left", "right", "middle"] },
-        clickCount: { type: "integer", minimum: 1, maximum: 3 },
-        doubleClick: { type: "boolean" },
-        modifierKeys: { type: "array", items: { type: "string" } },
-        observe: {
-          anyOf: [
-            { type: "boolean" },
-            { type: "string", enum: ["auto", "diff"] },
-          ],
-          description: 'Defaults to "auto": waits briefly for settle and returns a compact page_diff when navigation or DOM mutation occurs (skips reads on no-op/canvas clicks). Pass true/"diff" to always return a diff, or false to skip.',
-        },
-      },
-      required: ["tabId"],
-    },
-  },
-  {
-    name: "tab_hover",
-    description: "Move pointer smoothly to a semantic ref (`@eN`, preferred), accessible role/name, visible text, CSS selector, or webpage-only 1:1 CSS viewport pixel coordinates `(x, y)`.",
+      "Click by @eN ref, role+name, text, CSS selector, or 1:1 CSS viewport (x,y) (or crop-local with fromCrop, or Set-of-Mark via mark).",
     parameters: {
       type: "object",
       properties: {
@@ -378,8 +351,44 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         selector: { type: "string" },
         index: { type: "integer", minimum: 0 },
         expectedVersion: { type: "number" },
-        x: { type: "number", description: "Webpage-only CSS viewport X pixel (0..viewportWidth-1)." },
-        y: { type: "number", description: "Webpage-only CSS viewport Y pixel (0..viewportHeight-1)." },
+        x: { type: "number" },
+        y: { type: "number" },
+        fromCrop: { type: "boolean" },
+        mark: { type: "integer", minimum: 1 },
+        intent: { type: "string", description: "Stable label cached in SQLite for self-healing reuse." },
+        offsetX: { type: "number" },
+        offsetY: { type: "number" },
+        button: { type: "string", enum: ["left", "right", "middle"] },
+        clickCount: { type: "integer", minimum: 1, maximum: 3 },
+        doubleClick: { type: "boolean" },
+        modifierKeys: { type: "array", items: { type: "string" } },
+        observe: {
+          anyOf: [
+            { type: "boolean" },
+            { type: "string", enum: ["auto", "diff"] },
+          ],
+          description: 'Default "auto": returns page_diff on nav/mutation.',
+        },
+      },
+      required: ["tabId"],
+    },
+  },
+  {
+    name: "tab_hover",
+    description: "Hover pointer over @eN ref, role+name, text, selector, or CSS viewport (x,y).",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        elementId: { type: "string" },
+        role: { type: "string" },
+        name: { type: "string" },
+        text: { type: "string" },
+        selector: { type: "string" },
+        index: { type: "integer", minimum: 0 },
+        expectedVersion: { type: "number" },
+        x: { type: "number" },
+        y: { type: "number" },
       },
       required: ["tabId"],
     },
@@ -427,23 +436,20 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         elementId: { type: "string" },
         role: { type: "string" },
         name: { type: "string" },
-        textTarget: { type: "string", description: "Visible placeholder/label text to locate the input dynamically." },
+        textTarget: { type: "string" },
         selector: { type: "string" },
         x: { type: "number" },
         y: { type: "number" },
-        fromCrop: { type: "boolean", description: "Set true when (x, y) were read inside the latest cropped tab_screenshot." },
-        intent: { type: "string", description: "Optional stable intent label cached in SQLite for fast 1-step self-healing reuse (never caches sensitive inputs)." },
+        fromCrop: { type: "boolean" },
+        intent: { type: "string", description: "Stable label cached for reuse (skips sensitive fields)." },
         index: { type: "integer", minimum: 0 },
         expectedVersion: { type: "number" },
         text: { type: "string" },
         replace: { type: "boolean" },
-        humanLike: {
-          type: "boolean",
-          description: "Set false for fast chunked Input.insertText on code editors or long text (password fields are verified and excluded from bulk chunking). CodeMirror/Monaco/Ace editors auto-switch to fast insertion when omitted. Batch `[tab_type, tab_click Submit]` in one turn.",
-        },
+        humanLike: { type: "boolean", description: "false = fast chunked insert on non-password fields." },
         delayMs: { type: "number" },
         submit: { type: "boolean" },
-        observe: { type: "boolean", description: "If true, return a compact page_diff after typing." },
+        observe: { type: "boolean" },
       },
       required: ["tabId", "text"],
     },
@@ -707,10 +713,15 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         name: { type: "string" },
         index: { type: "integer", minimum: 0 },
         selector: { type: "string" },
-        filePath: { type: "string" },
+        filePath: { type: "string", description: "Single regular non-symlink local file path (<= 50 MiB)." },
+        filePaths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional multiple regular non-symlink local file paths for <input type=\"file\" multiple>.",
+        },
         expectedVersion: { type: "number" },
       },
-      required: ["tabId", "filePath"],
+      required: ["tabId"],
     },
   },
   {
@@ -777,7 +788,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_request_payment",
     description:
-      "Trigger a protected HTTPS payment takeover. Payment document is cleared to blank on hand-back.",
+      "Trigger a protected HTTPS payment takeover in the live handoff canvas so the owner enters card, CVV, or OTP directly without sensitive values entering JS, RAM, traces, or SQLite.",
     parameters: {
       type: "object",
       properties: {
@@ -824,23 +835,26 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
           items: {
             type: "object",
             properties: {
-              id: { type: "string" },
-              label: { type: "string" },
-              kind: { type: "string" },
-              nextCheck: { type: "string" },
+              who: { type: "string" },
+              via: { type: "string" },
             },
+            required: ["who", "via"],
           },
         },
         nextCheck: { type: "string" },
         wakeCheck: {
           type: "object",
           properties: {
-            kind: { type: "string" },
-            url: { type: "string" },
+            kind: { type: "string", enum: ["url_change", "file_exists"] },
+            target: { type: "string" },
+            intervalMinutes: { type: "integer" },
+            baseline: { type: "string" },
+            etag: { type: "string" },
+            lastModified: { type: "string" },
             selector: { type: "string" },
-            text: { type: "string" },
-            timeoutMs: { type: "integer" },
+            failures: { type: "integer" },
           },
+          required: ["kind", "target"],
         },
         status: { type: "string", enum: ["done", "cancelled"] },
         result: { type: "string" },
@@ -1273,8 +1287,9 @@ const TOOL_ADMISSION_MODES: Record<string, ToolAdmissionMode> = {
   external_mcp_tools: "read",
   list_workflow_scripts: "read",
   load_tools: "read",
-  save_workflow_script: "read",
-  save_agent_skill: "read",
+  save_workflow_script: "mutate",
+  save_agent_skill: "mutate",
+  tab_screenshot: "read",
   tab_request_takeover: "pause",
   tab_request_sign_in: "pause",
   tab_request_payment: "pause",
@@ -1577,6 +1592,7 @@ export class ToolExecutor {
   private readonly getSettings: () => BrowserSettings;
   private readonly tasks?: TaskPort;
   private readonly trustGate?: TrustGatePort;
+  private readonly approvals?: ToolApprovalService;
   private readonly integrations?: McpIntegrationPort;
   private readonly keepOutStore?: KeepOutStore;
   private readonly isVpnActive?: () => boolean;
@@ -1595,8 +1611,10 @@ export class ToolExecutor {
   private readonly downloadQuarantine: DownloadQuarantine;
   private readonly fetchImpl?: typeof fetch;
   private readonly targetHmacKey: Buffer;
+  private getSecrets?: () => Iterable<string>;
   private workflowScripts: WorkflowScriptsStore;
   private actionCache: ActionLocatorCacheStore;
+  private contextOutput?: ReturnType<typeof createContextOutput>;
   private runSubagentsHandler?: (req: {
     sessionId: string;
     turnId?: string;
@@ -1645,34 +1663,40 @@ export class ToolExecutor {
       !this.userRequests?.hasPendingForTab?.(tab.id);
 
     if ((challenge.blocking || tracking.exceededLimit) && canPause) {
-      if (
-        challenge.recommendedPurpose === "sign-in" &&
-        typeof this.userRequests?.requestPage === "function" &&
-        tab.currentUrl.startsWith("https://")
-      ) {
-        const outcome = await this.userRequests.requestPage({
-          tab,
-          sessionId,
-          toolCallId,
-          purpose: "sign-in",
-          reason: challenge.reason,
-          challenge,
-          signal,
-        });
-        if (outcome.status === "returned") {
-          this.challengeTracker.clearOrigin(sessionId, tab.currentUrl);
-          this.pageDiffer.reset(tab.id);
-          tab.agentDOM.resetDiffState?.();
+      if (challenge.recommendedPurpose === "sign-in") {
+        if (
+          typeof this.userRequests?.requestPage === "function" &&
+          tab.currentUrl.startsWith("https://")
+        ) {
+          const outcome = await this.userRequests.requestPage({
+            tab,
+            sessionId,
+            toolCallId,
+            purpose: "sign-in",
+            reason: challenge.reason,
+            challenge,
+            signal,
+          });
+          if (outcome.status === "returned") {
+            this.challengeTracker.clearOrigin(sessionId, tab.currentUrl);
+            this.pageDiffer.reset(tab.id);
+            tab.agentDOM.resetDiffState?.();
+            return {
+              paused: true,
+              resolvedByHuman: true,
+              notice: `Challenge (${challenge.kind}) completed via owner sign-in handoff.`,
+            };
+          }
           return {
             paused: true,
-            resolvedByHuman: true,
-            notice: `Challenge (${challenge.kind}) completed via owner sign-in handoff.`,
+            resolvedByHuman: false,
+            notice: `Challenge (${challenge.kind}) paused and ended (${outcome.status}).`,
           };
         }
         return {
           paused: true,
           resolvedByHuman: false,
-          notice: `Challenge (${challenge.kind}) paused and ended (${outcome.status}).`,
+          notice: `Challenge (${challenge.kind}) requires manual sign-in on an HTTPS page; automated sign-in handoff was blocked on this URL.`,
         };
       }
 
@@ -1831,6 +1855,26 @@ export class ToolExecutor {
     const before = await inspectLiveTarget();
     let approved = false;
     let pauseOutput: unknown;
+    let pendingApprovalId: string | undefined;
+    const proposeAuditApproval = async () => {
+      if (!this.approvals) return;
+      try {
+        const rec = await this.approvals.propose({
+          turnId: turnContext?.turnId ?? "",
+          action: step.action === "evaluate" ? "tab_evaluate" : `tab_${step.action}`,
+          argsJson: JSON.stringify({
+            url: before.safeUrl,
+            action: step.action,
+            ...(step.selector ? { selector: step.selector } : {}),
+            ...(step.key ? { key: step.key } : {}),
+          }),
+          targetDigest: before.digest,
+        });
+        pendingApprovalId = rec.id;
+      } catch {
+        // Non-fatal: an existing pending approval or missing turn row must not block live prompting
+      }
+    };
     if (this.confirmCommitStep) {
       const verdict = await this.confirmCommitStep({
         tab,
@@ -1866,10 +1910,12 @@ export class ToolExecutor {
       if (trustDecision.run && permissionMode !== "ask_before_action") {
         approved = true;
       } else {
+        const promptReason = `Confirm browser action "${step.action}" on ${before.origin || before.safeUrl}${trustDecision.reason ? ` (${trustDecision.reason})` : ""}.`;
+        await proposeAuditApproval();
         const qRes = await this.userRequests.requestQuestion({
           sessionId,
           toolCallId: turnContext.toolCallId,
-          reason: `Confirm browser action "${step.action}" on ${before.origin || before.safeUrl}${trustDecision.reason ? ` (${trustDecision.reason})` : ""}.`,
+          reason: promptReason,
           questions: [
             {
               id: "trust_confirm",
@@ -1883,10 +1929,12 @@ export class ToolExecutor {
         approved = qRes.status === "answered" && qRes.reply === "Allow action";
       }
     } else if (permissionMode === "ask_before_action") {
+      const promptReason = `Ask before action: confirm "${step.action}" on ${before.origin || before.safeUrl}.`;
+      await proposeAuditApproval();
       const qRes = await this.userRequests.requestQuestion({
         sessionId,
         toolCallId: turnContext?.toolCallId,
-        reason: `Ask before action: confirm "${step.action}" on ${before.origin || before.safeUrl}.`,
+        reason: promptReason,
         questions: [
           {
             id: "trust_confirm",
@@ -1900,26 +1948,55 @@ export class ToolExecutor {
       approved = qRes.status === "answered" && qRes.reply === "Allow action";
     }
     if (!approved) {
+      if (pendingApprovalId && this.approvals?.decline) {
+        await this.approvals.decline(pendingApprovalId, "owner_declined").catch(() => {});
+      }
       return {
         approved: false,
         output: pauseOutput ?? `Action "${step.action}" requires owner confirmation.`,
       };
     }
 
-    // Anti-TOCTOU post-confirmation re-check whenever initial DOM identity resolved
-    if (before.inspected !== null && before.inspected.identity !== null) {
-      const after = await inspectLiveTarget();
-      if (
-        after.origin !== before.origin ||
-        after.safeUrl !== before.safeUrl ||
-        after.inspected?.identity === null ||
-        after.digest !== before.digest
-      ) {
-        throw new BrowserTargetChangedError(
-          "Target control, form submission destination, or page URL changed during confirmation.",
-        );
+    const assertTargetUnchanged = async () => {
+      if (before.inspected !== null && before.inspected.identity !== null) {
+        const after = await inspectLiveTarget();
+        if (
+          after.origin !== before.origin ||
+          after.safeUrl !== before.safeUrl ||
+          after.inspected?.identity === null ||
+          after.digest !== before.digest
+        ) {
+          throw new BrowserTargetChangedError(
+            "Target control, form submission destination, or page URL changed during confirmation.",
+          );
+        }
+      }
+    };
+
+    // Anti-TOCTOU post-confirmation re-check (bound to atomic SQLite approval row when proposed)
+    if (pendingApprovalId && this.approvals?.confirm && this.approvals?.executeConfirmed) {
+      const confirmed = await this.approvals
+        .confirm(pendingApprovalId, { executionTurnId: turnContext?.turnId })
+        .catch(() => false);
+      if (confirmed) {
+        const outcome = await this.approvals.executeConfirmed(pendingApprovalId, {
+          signal: turnContext?.signal,
+          preflight: assertTargetUnchanged,
+          executor: async () => ({ approved: true }),
+        });
+        if (outcome.status !== "completed") {
+          if (outcome.error?.includes("browser_target_changed") || outcome.error?.includes("changed during confirmation")) {
+            throw new BrowserTargetChangedError(outcome.error);
+          }
+          return {
+            approved: false,
+            output: outcome.error || `Approval could not be finalized (${outcome.status}).`,
+          };
+        }
+        return { approved: true };
       }
     }
+    await assertTargetUnchanged();
 
     return { approved: true };
   }
@@ -1966,6 +2043,7 @@ export class ToolExecutor {
     getSettings: () => BrowserSettings;
     tasks?: TaskPort;
     trustGate?: TrustGatePort;
+    approvals?: ToolApprovalService;
     integrations?: McpIntegrationPort;
     keepOutStore?: KeepOutStore;
     isVpnActive?: () => boolean;
@@ -1982,6 +2060,7 @@ export class ToolExecutor {
     downloadsDir?: string;
     fetchFn?: typeof fetch;
     targetHmacKey?: Buffer;
+    getSecrets?: () => Iterable<string>;
     confirmCommitStep?: (
       req: CommitStepVerificationRequest,
     ) => Promise<{ approved: boolean; pauseOutput?: unknown }>;
@@ -1992,6 +2071,7 @@ export class ToolExecutor {
     this.getSettings = opts.getSettings;
     this.tasks = opts.tasks;
     this.trustGate = opts.trustGate;
+    this.approvals = opts.approvals;
     this.integrations = opts.integrations;
     this.keepOutStore = opts.keepOutStore;
     this.isVpnActive = opts.isVpnActive;
@@ -2003,6 +2083,7 @@ export class ToolExecutor {
       new DownloadQuarantine(opts.downloadsDir ?? path.join(os.tmpdir(), "vizzard-downloads"));
     this.fetchImpl = opts.fetchFn;
     this.targetHmacKey = opts.targetHmacKey ?? crypto.randomBytes(32);
+    this.getSecrets = opts.getSecrets;
     this.workflowScripts = new WorkflowScriptsStore();
     this.actionCache = new ActionLocatorCacheStore();
   }
@@ -2010,11 +2091,43 @@ export class ToolExecutor {
   configureRuntimeAdapters(opts: {
     workflowScripts?: WorkflowScriptsStore;
     actionCache?: ActionLocatorCacheStore;
+    contextOutput?: ReturnType<typeof createContextOutput>;
     runSubagents?: ToolExecutor["runSubagentsHandler"];
+    getSecrets?: () => Iterable<string>;
   }): void {
     if (opts.workflowScripts) this.workflowScripts = opts.workflowScripts;
     if (opts.actionCache) this.actionCache = opts.actionCache;
+    if (opts.contextOutput) this.contextOutput = opts.contextOutput;
     if (opts.runSubagents) this.runSubagentsHandler = opts.runSubagents;
+    if (opts.getSecrets) this.getSecrets = opts.getSecrets;
+  }
+
+  private collectLiveSecrets(): string[] {
+    if (!this.getSecrets) return [];
+    try {
+      const out: string[] = [];
+      for (const value of this.getSecrets()) {
+        if (typeof value === "string" && value.length >= 4) out.push(value);
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private sanitizeResult(result: ToolExecutionOutput): ToolExecutionOutput {
+    if (!result.output) return result;
+    const secrets = this.collectLiveSecrets();
+    const cleanOutput = result.isError
+      ? createErrorRedactor(secrets)(result.output)
+      : redactSecretText(result.output, secrets, {
+          includeAssignments: false,
+          includeQueryParams: true,
+          includeCards: true,
+          minimumSecretLength: 4,
+        });
+    if (cleanOutput === result.output) return result;
+    return { ...result, output: cleanOutput };
   }
 
   clearCache(): void {
@@ -2043,7 +2156,7 @@ export class ToolExecutor {
     const cached = this.resultCache.get(opts.toolCallId);
     if (cached) return cached;
 
-    const result = await this.executeInner(opts);
+    const result = this.sanitizeResult(await this.executeInner(opts));
     if (!opts.signal?.aborted) {
       this.resultCache.set(opts.toolCallId, result);
       while (this.resultCache.size > MAX_TOOL_RESULT_CACHE_ENTRIES) {
@@ -2055,6 +2168,24 @@ export class ToolExecutor {
     return result;
   }
 
+  private formatNavErrorBanner(tab: TabRuntime): string {
+    const navErr = tab.getNavError?.() ?? tab.getSnapshot?.().errorInfo ?? null;
+    const httpStatus = tab.getLastHttpStatus?.() ?? null;
+    const parts: string[] = [];
+    if (navErr) {
+      const code = navErr.errorCode || "NAV_ERROR";
+      parts.push(`Navigation error (${code}): ${navErr.title} — ${navErr.description} (${redactSensitiveUrlParams(navErr.failedUrl || tab.currentUrl)})`);
+    }
+    if (typeof httpStatus === "number" && httpStatus >= 400) {
+      parts.push(
+        httpStatus === 401
+          ? "HTTP 401 Unauthorized (authentication required)."
+          : `HTTP ${httpStatus} error response.`,
+      );
+    }
+    return parts.join("\n");
+  }
+
   private async resolveControllableTab(
     tabId: string | undefined,
     sessionId: string,
@@ -2062,7 +2193,7 @@ export class ToolExecutor {
   ): Promise<{ ok: true; tab: TabRuntime } | { ok: false; error: string }> {
     if (!tabId) return { ok: false, error: "tabId is required." };
     const tab = this.tabPool.getTab(tabId);
-    if (!tab) return { ok: false, error: `Tab "${tabId}" not found.` };
+    if (!tab) return { ok: false, error: `tab_gone: Tab "${tabId}" not found or closed.` };
     if (pageIsProtected(tab.pageControl)) {
       this.pageDiffer.reset(tabId);
       tab.agentDOM.resetDiffState?.();
@@ -2268,7 +2399,16 @@ export class ToolExecutor {
       }
 
       if (name === "tab_list") {
+        const activeWsId =
+          typeof (this.tabPool as unknown as { getActiveWorkspace?: () => string }).getActiveWorkspace === "function"
+            ? (this.tabPool as unknown as { getActiveWorkspace: () => string }).getActiveWorkspace()
+            : undefined;
+        const activeIsIncognito = activeWsId ? isIncognitoWorkspace(activeWsId) : false;
         const tabs = this.tabPool.listTabs().filter((t) => {
+          if (t.workspaceId) {
+            if (!activeIsIncognito && isIncognitoWorkspace(t.workspaceId)) return false;
+            if (activeWsId && t.workspaceId !== activeWsId) return false;
+          }
           const snap = t.getSnapshot();
           return !this.keepOutStore?.isBlocked(snap.url) && !this.keepOutStore?.isBlocked(t.currentUrl);
         });
@@ -2344,7 +2484,9 @@ export class ToolExecutor {
             const locationsText = formatElementLocations(read.elements, read.viewport, {
           includeAll: input.includeLocations === true,
         });
+            const navBanner = this.formatNavErrorBanner(tab);
             observeSection = [
+              ...(navBanner ? [navBanner] : []),
               `Title: ${read.title}`,
               `Viewport: ${read.viewport.width}x${read.viewport.height}`,
               `Interactive elements (${read.elements.length}):`,
@@ -2354,8 +2496,9 @@ export class ToolExecutor {
             ].join("\n\n");
             void safeUrl;
           }
+          const openNavBanner = !observeSection ? this.formatNavErrorBanner(tab) : "";
           return {
-            output: `Opened tab ${tab.id} at ${redactSensitiveUrlParams(tab.currentUrl)}${rate.notice ? `\nNotice: ${rate.notice}` : ""}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}${observeSection ? `\n\n${observeSection}` : ""}`,
+            output: `${openNavBanner ? `${openNavBanner}\n` : ""}Opened tab ${tab.id} at ${redactSensitiveUrlParams(tab.currentUrl)}${rate.notice ? `\nNotice: ${rate.notice}` : ""}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}${observeSection ? `\n\n${observeSection}` : ""}`,
           };
         } finally {
           rate.release?.();
@@ -2367,14 +2510,14 @@ export class ToolExecutor {
         const ok = this.tabPool.focusTab(tabId);
         return ok
           ? { output: `Focused tab ${tabId}` }
-          : { output: `Tab ${tabId} not found`, isError: true };
+          : { output: `tab_gone: Tab ${tabId} not found or closed`, isError: true };
       }
 
       if (name === "tab_close") {
         const tabId = String(input.tabId || "");
         const existing = this.tabPool.getTab(tabId);
         if (!existing) {
-          return { output: `Tab ${tabId} not found`, isError: true };
+          return { output: `tab_gone: Tab ${tabId} not found or closed`, isError: true };
         }
         if (isSubagentSessionId(sessionId)) {
           if (pageIsProtected(existing.pageControl)) {
@@ -2444,7 +2587,9 @@ export class ToolExecutor {
             const locationsText = formatElementLocations(read.elements, read.viewport, {
           includeAll: input.includeLocations === true,
         });
+            const navBanner = this.formatNavErrorBanner(resolved.tab);
             observeSection = [
+              ...(navBanner ? [navBanner] : []),
               `Title: ${read.title}`,
               `Viewport: ${read.viewport.width}x${read.viewport.height}`,
               `Interactive elements (${read.elements.length}):`,
@@ -2453,8 +2598,9 @@ export class ToolExecutor {
               ...(read.textSnippet ? [wrapUntrusted("page_text", read.textSnippet)] : []),
             ].join("\n\n");
           }
+          const navFallbackBanner = !observeSection ? this.formatNavErrorBanner(resolved.tab) : "";
           return {
-            output: `Navigated ${resolved.tab.id} to ${redactSensitiveUrlParams(resolved.tab.currentUrl)}${rate.notice ? `\nNotice: ${rate.notice}` : ""}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}${observeSection ? `\n\n${observeSection}` : ""}`,
+            output: `${navFallbackBanner ? `${navFallbackBanner}\n` : ""}Navigated ${resolved.tab.id} to ${redactSensitiveUrlParams(resolved.tab.currentUrl)}${rate.notice ? `\nNotice: ${rate.notice}` : ""}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}${observeSection ? `\n\n${observeSection}` : ""}`,
           };
         } finally {
           rate.release?.();
@@ -2485,26 +2631,67 @@ export class ToolExecutor {
               : name === "tab_diff"
                 ? false
                 : "auto";
+        const navErrorBanner = this.formatNavErrorBanner(resolved.tab);
+        const filterStr = typeof input.filter === "string" && input.filter.trim() ? input.filter.trim() : undefined;
+        const maxDepth = typeof input.maxDepth === "number" && Number.isFinite(input.maxDepth) ? input.maxDepth : undefined;
+        const compact = input.compact === true ? true : undefined;
+        const selectorStr =
+          typeof input.selector === "string" && input.selector.trim()
+            ? input.selector.trim()
+            : undefined;
         const read = await resolved.tab.agentDOM.readPage(
           shotMode,
           signal,
           {
             full: input.full !== false,
             offset: typeof input.offset === "number" ? input.offset : 0,
-            ...(typeof input.selector === "string" && input.selector.trim()
-              ? { selector: input.selector.trim() }
-              : {}),
+            ...(selectorStr ? { selector: selectorStr } : {}),
+            ...(!wantsDiff && filterStr ? { filter: filterStr } : {}),
+            ...(!wantsDiff && maxDepth !== undefined ? { maxDepth } : {}),
+            ...(!wantsDiff && compact ? { compact } : {}),
           },
         );
-        const { diffOut, safeUrl, snapshotText } = this.syncAndFormatTabDiff(
-          resolved.tab,
-          read,
-          !wantsDiff,
+        const isFilteredRead = Boolean(
+          selectorStr || filterStr || maxDepth !== undefined || compact,
         );
+        const rawSnapshotText = read.formattedSnapshot ?? read.summaryLines.join("\n");
+        const { diffOut, safeUrl, snapshotText } =
+          (isFilteredRead && !wantsDiff) || (selectorStr && wantsDiff)
+            ? {
+                safeUrl: redactSensitiveUrlParams(read.url),
+                snapshotText: rawSnapshotText,
+                diffOut: {
+                  kind: "full" as const,
+                  text: `URL: ${redactSensitiveUrlParams(read.url)}\nTitle: ${read.title}\nInteractive elements (${read.elements.length}):\n${rawSnapshotText || "(none)"}\nVisible page text excerpt:\n${read.textSnippet}`,
+                  bytesSaved: 0,
+                },
+              }
+            : this.syncAndFormatTabDiff(resolved.tab, read, !wantsDiff);
 
         if (wantsDiff) {
+          if (diffOut.kind === "unchanged" && !navErrorBanner) {
+            let safeOriginPath = safeUrl;
+            try {
+              const u = new URL(safeUrl);
+              safeOriginPath = `${u.origin}${u.pathname}`;
+            } catch {
+              safeOriginPath = safeUrl.replace(/[\r\n<>]/g, "").slice(0, 120);
+            }
+            return {
+              output: `URL: ${safeOriginPath}\n(page unchanged)`,
+              screenshotBase64: read.screenshotBase64,
+            };
+          }
+          const diffLines =
+            filterStr || maxDepth !== undefined || compact
+              ? filterSnapshotLines(diffOut.text.split("\n"), {
+                  filter: filterStr,
+                  maxDepth,
+                  compact,
+                }).join("\n")
+              : diffOut.text;
           return {
-            output: wrapUntrusted("page_diff", diffOut.text),
+            output: `${navErrorBanner ? `${navErrorBanner}\n\n` : ""}${wrapUntrusted("page_diff", diffLines)}`,
             screenshotBase64: read.screenshotBase64,
           };
         }
@@ -2531,6 +2718,7 @@ export class ToolExecutor {
           : [];
 
         const body = [
+          ...(navErrorBanner ? [navErrorBanner] : []),
           `URL: ${safeUrl}`,
           `Title: ${read.title}`,
           `Viewport: ${read.viewport.width}x${read.viewport.height} (CSS px; 0,0 = webpage top-left excluding browser sidebars/toolbars; screenshot matches 1:1)`,
@@ -2863,6 +3051,9 @@ export class ToolExecutor {
         const expectedVersion =
           typeof input.expectedVersion === "number" ? input.expectedVersion : undefined;
         const urlBeforeClick = resolved.tab.currentUrl;
+        const tabIdsBefore = new Set(
+          (typeof this.tabPool.listTabs === "function" ? this.tabPool.listTabs() : []).map((t) => t.id),
+        );
         let clickRes: { success: boolean; message: string };
         try {
           clickRes = target.elementId
@@ -2944,6 +3135,18 @@ export class ToolExecutor {
                 signal,
               )
             : "";
+        const spawnedNotes = clickRes.success && typeof this.tabPool.listTabs === "function"
+          ? this.tabPool
+              .listTabs()
+              .filter(
+                (t) =>
+                  !tabIdsBefore.has(t.id) &&
+                  t.workspaceId === resolved.tab.workspaceId &&
+                  !this.keepOutStore?.isBlocked(t.currentUrl),
+              )
+              .map((t) => `Opened new tab ${t.id}: ${redactSensitiveUrlParams(t.currentUrl)}`)
+          : [];
+        const spawnedSuffix = spawnedNotes.length ? `\n${spawnedNotes.join("\n")}` : "";
         const dialogOpened = clickRes.message.includes("[Dialog opened:");
         if (clickRes.success && !dialogOpened && !resolved.tab.isInternalPage()) {
           const challengeHook = await this.evaluateChallengeHook(
@@ -2979,15 +3182,15 @@ export class ToolExecutor {
               const read = await resolved.tab.agentDOM.readPage(false, signal, { full: false });
               const { diffOut } = this.syncAndFormatTabDiff(resolved.tab, read, false);
               return {
-                output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}\n\n${wrapUntrusted("page_diff", diffOut.text)}`,
+                output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${spawnedSuffix}${challengeHook.notice ? `\n${challengeHook.notice}` : ""}\n\n${wrapUntrusted("page_diff", diffOut.text)}`,
               };
             }
           }
-          if (challengeHook.notice) {
-            return { output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${challengeHook.notice}` };
+          if (challengeHook.notice || spawnedSuffix) {
+            return { output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${spawnedSuffix}${challengeHook.notice ?? ""}` };
           }
         }
-        return { output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}`, isError: !clickRes.success };
+        return { output: `${clickRes.message}${markBadgeNote}${cacheNote}${coordNote}${spawnedSuffix}`, isError: !clickRes.success };
       }
 
       if (name === "tab_hover") {
@@ -3219,13 +3422,16 @@ export class ToolExecutor {
             target.elementId
               ? resolved.tab.agentDOM.getRef?.(target.elementId)
               : undefined;
+          const typedSensitive = Boolean(
+            targetEntry?.isSensitive || (res as { isSensitive?: boolean }).isSensitive,
+          );
           this.recordTypedInput(
             resolved.tab,
             input.replace ? "fill" : "type",
             text,
-            targetEntry?.isSensitive,
+            typedSensitive,
           );
-          if (canUseCache && !targetEntry?.isSensitive) {
+          if (canUseCache && !typedSensitive) {
             if (usedCached && cachedEntry) {
               this.actionCache.recordOutcome(cachedEntry.id, true);
               cacheNote = " [Action cache hit]";
@@ -3697,12 +3903,54 @@ export class ToolExecutor {
                 return { output: clicked.message, isError: true };
               }
               const dlItem = await itemPromise;
+              const assertDownloadUrlAllowed = (raw: string) => {
+                const trimmed = raw.trim();
+                if (!trimmed || trimmed.startsWith("data:")) return;
+                const checkUrl = trimmed.startsWith("blob:")
+                  ? trimmed.slice("blob:".length)
+                  : trimmed;
+                const check = assertSafeUrlForLLM(checkUrl);
+                if (!check.ok) {
+                  throw new Error(check.reason || "Blocked unsafe download URL.");
+                }
+                if (isLiteralPrivateOrLocalUrl(checkUrl)) {
+                  throw new Error("Private or internal network download destinations are blocked.");
+                }
+                this.keepOutStore?.assertAllowed(checkUrl);
+              };
+              const initialItemUrl = (dlItem.getURL?.() || "").trim();
+              if (initialItemUrl && !initialItemUrl.startsWith("data:")) {
+                const checkUrl = initialItemUrl.startsWith("blob:")
+                  ? initialItemUrl.slice("blob:".length)
+                  : initialItemUrl;
+                try {
+                  assertDownloadUrlAllowed(initialItemUrl);
+                  const guard = await assertPublicAgentUrl(checkUrl, {
+                    vpnActive: this.isVpnActive?.(),
+                    resolver: this.dnsResolver,
+                    isKeepOutBlocked: (u) => {
+                      const m = this.keepOutStore?.matchUrl(u);
+                      return m ? { blocked: true, pattern: m.pattern } : { blocked: false };
+                    },
+                  });
+                  if (!guard.ok) {
+                    throw new Error(guard.reason || "Blocked unsafe download URL.");
+                  }
+                } catch (err) {
+                  dlItem.cancel?.();
+                  throw err;
+                }
+              }
               const quarantined = await waitForElectronDownloadItem(
                 dlItem,
                 this.downloadQuarantine,
                 signal,
                 30_000,
                 wantedName,
+                {
+                  redactUrl: redactSensitiveUrlParams,
+                  assertAllowedUrl: assertDownloadUrlAllowed,
+                },
               );
               return { output: JSON.stringify(quarantined) };
             } catch (err) {
@@ -3907,17 +4155,58 @@ export class ToolExecutor {
           return { output: "Choose an accessibility target or CSS selector, not both.", isError: true };
         }
         const target = accessibleTarget || selector;
-        const rawPath = typeof input.filePath === "string" ? input.filePath : "";
-        if (!target || !rawPath || rawPath.includes("\0")) {
-          return { output: "Provide a valid file input ref, accessible role/name, CSS selector, and filePath.", isError: true };
+        const rawPaths: string[] = Array.isArray(input.filePaths)
+          ? input.filePaths.map((p) => String(p ?? ""))
+          : typeof input.filePath === "string" && input.filePath.length > 0
+            ? [input.filePath]
+            : [];
+        if (!target || rawPaths.length === 0 || rawPaths.some((p) => !p || p.includes("\0"))) {
+          return { output: "Provide a valid file input ref, accessible role/name, CSS selector, and filePath/filePaths.", isError: true };
         }
-        const resolvedPath = path.resolve(rawPath);
-        const st = await fsp.lstat(resolvedPath).catch(() => null);
-        if (!st || st.isSymbolicLink() || !st.isFile() || st.size < 1 || st.size > MAX_BROWSER_DOWNLOAD_BYTES) {
-          return {
-            output: "Upload file must be an existing regular non-symlink file between 1 byte and 50 MiB.",
-            isError: true,
-          };
+        const localKeepOutHints = this.keepOutStore?.listScopeHints?.("local") ?? [];
+        const resolvedPaths: string[] = [];
+        for (const rawPath of rawPaths) {
+          const resolvedPath = path.resolve(rawPath);
+          const st = await fsp.lstat(resolvedPath).catch(() => null);
+          if (!st) {
+            return { output: `file_not_found: Upload file does not exist (${path.basename(resolvedPath)}).`, isError: true };
+          }
+          if (st.isSymbolicLink()) {
+            return { output: `symlink_blocked: Upload path must not be a symlink (${path.basename(resolvedPath)}).`, isError: true };
+          }
+          const canonicalPath = await fsp.realpath(resolvedPath).catch(() => null);
+          if (!canonicalPath) {
+            return { output: `file_not_found: Could not resolve canonical upload path (${path.basename(resolvedPath)}).`, isError: true };
+          }
+          // Walk ancestors via lstat so Windows 8.3 short paths (e.g. KRISHN~1) are not misclassified
+          // as symlinks while any symlink or junction directory/file along the path is blocked.
+          let ancestorDir = path.dirname(resolvedPath);
+          while (true) {
+            const ancestorStat = await fsp.lstat(ancestorDir).catch(() => null);
+            if (ancestorStat?.isSymbolicLink()) {
+              return { output: `symlink_blocked: Upload path traverses a symlink ancestor (${path.basename(resolvedPath)}).`, isError: true };
+            }
+            const parentDir = path.dirname(ancestorDir);
+            if (parentDir === ancestorDir) break;
+            ancestorDir = parentDir;
+          }
+          const normCanonical = process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath;
+          const normHintPath = normCanonical.replace(/\\/g, "/");
+          if (
+            localKeepOutHints.some((hint) => {
+              const pat = hint.entry.trim().toLowerCase().replace(/\\/g, "/");
+              return pat.length > 0 && normHintPath.includes(pat);
+            })
+          ) {
+            return { output: `keep_out_blocked: Upload path is protected by a local Keep-Out rule (${path.basename(resolvedPath)}).`, isError: true };
+          }
+          if (!st.isFile() || st.size < 1) {
+            return { output: `file_not_found: Upload path must be a non-empty regular file (${path.basename(resolvedPath)}).`, isError: true };
+          }
+          if (st.size > MAX_BROWSER_DOWNLOAD_BYTES) {
+            return { output: `file_too_large: Upload file exceeds 50 MiB limit (${path.basename(resolvedPath)}).`, isError: true };
+          }
+          resolvedPaths.push(resolvedPath);
         }
         const commit = await this.verifyCommit(
           resolved.tab,
@@ -3929,7 +4218,7 @@ export class ToolExecutor {
         if (!commit.approved) {
           return { output: String(commit.output), isError: true };
         }
-        const res = await resolved.tab.agentDOM.uploadFile(target, [resolvedPath], {
+        const res = await resolved.tab.agentDOM.uploadFile(target, resolvedPaths, {
           expectedVersion:
             typeof input.expectedVersion === "number" ? input.expectedVersion : undefined,
           signal,
@@ -4033,21 +4322,25 @@ export class ToolExecutor {
           return { url: safeUrl, text: diffOut.text };
         };
 
-        const runOutcome = await runBrowserScript(code, {
-          signal: signal ?? new AbortController().signal,
-          isSealed: () => pageIsProtected(activeTab.pageControl),
-          format: (page, full) =>
-            this.pageDiffer.format(activeTab.id, page.url, page.text, {
-              full,
-            }),
-          screenshot: async (stepSignal) => {
-            if (pageIsProtected(activeTab.pageControl)) {
-              throw new Error("Tab was taken over by the user; screenshot blocked.");
-            }
-            this.keepOutStore?.assertAllowed(activeTab.currentUrl);
-            const shot = await activeTab.agentDOM.captureScreenshotWithHiddenFallback(stepSignal);
-            return shot ? Buffer.from(shot.base64, "base64") : undefined;
-          },
+        const runOutcome = await runBrowserScript(
+          code,
+          {
+            signal: signal ?? new AbortController().signal,
+            isSealed: () => pageIsProtected(activeTab.pageControl),
+            format: (page, full) =>
+              page.text.startsWith("URL: ")
+                ? page.text
+                : this.pageDiffer.format(activeTab.id, page.url, page.text, {
+                    full,
+                  }),
+            screenshot: async (stepSignal) => {
+              if (pageIsProtected(activeTab.pageControl)) {
+                throw new Error("Tab was taken over by the user; screenshot blocked.");
+              }
+              this.keepOutStore?.assertAllowed(activeTab.currentUrl);
+              const shot = await activeTab.agentDOM.captureScreenshotWithHiddenFallback(stepSignal);
+              return shot ? Buffer.from(shot.base64, "base64") : undefined;
+            },
           act: async (step, started, optsAct) => {
             const stepSig = optsAct?.signal ?? signal;
             if (step.action === "evaluate") {
@@ -4402,14 +4695,34 @@ export class ToolExecutor {
                 throw new Error(`Unsupported step action: ${step.action}`);
             }
           },
-        });
+          },
+          { maxOutputChars: 2_000_000 },
+        );
 
         if (typeof runOutcome === "string") {
           const emptyQueryHint =
             /Result:\s*\[\s*\]\s*$/.test(runOutcome) && /querySelectorAll\s*\(/.test(code)
               ? "\nHint: querySelectorAll returned 0 matches. Try querying broader tags (e.g. 'a[href]', 'button') and filtering by text/substring instead of guessing exact URL paths."
               : "";
-          return { output: `${runOutcome}${emptyQueryHint}` };
+          const fullText = `${runOutcome}${emptyQueryHint}`;
+          if (fullText.length > BROWSER_RUN_MAX_OUTPUT_CHARS) {
+            if (this.contextOutput) {
+              const spilled = await this.contextOutput
+                .spillIfOversized({
+                  toolName: "tab_run",
+                  text: fullText,
+                  maxBytes: BROWSER_RUN_MAX_OUTPUT_CHARS,
+                  previewCharacters: 1_000,
+                  signal,
+                })
+                .catch(() => null);
+              if (spilled?.spilled) {
+                return { output: spilled.text };
+              }
+            }
+            return { output: `${fullText.slice(0, BROWSER_RUN_MAX_OUTPUT_CHARS)}\n... (truncated)` };
+          }
+          return { output: fullText };
         }
         if ("paused" in runOutcome) {
           return {

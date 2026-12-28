@@ -901,6 +901,39 @@ export async function* streamAnthropicTurn(opts: {
     messages?: Array<{ content?: unknown } & Record<string, unknown>>;
     [k: string]: unknown;
   };
+  // Ensure Layer 2 (ownerContextText) stays cached if stableCache did not match an owner message.
+  if (
+    opts.stableCache &&
+    opts.ownerContextText &&
+    Array.isArray(stagedBody.system) &&
+    stagedBody.system.length >= 2 &&
+    !stagedBody.system[1]?.cache_control
+  ) {
+    const ownerInMessages =
+      Boolean(opts.stableCache.owner) &&
+      Array.isArray(stagedBody.messages) &&
+      stagedBody.messages.some(
+        (m) =>
+          Array.isArray(m.content) &&
+          m.content.some(
+            (part) =>
+              part &&
+              typeof part === "object" &&
+              (part as Record<string, unknown>).type === "text" &&
+              (part as Record<string, unknown>).text === opts.stableCache!.owner &&
+              Boolean((part as Record<string, unknown>).cache_control),
+          ),
+      );
+    if (!ownerInMessages) {
+      stagedBody.system[1] = {
+        ...stagedBody.system[1],
+        cache_control: {
+          type: "ephemeral",
+          ...(retention === "long" ? { ttl: "1h" } : {}),
+        },
+      };
+    }
+  }
   if (Array.isArray(stagedBody.tools) && stagedBody.tools.length > 0) {
     stagedBody.tools = attachAnthropicToolsCacheControl(stagedBody.tools, retention);
   }
@@ -1536,13 +1569,14 @@ export async function* streamGeminiTurn(opts: {
           }
         }
         if (part.functionCall?.name) {
+          const sig = part.thoughtSignature ?? part.thought_signature;
           yield {
             type: "tool_call",
             toolCall: {
               id: crypto.randomUUID(),
               name: part.functionCall.name,
               input: part.functionCall.args || {},
-              thoughtSignature: part.thoughtSignature,
+              ...(sig ? { thoughtSignature: sig } : {}),
             },
           };
         }

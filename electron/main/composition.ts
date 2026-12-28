@@ -1,3 +1,4 @@
+import path from "node:path";
 import type * as electron from "electron";
 import type {
   BrowserSettings,
@@ -65,7 +66,7 @@ import { openVizzardDatabase } from "./storage/database";
 import { createSqliteModelTraces } from "./storage/traces";
 import { VaultStore } from "./storage/vaultStore";
 import { createKeepOutStore, type KeepOutStore } from "./security/keepOutStore";
-import { createFailClosedBaselineReview, createTrustGate } from "./trust/trust";
+import { createApprovals, createFailClosedBaselineReview, createTrustGate } from "./trust/trust";
 
 export type ApplicationLifecycleState =
   | "created"
@@ -397,8 +398,28 @@ export function createVizzardApplication<
   const locks = overrides.locks ?? (database ? createTurnLockAdapter(database) : undefined);
   const threadQueue = overrides.threadQueue ?? (database ? new ThreadQueue({ database }) : undefined);
   const ownsThreadQueue = !overrides.threadQueue && threadQueue !== undefined;
+  const collectSettingsSecrets = (getSettings?: () => BrowserSettings): string[] => {
+    const out: string[] = [];
+    const push = (val: unknown) => {
+      if (typeof val === "string" && val.trim().length >= 4) out.push(val.trim());
+    };
+    const settings = getSettings?.();
+    if (settings) {
+      push(settings.ai?.apiKey);
+      if (Array.isArray(settings.ai?.backups)) {
+        for (const backup of settings.ai.backups) push(backup?.apiKey);
+      }
+    }
+    return out;
+  };
   const traces =
-    overrides.traces ?? (database ? createSqliteModelTraces({ database }) : undefined);
+    overrides.traces ??
+    (database
+      ? createSqliteModelTraces({
+          database,
+          getSecrets: () => collectSettingsSecrets(() => store.getSettings()),
+        })
+      : undefined);
   const tasks =
     overrides.tasks ??
     (database
@@ -435,6 +456,8 @@ export function createVizzardApplication<
           review: createFailClosedBaselineReview(),
         })
       : undefined);
+  const approvals =
+    overrides.approvals ?? (database ? createApprovals({ database }) : undefined);
 
   const rateLimiter = (overrides.rateLimiter ??
     new AgentRateLimiter(store as unknown as AppStore)) as TRateLimiter;
@@ -454,9 +477,12 @@ export function createVizzardApplication<
         getSettings: deps.getSettings,
         tasks,
         trustGate,
+        approvals,
         integrations: deps.integrations ?? overrides.integrations,
         keepOutStore: deps.keepOutStore ?? keepOutStore,
         isVpnActive: deps.isVpnActive ?? overrides.isVpnActive,
+        getSecrets: () => collectSettingsSecrets(deps.getSettings),
+        downloadsDir: path.join(options.dataDir, "downloads"),
       }));
 
   const defaultModelBackend: ModelBackendPort = {
@@ -914,7 +940,7 @@ export function createVizzardApplication<
     computer: overrides.computer,
     modelBackend: overrides.modelBackend ?? defaultModelBackend,
     trustGate,
-    approvals: overrides.approvals,
+    approvals,
     memoryCurator: overrides.memoryCurator,
     memoryRecall: overrides.memoryRecall,
     artifacts,

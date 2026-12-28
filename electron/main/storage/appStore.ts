@@ -23,7 +23,10 @@ import {
 } from "../../../shared/types";
 import type { VizzardDatabasePort, DatabaseClientPort } from "../ports/storage";
 import { openVizzardDatabase } from "./database";
+import { logFailure } from "../ports/failureLog";
 import { searchHistoryFts } from "./fts";
+
+let warnedPlaintextSecretFallback = false;
 
 export interface AgentVisitEntry {
   url: string;
@@ -200,15 +203,33 @@ function getSafeStorageApi(): SafeStorageLike | null {
   return null;
 }
 
-export function encryptSecretField(plain: string, customStorage?: SafeStorageLike | null): string {
+export function encryptSecretField(
+  plain: string,
+  customStorage?: SafeStorageLike | null,
+  options: { requireEncryption?: boolean } = {},
+): string {
   if (!plain || plain.startsWith(DPAPI_PREFIX)) return plain;
   const ss = customStorage ?? getSafeStorageApi();
   try {
     if (ss && ss.isEncryptionAvailable()) {
       return `${DPAPI_PREFIX}${ss.encryptString(plain).toString("base64")}`;
     }
-  } catch {
-    // Fall through if OS keystore unavailable
+  } catch (err) {
+    if (options.requireEncryption) {
+      throw new Error("OS secret encryption failed; refusing to store API key in plaintext.");
+    }
+    if (!warnedPlaintextSecretFallback) {
+      warnedPlaintextSecretFallback = true;
+      logFailure("appstore_secret_plaintext_fallback", err instanceof Error ? err : new Error(String(err)));
+    }
+    return plain;
+  }
+  if (options.requireEncryption) {
+    throw new Error("OS secret encryption is unavailable; refusing to store API key in plaintext.");
+  }
+  if (!warnedPlaintextSecretFallback) {
+    warnedPlaintextSecretFallback = true;
+    logFailure("appstore_secret_plaintext_fallback", new Error("OS safeStorage unavailable"));
   }
   return plain;
 }

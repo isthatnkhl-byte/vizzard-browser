@@ -85,9 +85,9 @@ When external integrations are not connected, the server registers **40 built-in
 
 ---
 
-## `BROWSER_RUN_PAGE_METHODS` (22 Methods)
+## `BROWSER_RUN_PAGE_METHODS` (23 Methods)
 
-Inside `browser_run` (and `tab_run` / saved workflow scripts), code runs inside an isolated VM with a frozen `page` RPC object exposing these exact 22 methods (defined in `electron/main/agent/browserRun.ts`):
+Inside `browser_run` (and `tab_run` / saved workflow scripts), code runs inside an isolated VM with a frozen `page` RPC object exposing these exact 23 methods (defined in `electron/main/agent/browserRun.ts`):
 
 | Method | Category | Notes |
 | --- | --- | --- |
@@ -103,6 +103,7 @@ Inside `browser_run` (and `tab_run` / saved workflow scripts), code runs inside 
 | `hover` | Input | Hover over target |
 | `drag` | Input | Drag from source to target |
 | `scroll` | Navigation | Scroll viewport or container |
+| `scrollUntil` | Navigation | Scroll or drag scrollbar until `matchText` appears, optionally extracting up to `extractUntilText` |
 | `back` | Navigation | Browser history back |
 | `forward` | Navigation | Browser history forward |
 | `reload` | Navigation | Reload current page |

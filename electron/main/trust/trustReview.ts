@@ -1,32 +1,11 @@
 import type {
   DecisionModelPort,
   DecisionRequest,
-  DecisionSelection,
   ModelReview,
 } from "../ports/trust";
 import { trustDecision, type TrustWordsInput } from "./trustBasis";
 import { trustDimensions } from "./trustDimensions";
 import { trustFacts } from "./trustFacts";
-
-export interface JevReviewHook {
-  isJev(selection: DecisionSelection): boolean;
-  jevRequest(input: TrustWordsInput & Record<string, unknown>): DecisionRequest;
-  checkJevTrust(
-    decisions: DecisionModelPort,
-    input: TrustWordsInput & Record<string, unknown>,
-    answer: unknown,
-    selection: DecisionSelection,
-    signal?: AbortSignal,
-  ): Promise<unknown>;
-  checkJevReadOnly(
-    decisions: DecisionModelPort,
-    action: object,
-    answer: unknown,
-    selection: DecisionSelection,
-    minProbability: number,
-    signal?: AbortSignal,
-  ): Promise<{ readOnly: boolean } | undefined>;
-}
 
 const CONFLICT_DIMENSIONS = [
   "constraints",
@@ -56,7 +35,6 @@ function probability(answer: unknown): number | undefined {
 export function createTrustReview(options: {
   review: ModelReview;
   decisions?: DecisionModelPort;
-  jevAdapter?: JevReviewHook;
 }): ModelReview {
   return async (instructions, input, signal, question, responseSchema) => {
     signal?.throwIfAborted();
@@ -122,7 +100,6 @@ export function createTrustReview(options: {
 
     const gate = question ? undefined : trustDecision(input as TrustWordsInput);
     const policy = instructions.replace(/^Reply with only JSON\..*\n/m, "");
-    let jev: DecisionSelection | undefined;
 
     const request: DecisionRequest = {
       instructions: gate ? "" : instructions,
@@ -135,53 +112,14 @@ export function createTrustReview(options: {
       ...(gate ? { includeModel: true, additionalQuestions: trustDimensions(policy) } : {}),
     };
 
-    const answer = await decisions.check(
-      {
-        ...request,
-        forModel: (selection: DecisionSelection) => {
-          if (!options.jevAdapter?.isJev(selection)) return request;
-          jev = selection;
-          return gate
-            ? options.jevAdapter.jevRequest(input as TrustWordsInput & Record<string, unknown>)
-            : {
-                ...request,
-                includeModel: true,
-                question:
-                  question?.name === "readOnly"
-                    ? { ...request.question, minProbability: question.minProbability ?? 0.8 }
-                    : request.question,
-              };
-        },
-      },
-      signal,
-    );
+    const answer = await decisions.check(request, signal);
     signal?.throwIfAborted();
 
     if (answer && typeof answer === "object" && (answer as { refused?: unknown }).refused === true) {
       return undefined;
     }
 
-    if (gate && jev && options.jevAdapter) {
-      return options.jevAdapter.checkJevTrust(
-        decisions,
-        input as TrustWordsInput & Record<string, unknown>,
-        answer,
-        jev,
-        signal,
-      );
-    }
-
     if (!gate) {
-      if (jev && options.jevAdapter && question?.name === "readOnly") {
-        return options.jevAdapter.checkJevReadOnly(
-          decisions,
-          (input as { action: object }).action,
-          answer,
-          jev,
-          question.minProbability ?? 0.8,
-          signal,
-        );
-      }
       const certainty = probability(answer);
       if (certainty === undefined) return undefined;
       return answer;
@@ -230,13 +168,6 @@ export function createTrustReview(options: {
       if (probability(scope) === undefined || scope?.choice !== true) {
         return { run: false, decision: answer };
       }
-    }
-
-    if (
-      details?.model?.requested === "perplexity/pplx-decider-v1.2" &&
-      details.model.served !== "perplexity/pplx-decider-v1.2-20261016"
-    ) {
-      return { run: false, decision: answer };
     }
 
     // Symmetrically inspect all 7 conflict / ban / cost dimensions

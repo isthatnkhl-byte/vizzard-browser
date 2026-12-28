@@ -525,9 +525,13 @@ export class BrowserControlMcpServer {
           tabId: tabIdSchema,
           selector: z.string().max(500).optional(),
           includeScreenshot: z.boolean().optional(),
+          includeLocations: z.boolean().optional(),
           full: z.boolean().optional(),
           diff: z.boolean().optional(),
           offset: z.number().int().min(0).max(1_000_000).optional(),
+          filter: z.string().max(300).optional(),
+          maxDepth: z.number().int().min(0).max(32).optional(),
+          compact: z.boolean().optional(),
         },
         annotations: readAnnotations,
       },
@@ -566,6 +570,9 @@ export class BrowserControlMcpServer {
           tabId: tabIdSchema,
           full: z.boolean().optional(),
           includeScreenshot: z.boolean().optional(),
+          filter: z.string().max(300).optional(),
+          maxDepth: z.number().int().min(0).max(32).optional(),
+          compact: z.boolean().optional(),
         },
         annotations: readAnnotations,
       },
@@ -1339,7 +1346,7 @@ export class BrowserControlMcpServer {
     this.assertActiveScope(workspaceId);
     const tab = this.tabPool.getTab(tabId);
     if (!tab || tab.workspaceId !== workspaceId || isIncognitoWorkspace(tab.workspaceId)) {
-      throw new Error("That tab is not available in the connected workspace.");
+      throw new Error("tab_gone: That tab is not available in the connected workspace.");
     }
     if (tab.isInternalPage()) throw new Error("Internal Vizzard pages are not exposed to MCP clients.");
     if (pageIsProtected(tab.pageControl)) throw new Error("This tab is under protected user control.");

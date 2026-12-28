@@ -1273,6 +1273,7 @@ export interface DendriteInvokeMap {
     primary: LayoutViewportRect;
     secondary?: LayoutViewportRect | null;
     panes?: LayoutViewportRect[];
+    hidden?: boolean;
   };
   "tabs:group-add": {
     tabId: string;

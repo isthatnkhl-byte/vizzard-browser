@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { ModelTrace, ModelTracesPort } from "../ports/traces";
 import type { VizzardDatabasePort } from "../ports/storage";
 import { logFailure } from "../ports/failureLog";
+import { createRedactor } from "../security/redaction";
 
 const DEFAULT_RETENTION_DAYS = 14;
 const PRUNE_INTERVAL_MS = 60 * 60_000;
@@ -17,8 +18,8 @@ export interface StoredTraceSummary {
 }
 
 /**
- * Ensures a `threads` parent row exists for FK references (`turns`, `messages`, `model_call_traces`),
- * respecting `threads_active_owner` (only one `archived_at IS NULL` row per `owner_id`).
+ * Ensures a `threads` parent row exists for FK references (`turns`, `messages`, `model_call_traces`).
+ * Vizzard supports multiple concurrent desktop chat threads, so threads stay active (`archived_at = NULL`).
  */
 export function ensureSqliteThread(
   database: VizzardDatabasePort,
@@ -26,25 +27,13 @@ export function ensureSqliteThread(
   threadId: string,
   nowIso = new Date().toISOString(),
 ): void {
-  const existing = database.primary.get<{ id: string }>(
-    `SELECT id FROM threads WHERE id = ?`,
-    threadId,
-  );
-  if (existing) return;
-
-  const active = database.primary.get<{ id: string }>(
-    `SELECT id FROM threads WHERE owner_id = ? AND archived_at IS NULL`,
-    ownerId,
-  );
-  const archivedAt = active ? nowIso : null;
   database.primary.run(
     `INSERT OR IGNORE INTO threads(id, owner_id, observer_session_id, updated_at, archived_at)
-     VALUES (?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, NULL)`,
     threadId,
     ownerId,
     threadId,
     nowIso,
-    archivedAt,
   );
 }
 
@@ -57,6 +46,7 @@ export function createSqliteModelTraces(opts: {
   database: VizzardDatabasePort;
   ownerId?: string;
   retentionDays?: number;
+  getSecrets?: () => string[];
 }): ModelTracesPort & {
   readTrace(traceId: string): ModelTrace | undefined;
   listRecent(limit?: number): StoredTraceSummary[];
@@ -65,6 +55,12 @@ export function createSqliteModelTraces(opts: {
   const { database } = opts;
   const ownerId = opts.ownerId ?? "owner-local";
   const retentionDays = opts.retentionDays ?? DEFAULT_RETENTION_DAYS;
+  const staticSecrets: string[] = [];
+  const redactTrace = createRedactor(staticSecrets, {
+    string: 16_000,
+    payload: 160_000,
+    minimumSecretLength: 4,
+  });
   let lastPruneAt = 0;
   let queued = 0;
 
@@ -110,13 +106,18 @@ export function createSqliteModelTraces(opts: {
             ? String(trace.metadata.sessionId)
             : "trace-default-thread";
         ensureTurnParent(turnId, threadId);
+        if (opts.getSecrets) {
+          const live = opts.getSecrets();
+          staticSecrets.splice(0, staticSecrets.length, ...live);
+        }
+        const safeTrace = redactTrace(trace);
         database.primary.run(
           `INSERT OR REPLACE INTO model_call_traces(id, owner_id, turn_id, call_json, created_at)
            VALUES (?, ?, ?, ?, ?)`,
           trace.id || crypto.randomUUID(),
           ownerId,
           turnId,
-          JSON.stringify(trace),
+          JSON.stringify(safeTrace),
           trace.endedAt || new Date().toISOString(),
         );
         if (Date.now() - lastPruneAt >= PRUNE_INTERVAL_MS) {

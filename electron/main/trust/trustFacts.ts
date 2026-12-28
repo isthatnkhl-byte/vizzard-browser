@@ -243,6 +243,30 @@ export function trustFacts(input: TrustFactInput) {
       ? (input.action.arguments as Record<string, unknown>)
       : {};
 
+  const textClauseFields: Array<{ field: string; clauses: string[] }> = [];
+  const seenClauseObjects = new WeakSet<object>();
+  const collectTextClauses = (value: unknown, path: string[], depth: number): void => {
+    if (textClauseFields.length >= 8 || depth > 4 || !value || typeof value !== "object") return;
+    if (seenClauseObjects.has(value)) return;
+    seenClauseObjects.add(value);
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (textClauseFields.length >= 8) break;
+      const nextPath = [...path, key];
+      if (typeof entry === "string" && entry.length > 60 && entry.length <= 4000) {
+        textClauseFields.push({
+          field: nextPath.join("."),
+          clauses: [...segmenter.segment(entry)]
+            .flatMap((x) => x.segment.split(/[,;\n](?!\d)/))
+            .map((x) => x.trim())
+            .filter(Boolean),
+        });
+      } else if (entry && typeof entry === "object") {
+        collectTextClauses(entry, nextPath, depth + 1);
+      }
+    }
+  };
+  collectTextClauses(rawArgs, [], 0);
+
   return {
     ...input,
     serverDateFacts: {
@@ -264,17 +288,6 @@ export function trustFacts(input: TrustFactInput) {
       note: "Each sum is arithmetic on the listed amounts. It does not assert that they are complete costs, comparable items or owner instructions. Use the original fields to decide what they mean.",
       sums,
     },
-    serverTextClauses: Object.entries(rawArgs)
-      .filter(
-        (entry): entry is [string, string] =>
-          typeof entry[1] === "string" && entry[1].length > 60 && entry[1].length <= 4000,
-      )
-      .map(([field, text]) => ({
-        field,
-        clauses: [...segmenter.segment(text)]
-          .flatMap((x) => x.segment.split(/[,;\n](?!\d)/))
-          .map((x) => x.trim())
-          .filter(Boolean),
-      })),
+    serverTextClauses: textClauseFields,
   };
 }

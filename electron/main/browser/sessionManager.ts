@@ -436,6 +436,7 @@ export interface SessionHookOptions {
   adblock: AdblockEngine;
   uiShellWcId: number;
   normalizeUserAgent: (raw: string) => string;
+  nativeElectronUserAgent?: string;
   getVpnMode?: (targetSession: Session) => VpnBackendKind;
   onDownload: (event: any, item: DownloadItem, webContents: WebContents) => void;
   checkPermission?: (params: {
@@ -476,6 +477,60 @@ export function getGoogleAuthUserAgent(platform: NodeJS.Platform = process.platf
 }
 
 export const GOOGLE_AUTH_USER_AGENT = getGoogleAuthUserAgent();
+
+let capturedNativeElectronUserAgent = "";
+
+export function setNativeElectronUserAgent(rawUa: string): void {
+  if (rawUa && /Electron\/[\d.]+/i.test(rawUa)) {
+    capturedNativeElectronUserAgent = rawUa.trim();
+  }
+}
+
+export function getNativeElectronUserAgent(platform: NodeJS.Platform = process.platform): string {
+  if (capturedNativeElectronUserAgent) return capturedNativeElectronUserAgent;
+  const chromeVer = process.versions.chrome || "136.0.0.0";
+  const electronVer = process.versions.electron || "";
+  const electronToken = electronVer ? ` Electron/${electronVer}` : "";
+  if (platform === "darwin") {
+    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer}${electronToken} Safari/537.36`;
+  }
+  if (platform === "linux") {
+    return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer}${electronToken} Safari/537.36`;
+  }
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVer}${electronToken} Safari/537.36`;
+}
+
+/**
+ * Matches YouTube playback, watch, embed, short-link, and media CDN hosts (excluding
+ * `accounts.youtube.com` identity flows). Keeping Electron's native UA and Client Hints
+ * consistent on these origins prevents YouTube's SABR/UMP server-side attestation from
+ * rejecting playback mid-stream with `ump.spsrejectfailure` / HTTP 403.
+ */
+export function isYouTubePlaybackUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "accounts.youtube.com" || host.endsWith(".accounts.youtube.com")) {
+      return false;
+    }
+    return (
+      host === "youtube.com" ||
+      host.endsWith(".youtube.com") ||
+      host === "youtu.be" ||
+      host.endsWith(".youtu.be") ||
+      host === "youtube-nocookie.com" ||
+      host.endsWith(".youtube-nocookie.com") ||
+      host === "googlevideo.com" ||
+      host.endsWith(".googlevideo.com") ||
+      host === "ytimg.com" ||
+      host.endsWith(".ytimg.com")
+    );
+  } catch {
+    return false;
+  }
+}
 
 export function isGoogleAuthSignInUrl(rawUrl: string): boolean {
   if (!rawUrl || typeof rawUrl !== "string") return false;
@@ -821,8 +876,11 @@ export function ensureSessionHooks(
     }
   });
 
-  // Unified Chrome User-Agent and Sec-CH-UA normalization across all tabs, iframes, and OAuth flows
+  // Unified Chrome User-Agent and Sec-CH-UA normalization across all tabs, iframes, and OAuth flows.
+  // Keep native Electron UA and unmodified Client Hints on YouTube playback hosts so SABR/UMP
+  // stream attestation does not reject mid-stream with `ump.spsrejectfailure` / HTTP 403.
   const chromeFullVer = process.versions.chrome || "136.0.0.0";
+  const nativeElectronUa = opts.nativeElectronUserAgent || getNativeElectronUserAgent();
   targetSession.webRequest.onBeforeSendHeaders((details, callback) => {
     const reqHeaders = details.requestHeaders;
     let mutated: Record<string, string | string[]> | null = null;
@@ -830,26 +888,38 @@ export function ensureSessionHooks(
     const rawUaVal = rawUaKey && typeof reqHeaders[rawUaKey] === "string" ? String(reqHeaders[rawUaKey]) : "";
     const isMobileUa = /\b(?:Android|iPhone|iPad|Mobile)\b/i.test(rawUaVal);
     const isFirefoxUa = /\bFirefox\/\d+/i.test(rawUaVal);
+    const isYtPlayback =
+      !isMobileUa &&
+      !isFirefoxUa &&
+      !isGoogleAuthSignInUrl(details.url) &&
+      (isYouTubePlaybackUrl(details.url) || isYouTubePlaybackUrl(details.referrer || ""));
 
-    for (const headerKey of Object.keys(reqHeaders)) {
-      const lower = headerKey.toLowerCase();
-      const val = reqHeaders[headerKey];
-      if (lower === "user-agent" && typeof val === "string" && /Electron|Vizzard/i.test(val)) {
+    if (isYtPlayback) {
+      if (rawUaKey && rawUaVal && !/\bElectron\/[\d.]+/i.test(rawUaVal) && nativeElectronUa) {
         mutated ??= { ...reqHeaders };
-        mutated[headerKey] = opts.normalizeUserAgent(val);
-      } else if (lower.startsWith("sec-ch-ua")) {
-        if (isFirefoxUa) {
+        mutated[rawUaKey] = nativeElectronUa;
+      }
+    } else {
+      for (const headerKey of Object.keys(reqHeaders)) {
+        const lower = headerKey.toLowerCase();
+        const val = reqHeaders[headerKey];
+        if (lower === "user-agent" && typeof val === "string" && /Electron|Vizzard/i.test(val)) {
           mutated ??= { ...reqHeaders };
-          delete mutated[headerKey];
-        } else if (
-          (lower === "sec-ch-ua" || lower === "sec-ch-ua-full-version-list") &&
-          typeof val === "string" &&
-          !isMobileUa
-        ) {
-          const normalized = normalizeClientHintsHeader(lower, val, chromeFullVer);
-          if (normalized !== val) {
+          mutated[headerKey] = opts.normalizeUserAgent(val);
+        } else if (lower.startsWith("sec-ch-ua")) {
+          if (isFirefoxUa) {
             mutated ??= { ...reqHeaders };
-            mutated[headerKey] = normalized;
+            delete mutated[headerKey];
+          } else if (
+            (lower === "sec-ch-ua" || lower === "sec-ch-ua-full-version-list") &&
+            typeof val === "string" &&
+            !isMobileUa
+          ) {
+            const normalized = normalizeClientHintsHeader(lower, val, chromeFullVer);
+            if (normalized !== val) {
+              mutated ??= { ...reqHeaders };
+              mutated[headerKey] = normalized;
+            }
           }
         }
       }

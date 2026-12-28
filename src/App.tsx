@@ -15,6 +15,7 @@ import {
   type HistoryRecord,
   type InstalledWebApp,
   type IPCStateSnapshotMap,
+  type LayoutViewportRect,
   type PeekState,
   type PendingPermissionPrompt,
   type PendingVaultSavePrompt,
@@ -179,6 +180,13 @@ export const App: React.FC = () => {
   const [groupLayout, setGroupLayout] = useState<GroupLayoutPreset>("auto");
   const [groupRatios, setGroupRatios] = useState<GroupRatios>({ col: 0.5, row: 0.5 });
   const [modalBackdropThumbs, setModalBackdropThumbs] = useState<Record<string, string> | null>(null);
+  const viewportIpcInFlightRef = useRef(false);
+  const queuedViewportPayloadRef = useRef<{
+    primary: LayoutViewportRect;
+    secondary: LayoutViewportRect | null;
+    panes: LayoutViewportRect[];
+    hidden: boolean;
+  } | null>(null);
   const modalOverlayCountRef = useRef(0);
   const [floatingHudPos, setFloatingHudPos] = useState<{ x: number; y: number } | null>(null);
   const [activeCompanionVar, setActiveCompanionVar] = useState(() => getStoredCompanionVariant());
@@ -358,8 +366,8 @@ export const App: React.FC = () => {
   const [sidebarCompact, setSidebarCompact] = useState(true);
   const [chatsExpanded, setChatsExpanded] = useState(true);
   const [showAiSidebar, setShowAiSidebar] = useState(true);
-  const [aiSidebarMounted, setAiSidebarMounted] = useState(true);
   const [aiSidebarOpenAnim, setAiSidebarOpenAnim] = useState(true);
+  const prevAnimLayoutSigRef = useRef<string>("");
   const [kodaBlinkFrame, setKodaBlinkFrame] = useState<0 | 1 | 2>(0);
   const [showSmtc, setShowSmtc] = useState(false);
   const [smtcState, setSmtcState] = useState<SmtcState>({
@@ -773,15 +781,11 @@ export const App: React.FC = () => {
     let raf1: number | undefined;
     let raf2: number | undefined;
     let fadeTimer: number | undefined;
-    let doneTimer: number | undefined;
     let cancelled = false;
 
     const triggerFade = () => {
       if (cancelled) return;
       setBootPhase("fading");
-      doneTimer = window.setTimeout(() => {
-        if (!cancelled) setBootPhase("done");
-      }, 400);
     };
 
     const scheduleAfterPaint = () => {
@@ -810,9 +814,15 @@ export const App: React.FC = () => {
       if (raf1 !== undefined) window.cancelAnimationFrame(raf1);
       if (raf2 !== undefined) window.cancelAnimationFrame(raf2);
       if (fadeTimer !== undefined) window.clearTimeout(fadeTimer);
-      if (doneTimer !== undefined) window.clearTimeout(doneTimer);
     };
   }, [bootTabsLoaded, bootSettingsLoaded, bootPhase]);
+
+  // Complete the splash fade in its own effect so switching to "fading" never cancels doneTimer.
+  useEffect(() => {
+    if (bootPhase !== "fading") return;
+    const doneTimer = window.setTimeout(() => setBootPhase("done"), 400);
+    return () => window.clearTimeout(doneTimer);
+  }, [bootPhase]);
 
   // Theme & Accent synchronization
   useEffect(() => {
@@ -1159,84 +1169,133 @@ export const App: React.FC = () => {
       height: Math.round(r.height),
     });
 
-    const pushBounds = () => {
-      if (rafId) cancelAnimationFrame(rafId);
+    const hideViewsForBoot = bootPhase !== "done";
+    const measureViewportRects = () => {
+      if (isGrouped) {
+        const panes = groupedTabs
+          .map((_, idx) => paneViewportRefs.current[idx]?.getBoundingClientRect())
+          .filter((r): r is DOMRect => Boolean(r))
+          .map(toRect)
+          .filter((r) => r.width >= 40 && r.height >= 40);
+        if (panes.length === 0) return null;
+        return { primary: panes[0], secondary: panes[1] ?? null, panes };
+      }
+      const pEl = primaryViewportRef.current;
+      if (!pEl) return null;
+      const primary = toRect(pEl.getBoundingClientRect());
+      if (primary.width < 40 || primary.height < 40) return null;
+      const s = secondaryViewportRef.current?.getBoundingClientRect() ?? null;
+      const secondary = s ? toRect(s) : null;
+      return { primary, secondary, panes: [] as ReturnType<typeof toRect>[] };
+    };
+
+    const flushViewportPayload = () => {
+      if (viewportIpcInFlightRef.current) return;
+      const next = queuedViewportPayloadRef.current;
+      if (!next) return;
+      queuedViewportPayloadRef.current = null;
+      viewportIpcInFlightRef.current = true;
+      void api
+        .invoke("tabs:set-viewport", next)
+        .catch(() => {})
+        .finally(() => {
+          viewportIpcInFlightRef.current = false;
+          if (queuedViewportPayloadRef.current) {
+            flushViewportPayload();
+          }
+        });
+    };
+
+    const sendBoundsNow = () => {
+      const measured = measureViewportRects();
+      if (!measured) return;
+      const { primary, secondary, panes } = measured;
+      const key = panes.length > 0
+        ? `${hideViewsForBoot ? "H" : "V"}|${panes.map((r) => `${r.x},${r.y},${r.width},${r.height}`).join("|")}`
+        : `${hideViewsForBoot ? "H" : "V"}|${primary.x},${primary.y},${primary.width},${primary.height}|${secondary ? `${secondary.x},${secondary.y},${secondary.width},${secondary.height}` : "none"}`;
+      if (key === lastSentViewportKeyRef.current) return;
+      lastSentViewportKeyRef.current = key;
+      // Latest-wins IPC coalescing: never queue stale intermediate frames behind a slow paint
+      queuedViewportPayloadRef.current = {
+        primary,
+        secondary,
+        panes,
+        hidden: hideViewsForBoot,
+      };
+      flushViewportPayload();
+    };
+
+    const scheduleBounds = () => {
+      if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
-        if (isGrouped) {
-          const panes = groupedTabs
-            .map((_, idx) => paneViewportRefs.current[idx]?.getBoundingClientRect())
-            .filter((r): r is DOMRect => Boolean(r))
-            .map(toRect)
-            .filter((r) => r.width >= 40 && r.height >= 40);
-          if (panes.length === 0) return;
-          const primary = panes[0];
-          const secondary = panes[1] ?? null;
-          const key = panes.map((r) => `${r.x},${r.y},${r.width},${r.height}`).join("|");
-          if (key === lastSentViewportKeyRef.current) return;
-          lastSentViewportKeyRef.current = key;
-          void api.invoke("tabs:set-viewport", { primary, secondary, panes });
-          return;
-        }
-
-        const pEl = primaryViewportRef.current;
-        if (!pEl) return;
-        const primary = toRect(pEl.getBoundingClientRect());
-        if (primary.width < 40 || primary.height < 40) return;
-        const s = secondaryViewportRef.current?.getBoundingClientRect() ?? null;
-        const secondary = s ? toRect(s) : null;
-        const key = `${primary.x},${primary.y},${primary.width},${primary.height}|${secondary ? `${secondary.x},${secondary.y},${secondary.width},${secondary.height}` : "none"}`;
-        if (key === lastSentViewportKeyRef.current) return;
-        lastSentViewportKeyRef.current = key;
-        void api.invoke("tabs:set-viewport", { primary, secondary, panes: [] });
+        sendBoundsNow();
       });
     };
 
-    pushBounds();
-    // Drive continuous 60fps bounds updates during both opening AND closing transitions
-    // so WebContentsView smoothly compacts and expands in lockstep with sidebars.
-    let pumpActive = true;
-    const pumpStart = performance.now();
+    // Send initial rect immediately on layout commit
+    sendBoundsNow();
+
+    // Track animated shell toggles (aiSidebarOpenAnim fires once when the CSS transition begins)
+    const animLayoutSig = [
+      sidebarCompact ? 1 : 0,
+      aiSidebarOpenAnim ? 1 : 0,
+      focusMode ? 1 : 0,
+      isGrouped ? 1 : 0,
+      splitTabId ?? "",
+      settings.tabLayout,
+      settings.showBookmarksBar ? 1 : 0,
+      windowState.isHtmlFullscreen ? 1 : 0,
+    ].join("|");
+    const shouldPump =
+      prevAnimLayoutSigRef.current !== "" &&
+      prevAnimLayoutSigRef.current !== animLayoutSig;
+    prevAnimLayoutSigRef.current = animLayoutSig;
+
+    // Direct 60/120fps rAF loop calling sendBoundsNow() with ZERO nested rAF cancellation
+    // so the live WebContentsView steps smoothly pixel-by-pixel synced with the CSS sidebar/sidechat.
+    let pumpActive = shouldPump;
     let pumpRaf = 0;
-    const pumpFrame = () => {
-      if (!pumpActive) return;
-      lastSentViewportKeyRef.current = "";
-      pushBounds();
-      if (performance.now() - pumpStart < 430) {
-        pumpRaf = requestAnimationFrame(pumpFrame);
-      }
-    };
-    pumpRaf = requestAnimationFrame(pumpFrame);
-    const settleTimers = [
-      window.setTimeout(() => {
-        lastSentViewportKeyRef.current = "";
-        pushBounds();
-      }, 360),
-      window.setTimeout(() => {
-        lastSentViewportKeyRef.current = "";
-        pushBounds();
-      }, 460),
-    ];
-    const obs = new ResizeObserver(pushBounds);
+    const settleTimers: number[] = [];
+    if (shouldPump) {
+      const pumpStart = performance.now();
+      const pumpFrame = () => {
+        if (!pumpActive) return;
+        sendBoundsNow();
+        if (performance.now() - pumpStart < 420) {
+          pumpRaf = requestAnimationFrame(pumpFrame);
+        }
+      };
+      pumpRaf = requestAnimationFrame(pumpFrame);
+      settleTimers.push(
+        window.setTimeout(() => {
+          sendBoundsNow();
+        }, 360),
+        window.setTimeout(() => {
+          lastSentViewportKeyRef.current = "";
+          sendBoundsNow();
+        }, 440),
+      );
+    }
+    const obs = new ResizeObserver(scheduleBounds);
     if (viewportStageRef.current) obs.observe(viewportStageRef.current);
     if (primaryViewportRef.current) obs.observe(primaryViewportRef.current);
     if (secondaryViewportRef.current) obs.observe(secondaryViewportRef.current);
     paneViewportRefs.current.forEach((el) => {
       if (el) obs.observe(el);
     });
-    window.addEventListener("resize", pushBounds);
+    window.addEventListener("resize", scheduleBounds);
     return () => {
       pumpActive = false;
       if (pumpRaf) cancelAnimationFrame(pumpRaf);
       if (rafId) cancelAnimationFrame(rafId);
       for (const timer of settleTimers) window.clearTimeout(timer);
       obs.disconnect();
-      window.removeEventListener("resize", pushBounds);
+      window.removeEventListener("resize", scheduleBounds);
     };
   }, [
     sidebarCompact,
     showAiSidebar,
-    aiSidebarMounted,
     aiSidebarOpenAnim,
     showSmtc,
     splitTabId,
@@ -1270,6 +1329,7 @@ export const App: React.FC = () => {
     permissionsState.pendingPrompt?.id,
     completedDownloadToast?.id,
     activeTab?.isInPip,
+    bootPhase,
   ]);
 
   // Sync Link Peek WebContentsView bounds & Escape-to-close
@@ -1770,15 +1830,7 @@ export const App: React.FC = () => {
   const sidebarDesiredOpen = !hideChromeForFocus && showAiSidebar;
 
   useEffect(() => {
-    if (sidebarDesiredOpen) {
-      setAiSidebarMounted(true);
-      const raf = requestAnimationFrame(() => setAiSidebarOpenAnim(true));
-      return () => cancelAnimationFrame(raf);
-    }
-    setAiSidebarOpenAnim(false);
-    // Wait past the 340ms CSS width/blur/transform close transition before unmounting
-    const timer = window.setTimeout(() => setAiSidebarMounted(false), 390);
-    return () => window.clearTimeout(timer);
+    setAiSidebarOpenAnim(sidebarDesiredOpen);
   }, [sidebarDesiredOpen]);
 
   // Float omnibox recommendations cleanly above WebContentsView without collapsing the lower webpage
@@ -5629,57 +5681,59 @@ export const App: React.FC = () => {
           </div>
         </main>
 
-        {/* Right AI Sidebar (smoothly animated phone-style rounded overlay) */}
-        {aiSidebarMounted && (
-          <div className={`ai-sidebar-slot ${aiSidebarOpenAnim ? "is-open" : ""}`}>
-            <AiSidebar
-              chat={chat}
-              requests={userRequests}
-              activeTab={activeTab}
-              tabs={workspaceTabs}
-              settings={settings}
-              onFocusTab={(tabId, fallbackUrl) => {
-                if (tabId && tabs.some((t) => t.id === tabId)) {
-                  void api.invoke("tabs:focus", { tabId });
-                } else if (fallbackUrl) {
-                  void api.invoke("tabs:create", {
-                    url: fallbackUrl,
-                    workspaceId: activeWorkspaceId,
-                    focus: true,
-                  });
-                }
-              }}
-              onSend={(prompt, attachments) =>
-                void api.invoke("chat:send", {
-                  prompt,
-                  tabId: activeTabId,
-                  ...(attachments?.length ? { attachments } : {}),
-                })
-              }
-              onSteer={(instruction) => void api.invoke("chat:steer", { instruction })}
-              onStop={() => void api.invoke("chat:stop", {})}
-              onClear={() => void api.invoke("chat:new", {})}
-              onSelectChat={(sessionId) =>
-                void api.invoke("chat:select", { sessionId, openWindow: false })
-              }
-              onOpenFullChat={() =>
+        {/* Right AI Sidebar — kept mounted so open & close share identical 60fps Gaussian blur transitions */}
+        <div
+          className={`ai-sidebar-slot ${aiSidebarOpenAnim ? "is-open" : ""}`}
+          aria-hidden={!aiSidebarOpenAnim}
+          inert={!aiSidebarOpenAnim ? true : undefined}
+        >
+          <AiSidebar
+            chat={chat}
+            requests={userRequests}
+            activeTab={activeTab}
+            tabs={workspaceTabs}
+            settings={settings}
+            onFocusTab={(tabId, fallbackUrl) => {
+              if (tabId && tabs.some((t) => t.id === tabId)) {
+                void api.invoke("tabs:focus", { tabId });
+              } else if (fallbackUrl) {
                 void api.invoke("tabs:create", {
-                  url: "vizzard://chat",
+                  url: fallbackUrl,
                   workspaceId: activeWorkspaceId,
                   focus: true,
-                })
+                });
               }
-              onAnswerRequest={(requestId: string, answer: UserRequestAnswer) =>
-                api.invoke("userRequests:answer", { requestId, answer }) as Promise<{
-                  handled?: boolean;
-                  savableLogin?: { host: string };
-                }>
-              }
-              onUpdateSettings={(patch) => void api.invoke("settings:update", patch)}
-              onCloseSidebar={() => setShowAiSidebar(false)}
-            />
-          </div>
-        )}
+            }}
+            onSend={(prompt, attachments) =>
+              void api.invoke("chat:send", {
+                prompt,
+                tabId: activeTabId,
+                ...(attachments?.length ? { attachments } : {}),
+              })
+            }
+            onSteer={(instruction) => void api.invoke("chat:steer", { instruction })}
+            onStop={() => void api.invoke("chat:stop", {})}
+            onClear={() => void api.invoke("chat:new", {})}
+            onSelectChat={(sessionId) =>
+              void api.invoke("chat:select", { sessionId, openWindow: false })
+            }
+            onOpenFullChat={() =>
+              void api.invoke("tabs:create", {
+                url: "vizzard://chat",
+                workspaceId: activeWorkspaceId,
+                focus: true,
+              })
+            }
+            onAnswerRequest={(requestId: string, answer: UserRequestAnswer) =>
+              api.invoke("userRequests:answer", { requestId, answer }) as Promise<{
+                handled?: boolean;
+                savableLogin?: { host: string };
+              }>
+            }
+            onUpdateSettings={(patch) => void api.invoke("settings:update", patch)}
+            onCloseSidebar={() => setShowAiSidebar(false)}
+          />
+        </div>
       </div>
 
       {dragState?.active && (() => {

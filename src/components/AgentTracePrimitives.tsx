@@ -2321,7 +2321,8 @@ export const AgentRequestsStack: React.FC<{
       {requests.map((req) => {
         const challengeLabel = formatChallengeBadge(req.challenge);
         const isQuestion = req.purpose === "question";
-        const isPausedHandoff = req.stage.kind === "user" || req.stage.kind === "verifying";
+        const isPausedHandoff = req.stage.kind === "verifying" || req.purpose === "payment";
+        const showTakeOverControls = !isPausedHandoff && req.stage.kind === "waiting";
         return (
           <div key={req.id} className="agent-request-card">
             <div className="agent-request-head">
@@ -2349,9 +2350,6 @@ export const AgentRequestsStack: React.FC<{
                   paused={isPausedHandoff}
                   onReturnToAi={async (requestId) => {
                     const res = await onAnswerRequest(requestId, { action: "return" });
-                    if (res?.savableLogin?.host) {
-                      onSavableLogin({ requestId, host: res.savableLogin.host });
-                    }
                     return { handled: Boolean(res?.handled), savableLogin: res?.savableLogin };
                   }}
                   onAbort={(requestId) => {
@@ -2359,7 +2357,7 @@ export const AgentRequestsStack: React.FC<{
                   }}
                   onSavableLogin={onSavableLogin}
                 />
-                {!isPausedHandoff && (
+                {showTakeOverControls && (
                   <div className="agent-request-actions">
                     <button
                       type="button"

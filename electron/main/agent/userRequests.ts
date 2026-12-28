@@ -753,12 +753,14 @@ export class UserRequestsManager {
 
         if (entry.view.purpose === "sign-in") {
           wc.navigationHistory.clear();
+          const frames = wc.mainFrame.framesInSubtree;
+          if (frames.length === 0) return false;
           const scrubbedAll = await Promise.all(
-            wc.mainFrame.framesInSubtree.map((f) =>
+            frames.map((f) =>
               f.executeJavaScript(PASSWORD_OTP_SCRUB_SCRIPT, true).catch(() => false),
             ),
           );
-          return scrubbedAll.some(Boolean) || wc.mainFrame.framesInSubtree.length >= 1;
+          return scrubbedAll.every((ok) => ok === true);
         }
 
         // Strict payment hygiene: reset document completely to about:blank

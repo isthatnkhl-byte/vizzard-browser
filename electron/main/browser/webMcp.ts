@@ -731,15 +731,33 @@ export async function invokeTabWebMcpTool(
 
 export function formatWebMcpPromptSummary(tools: WebMcpToolDescriptor[]): string {
   if (!tools.length) return "";
-  return tools
-    .slice(0, 16)
-    .map((t) => {
+  const compactMode = tools.length > 8;
+  const maxShown = compactMode ? 12 : tools.length;
+  const lines: string[] = [];
+  let charCount = 0;
+  let shown = 0;
+  for (const t of tools.slice(0, maxShown)) {
+    const desc = (t.description || "").replace(/\s+/g, " ").trim();
+    const clippedDesc = desc.length > 72 ? `${desc.slice(0, 69)}...` : desc;
+    let line: string;
+    if (compactMode) {
+      line = `- ${t.name}: ${clippedDesc || "(no description)"}`;
+    } else {
       const ro = t.annotations?.readOnlyHint ? "readOnly" : t.autoSubmit ? "autoSubmit" : "interactive";
       const props =
         t.inputSchema.properties && typeof t.inputSchema.properties === "object"
-          ? Object.keys(t.inputSchema.properties as Record<string, unknown>).join(", ")
+          ? Object.keys(t.inputSchema.properties as Record<string, unknown>).slice(0, 6).join(", ")
           : "";
-      return `- ${t.name}(${props}) [${t.source}, ${ro}]: ${t.description || "(no description)"}`;
-    })
-    .join("\n");
+      line = `- ${t.name}(${props}) [${t.source}, ${ro}]: ${clippedDesc || "(no description)"}`;
+    }
+    if (lines.length > 0 && charCount + line.length + 1 > 980) break;
+    lines.push(line);
+    charCount += line.length + 1;
+    shown += 1;
+  }
+  const hiddenCount = tools.length - shown;
+  if (hiddenCount > 0) {
+    lines.push(`... (+${hiddenCount} more; call tab_webmcp_list for full schemas)`);
+  }
+  return lines.join("\n");
 }

@@ -25,6 +25,7 @@ import { createKeepOutStore } from "../security/keepOutStore";
 import { AppStore } from "../storage/appStore";
 import { openVizzardDatabase } from "../storage/database";
 import { createSqliteModelTraces } from "../storage/traces";
+import { createApprovals, createFailClosedBaselineReview, createTrustGate } from "../trust/trust";
 import {
   ExtensionTabPoolAdapter,
   type ChromeTabInfoPayload,
@@ -148,8 +149,25 @@ export async function startExtensionDaemon(
 
   const database = openVizzardDatabase({ dataDir });
   const store = new AppStore(dataDir, { database, safeStorage: null });
-  const traces = createSqliteModelTraces({ database });
+  const collectSettingsSecrets = (): string[] => {
+    const out: string[] = [];
+    const push = (val: unknown) => {
+      if (typeof val === "string" && val.trim().length >= 4) out.push(val.trim());
+    };
+    const s = store.getSettings();
+    push(s.ai?.apiKey);
+    if (Array.isArray(s.ai?.backups)) {
+      for (const backup of s.ai.backups) push(backup?.apiKey);
+    }
+    return out;
+  };
+  const traces = createSqliteModelTraces({ database, getSecrets: collectSettingsSecrets });
   const keepOutStore = createKeepOutStore({ database });
+  const trustGate = createTrustGate({
+    database,
+    review: createFailClosedBaselineReview(),
+  });
+  const approvals = createApprovals({ database });
 
   // Seed provider key from environment if configured and store has no key yet
   const curSettings = store.getSettings();
@@ -267,6 +285,9 @@ export async function startExtensionDaemon(
     rateLimiter,
     getSettings: () => store.getSettings(),
     keepOutStore,
+    trustGate,
+    approvals,
+    getSecrets: collectSettingsSecrets,
     downloadsDir: path.join(dataDir, "downloads"),
   });
 

@@ -20,6 +20,7 @@ export const BROWSER_RUN_PAGE_METHODS = [
   "hover",
   "drag",
   "scroll",
+  "scrollUntil",
   "back",
   "forward",
   "reload",
@@ -1150,7 +1151,7 @@ export async function runBrowserScript(
       finalPageText = `URL: ${lastPage.url}\n${lastPage.text}`;
     } else if (!hasResult) {
       if (lastPage && lastObservedText && lastWasSnapshot) {
-        finalPageText = handlers.format(lastPage, true);
+        finalPageText = lastObservedText;
       } else {
         if (
           actions.length > 0 &&

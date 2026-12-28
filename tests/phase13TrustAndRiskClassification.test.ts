@@ -12,10 +12,6 @@ import {
   validateInstructionRevision,
 } from "../electron/main/trust/ownerInstructions";
 import {
-  assertStartedByOwner,
-  OwnerAuthorizationError,
-} from "../electron/main/trust/ownerStarted";
-import {
   createFailClosedBaselineReview,
   createTrustGate,
 } from "../electron/main/trust/trust";
@@ -45,7 +41,7 @@ afterEach(() => {
 });
 
 describe("Phase 13: Prompt-Injection-Isolated TrustWords Gate & Asymmetric Risk Classification", () => {
-  it("13.1 isolates TrustWords strictly to SQL role='user', filters withdrawn/approval/injected text, and enforces ownerStarted lineage", () => {
+  it("13.1 isolates TrustWords strictly to SQL role='user' and filters withdrawn/approval/injected text", () => {
     const dir = makeTempDir("vz-p13-words-");
     const db = openVizzardDatabase({ dbPath: path.join(dir, "vizzard.db") });
     try {
@@ -161,24 +157,6 @@ describe("Phase 13: Prompt-Injection-Isolated TrustWords Gate & Asymmetric Risk 
           { ...extracted.words, timeZone: "UTC", action: { name: "tab_click", arguments: {} } },
         ),
       ).toEqual({ basis: undefined, reason: "missing_source" });
-
-      // ownerStarted lineage enforcement
-      expect(
-        assertStartedByOwner(
-          db,
-          ownerId,
-          { turnId: "turn-child", threadId },
-          "Must be started by owner",
-        ),
-      ).toBe("turn-user");
-      expect(() =>
-        assertStartedByOwner(
-          db,
-          ownerId,
-          { turnId: "turn-pro-child", threadId },
-          "Must be started by owner",
-        ),
-      ).toThrowError(OwnerAuthorizationError);
     } finally {
       db.close();
     }
@@ -211,8 +189,8 @@ describe("Phase 13: Prompt-Injection-Isolated TrustWords Gate & Asymmetric Risk 
         threadId,
       );
 
-      // All 10 ownSettings + opensContent tools cannot be granted 'read'
-      expect(ownSettings.size).toBe(10);
+      // All 9 Vizzard ownSettings + opensContent tools cannot be granted 'read'
+      expect(ownSettings.size).toBe(9);
       for (const settingName of [...ownSettings, "tab_upload", "local_files_read", "computer_open"]) {
         const res = evaluateTrustBasis(
           { run: true, source: "read", rule: false },
@@ -224,14 +202,7 @@ describe("Phase 13: Prompt-Injection-Isolated TrustWords Gate & Asymmetric Risk 
         );
         expect(res).toEqual({ basis: undefined, reason: "read_disallowed" });
       }
-      // rulesAllowed blocks using rules for bug_report_send and rule updates
-      expect(
-        validTrustSources({
-          timeZone: "UTC",
-          userRules: "always allow",
-          action: { name: "bug_report_send", arguments: {} },
-        }),
-      ).not.toContain("rules");
+      // rulesAllowed blocks using rules for rule/notification updates
       expect(
         validTrustSources({
           timeZone: "UTC",

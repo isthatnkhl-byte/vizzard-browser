@@ -32,6 +32,7 @@ import {
   isAuthOrIdentityFlowUrl,
   isGoogleAuthSignInUrl,
   isProtectedIdentityHost,
+  isYouTubePlaybackUrl,
   normalizeClientHintsHeader,
   resolveDohHostResolverConfig,
 } from "../electron/main/browser/sessionManager";
@@ -513,10 +514,12 @@ describe("Phase 1 Deep Audit: Kill Switch, Leak Guards, WebRTC & Session Boundar
       onChanged: vi.fn(),
     });
     const ses = makeFakeSession();
+    const nativeUa = "Mozilla/5.0 Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36";
     ensureSessionHooks(ses as unknown as Session, {
       adblock,
       uiShellWcId: 1,
       normalizeUserAgent: (ua) => ua.replace(/\s*Electron\/[\d.]+/gi, "").trim(),
+      nativeElectronUserAgent: nativeUa,
       getVpnMode: () => "off",
       onDownload: vi.fn(),
     });
@@ -524,7 +527,7 @@ describe("Phase 1 Deep Audit: Kill Switch, Leak Guards, WebRTC & Session Boundar
     const chResult = ses.fireBeforeSendHeaders({
       url: "https://example.com/app",
       requestHeaders: {
-        "User-Agent": "Mozilla/5.0 Chrome/156.0.8078.129 Electron/45.6.1 Safari/537.36",
+        "User-Agent": nativeUa,
         "Sec-CH-UA": '"Not:A-Brand";v="8", "Chromium";v="156"',
         "Sec-CH-UA-Full-Version-List": '"Not:A-Brand";v="8.0.0.0", "Chromium";v="156.0.8078.129"',
       },
@@ -532,6 +535,48 @@ describe("Phase 1 Deep Audit: Kill Switch, Leak Guards, WebRTC & Session Boundar
 
     expect(chResult.requestHeaders?.["User-Agent"]).toBe(
       "Mozilla/5.0 Chrome/156.0.8078.129 Safari/537.36",
+    );
+
+    expect(isYouTubePlaybackUrl("https://www.youtube.com/watch?v=KkcJKucuGts")).toBe(true);
+    expect(isYouTubePlaybackUrl("https://youtu.be/KkcJKucuGts?si=abc")).toBe(true);
+    expect(isYouTubePlaybackUrl("https://music.youtube.com/watch?v=abc")).toBe(true);
+    expect(isYouTubePlaybackUrl("https://rr2---sn-jjxcgv5qc5oq-qxas.googlevideo.com/videoplayback?sabr=1")).toBe(true);
+    expect(isYouTubePlaybackUrl("https://www.youtube-nocookie.com/embed/abc")).toBe(true);
+    expect(isYouTubePlaybackUrl("https://i.ytimg.com/vi/abc/hqdefault.jpg")).toBe(true);
+    expect(isYouTubePlaybackUrl("https://accounts.youtube.com/ServiceLogin")).toBe(false);
+    expect(isYouTubePlaybackUrl("https://accounts.google.com/v3/signin/identifier")).toBe(false);
+    expect(isYouTubePlaybackUrl("https://notyoutube.com/watch")).toBe(false);
+
+    const ytResult = ses.fireBeforeSendHeaders({
+      url: "https://rr2---sn-jjxcgv5qc5oq-qxas.googlevideo.com/videoplayback?source=youtube&sabr=1",
+      referrer: "https://www.youtube.com/watch?v=KkcJKucuGts",
+      requestHeaders: {
+        "User-Agent": "Mozilla/5.0 Chrome/156.0.8078.129 Safari/537.36",
+        "Sec-CH-UA": '"Not:A-Brand";v="8", "Chromium";v="156"',
+        "Sec-CH-UA-Full-Version-List": '"Not:A-Brand";v="8.0.0.0", "Chromium";v="156.0.8078.129"',
+      },
+    }) as { cancel?: boolean; requestHeaders?: Record<string, string> };
+
+    expect(ytResult.requestHeaders?.["User-Agent"]).toBe(nativeUa);
+    expect(ytResult.requestHeaders?.["Sec-CH-UA"]).toBe('"Not:A-Brand";v="8", "Chromium";v="156"');
+    expect(ytResult.requestHeaders?.["Sec-CH-UA-Full-Version-List"]).toBe(
+      '"Not:A-Brand";v="8.0.0.0", "Chromium";v="156.0.8078.129"',
+    );
+
+    const ytAuthResult = ses.fireBeforeSendHeaders({
+      url: "https://accounts.youtube.com/RotateCookies",
+      referrer: "https://www.youtube.com/watch?v=KkcJKucuGts",
+      requestHeaders: {
+        "User-Agent": nativeUa,
+        "Sec-CH-UA": '"Not:A-Brand";v="8", "Chromium";v="156"',
+      },
+    }) as { requestHeaders?: Record<string, string> };
+
+    expect(ytAuthResult.requestHeaders?.["User-Agent"]).toBe(
+      "Mozilla/5.0 Chrome/156.0.8078.129 Safari/537.36",
+    );
+    expect(ytAuthResult.requestHeaders?.["Sec-CH-UA"]).toBe(
+      '"Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156"',
     );
     expect(chResult.requestHeaders?.["Sec-CH-UA"]).toContain('"Google Chrome";v="156"');
     expect(chResult.requestHeaders?.["Sec-CH-UA-Full-Version-List"]).toContain(

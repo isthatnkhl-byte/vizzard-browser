@@ -364,7 +364,7 @@ describe("Thin CLI wrapper & docs/browser-mcp.md", () => {
     expect(errLines.join("\n")).not.toContain(status.token!);
   });
 
-  it("documents every registered MCP tool and all 22 BROWSER_RUN_PAGE_METHODS in docs/browser-mcp.md", () => {
+  it("documents every registered MCP tool and all 23 BROWSER_RUN_PAGE_METHODS in docs/browser-mcp.md", () => {
     const repoRoot = process.cwd();
     const doc = fs.readFileSync(path.join(repoRoot, "docs/browser-mcp.md"), "utf8");
     const serverSrc = fs.readFileSync(
@@ -378,7 +378,8 @@ describe("Thin CLI wrapper & docs/browser-mcp.md", () => {
     for (const toolName of registeredNames) {
       expect(doc, `Missing tool ${toolName} in docs/browser-mcp.md`).toContain(`\`${toolName}\``);
     }
-    expect(BROWSER_RUN_PAGE_METHODS.length).toBe(22);
+    expect(BROWSER_RUN_PAGE_METHODS.length).toBe(23);
+    expect(BROWSER_RUN_PAGE_METHODS).toContain("scrollUntil");
     for (const method of BROWSER_RUN_PAGE_METHODS) {
       expect(doc, `Missing page.${method} in docs/browser-mcp.md`).toContain(`\`${method}\``);
     }

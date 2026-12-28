@@ -7,12 +7,24 @@ import type { VizzardDatabasePort } from "../ports/storage";
 import type { StoredMcpConnection } from "../ports/vault";
 import { openVizzardDatabase } from "./database";
 import {
+  VaultIntegrityError,
+  isAadEnvelope,
+  isOriginAadEnvelope,
+  loadOrInitVaultKey,
+  openBoundField,
+  openOriginBoundField,
+  sealOriginBoundField,
+  type VaultKeyProtector,
+} from "../vault/vaultCrypto";
+import {
   auditVaultPasswords,
   decryptVaultBackup,
   encryptVaultBackup,
   generateTotpCode,
   parseTotpInput,
 } from "./vaultSecurity";
+
+export { VaultIntegrityError };
 
 interface StoredVaultEntry {
   id: string;
@@ -49,6 +61,7 @@ export class VaultStore {
   private readonly injectedDatabase?: VizzardDatabasePort;
   private readonly ownerId: string;
   private readonly cipher?: VaultCipherAdapter;
+  private masterKey: Buffer | undefined;
   private entries: StoredVaultEntry[] = [];
   private migratedLegacyJson = false;
 
@@ -230,6 +243,47 @@ export class VaultStore {
     });
   }
 
+  private upsertEntryRow(entry: StoredVaultEntry): void {
+    if (this.injectedDatabase?.isClosed()) return;
+    this.withDatabase((db) => {
+      db.primary.run(
+        `INSERT INTO vault_entries(
+           id, owner_id, workspace_id, label, origin, username_hint,
+           ciphertext, totp_ciphertext, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           workspace_id = excluded.workspace_id,
+           label = excluded.label,
+           origin = excluded.origin,
+           username_hint = excluded.username_hint,
+           ciphertext = excluded.ciphertext,
+           totp_ciphertext = excluded.totp_ciphertext,
+           updated_at = excluded.updated_at
+         WHERE vault_entries.owner_id = excluded.owner_id`,
+        entry.id,
+        this.ownerId,
+        entry.workspaceId,
+        entry.origin,
+        entry.origin,
+        entry.username,
+        entry.encryptedPassword,
+        entry.encryptedTotp ?? null,
+        String(entry.updatedAt),
+      );
+    });
+  }
+
+  private deleteEntryRow(entryId: string): void {
+    if (this.injectedDatabase?.isClosed()) return;
+    this.withDatabase((db) => {
+      db.primary.run(
+        "DELETE FROM vault_entries WHERE owner_id = ? AND id = ?",
+        this.ownerId,
+        entryId,
+      );
+    });
+  }
+
   private flushAllEntries(): void {
     if (this.injectedDatabase?.isClosed()) return;
     this.withDatabase((db) => {
@@ -256,40 +310,43 @@ export class VaultStore {
     });
   }
 
-  private encrypt(plain: string): string {
+  private getKeyProtector(): VaultKeyProtector {
+    return {
+      isAvailable: () => this.isEncryptionAvailable(),
+      wrap: (plainBase64: string) => {
+        if (this.cipher) return this.cipher.encrypt(plainBase64);
+        return safeStorage.encryptString(plainBase64).toString("base64");
+      },
+      unwrap: (wrappedBlob: string) => {
+        if (this.cipher) return this.cipher.decrypt(wrappedBlob);
+        return safeStorage.decryptString(Buffer.from(wrappedBlob, "base64"));
+      },
+    };
+  }
+
+  private ensureMasterKey(): Buffer {
+    if (this.masterKey) return this.masterKey;
+    const loaded = this.withDatabase((db) =>
+      loadOrInitVaultKey(db, this.ownerId, this.getKeyProtector()),
+    );
+    this.masterKey = loaded;
+    return loaded;
+  }
+
+  private encryptField(
+    entryId: string,
+    fieldName: "password" | "totp" | "mcp_secret",
+    origin: string,
+    plain: string,
+  ): string {
     if (!this.isEncryptionAvailable()) {
       throw new Error("OS encryption is unavailable. Vizzard did not save the password or 2FA secret.");
     }
-    if (this.cipher) {
-      return this.cipher.encrypt(plain);
-    }
-    const buf = safeStorage.encryptString(plain);
-    return buf.toString("base64");
+    const key = this.ensureMasterKey();
+    return sealOriginBoundField(key, this.ownerId, entryId, fieldName, origin, plain);
   }
 
-  private reencryptLegacyEntriesWhenAvailable(): void {
-    if (!this.isEncryptionAvailable()) return;
-    let changed = false;
-    for (const entry of this.entries) {
-      if (entry.encryptedPassword.startsWith("plain:")) {
-        const plain = this.decrypt(entry.encryptedPassword);
-        if (plain) {
-          entry.encryptedPassword = this.encrypt(plain);
-          changed = true;
-        }
-      }
-      if (entry.encryptedTotp?.startsWith("plain:")) {
-        const plain = this.decrypt(entry.encryptedTotp);
-        if (plain) {
-          entry.encryptedTotp = this.encrypt(plain);
-          changed = true;
-        }
-      }
-    }
-    if (changed) this.flushAllEntries();
-  }
-
-  private decrypt(blob: string): string {
+  private decryptLegacy(blob: string): string {
     if (blob.startsWith("plain:")) {
       return Buffer.from(blob.slice("plain:".length), "base64").toString("utf8");
     }
@@ -304,6 +361,93 @@ export class VaultStore {
       return safeStorage.decryptString(buf);
     } catch {
       return "";
+    }
+  }
+
+  private decryptField(
+    entryId: string,
+    fieldName: "password" | "totp" | "mcp_secret",
+    origin: string,
+    blob: string,
+  ): string {
+    if (isOriginAadEnvelope(blob)) {
+      if (!this.isEncryptionAvailable()) {
+        throw new VaultIntegrityError("OS encryption is unavailable to unlock vault records.");
+      }
+      const key = this.ensureMasterKey();
+      return openOriginBoundField(key, this.ownerId, entryId, fieldName, origin, blob);
+    }
+    if (isAadEnvelope(blob)) {
+      if (!this.isEncryptionAvailable()) {
+        throw new VaultIntegrityError("OS encryption is unavailable to unlock vault records.");
+      }
+      const key = this.ensureMasterKey();
+      return openBoundField(key, this.ownerId, entryId, fieldName, blob);
+    }
+    return this.decryptLegacy(blob);
+  }
+
+  private reencryptLegacyEntriesWhenAvailable(): void {
+    if (!this.isEncryptionAvailable()) return;
+    if (this.injectedDatabase?.isClosed()) return;
+    let changed = false;
+    for (const entry of this.entries) {
+      if (!isOriginAadEnvelope(entry.encryptedPassword)) {
+        try {
+          const plain = isAadEnvelope(entry.encryptedPassword)
+            ? this.decryptField(entry.id, "password", entry.origin, entry.encryptedPassword)
+            : this.decryptLegacy(entry.encryptedPassword);
+          if (plain) {
+            entry.encryptedPassword = this.encryptField(entry.id, "password", entry.origin, plain);
+            changed = true;
+          }
+        } catch {
+          // Leave tampered aad1 rows untouched so reads fail closed with VaultIntegrityError.
+        }
+      }
+      if (entry.encryptedTotp && !isOriginAadEnvelope(entry.encryptedTotp)) {
+        try {
+          const plain = isAadEnvelope(entry.encryptedTotp)
+            ? this.decryptField(entry.id, "totp", entry.origin, entry.encryptedTotp)
+            : this.decryptLegacy(entry.encryptedTotp);
+          if (plain) {
+            entry.encryptedTotp = this.encryptField(entry.id, "totp", entry.origin, plain);
+            changed = true;
+          }
+        } catch {
+          // Leave tampered aad1 rows untouched so reads fail closed with VaultIntegrityError.
+        }
+      }
+    }
+    if (changed) this.flushAllEntries();
+
+    try {
+      this.withDatabase((db) => {
+        const rows = db.primary.all<{ id: string; endpoint: string; credentials_ciphertext: string }>(
+          "SELECT id, endpoint, credentials_ciphertext FROM mcp_connections WHERE owner_id = ?",
+          this.ownerId,
+        );
+        for (const row of rows) {
+          if (isOriginAadEnvelope(row.credentials_ciphertext)) continue;
+          try {
+            const plain = isAadEnvelope(row.credentials_ciphertext)
+              ? this.decryptField(row.id, "mcp_secret", row.endpoint, row.credentials_ciphertext)
+              : this.decryptLegacy(row.credentials_ciphertext);
+            if (!plain) continue;
+            const resealed = this.encryptField(row.id, "mcp_secret", row.endpoint, plain);
+            db.primary.run(
+              "UPDATE mcp_connections SET credentials_ciphertext = ? WHERE owner_id = ? AND id = ?",
+              resealed,
+              this.ownerId,
+              row.id,
+            );
+          } catch {
+            // Leave tampered connector rows untouched so listMcpConnections omits them.
+          }
+        }
+      });
+    } catch {
+      // Non-fatal MCP upgrade failure; existing rows remain intact.
     }
   }
 
@@ -324,7 +468,13 @@ export class VaultStore {
       const result: StoredMcpConnection[] = [];
       for (const row of rows) {
         if (row.auth_type !== "none" && row.auth_type !== "bearer" && row.auth_type !== "oauth") continue;
-        const plain = this.decrypt(row.credentials_ciphertext);
+        let plain = "";
+        try {
+          plain = this.decryptField(row.id, "mcp_secret", row.endpoint, row.credentials_ciphertext);
+        } catch {
+          // Tampered or AAD-mismatched connector secrets are omitted and must be reconnected.
+          continue;
+        }
         try {
           const value = JSON.parse(plain) as { ownerId?: string; connectionId?: string; secret?: string };
           if (
@@ -353,11 +503,16 @@ export class VaultStore {
       throw new Error("OS encryption is unavailable. Vizzard cannot store MCP credentials securely.");
     }
     const timestamp = Date.now();
-    const ciphertext = this.encrypt(JSON.stringify({
-      ownerId: this.ownerId,
-      connectionId: connection.id,
-      secret: connection.secret,
-    }));
+    const ciphertext = this.encryptField(
+      connection.id,
+      "mcp_secret",
+      connection.endpoint,
+      JSON.stringify({
+        ownerId: this.ownerId,
+        connectionId: connection.id,
+        secret: connection.secret,
+      }),
+    );
     this.withDatabase((db) => {
       db.primary.run(
         `INSERT INTO mcp_connections(id,owner_id,name,endpoint,auth_type,credentials_ciphertext,updated_at)
@@ -393,18 +548,34 @@ export class VaultStore {
       .filter((e) => !workspaceId || e.workspaceId === workspaceId)
       .sort((a, b) => b.updatedAt - a.updatedAt);
 
-    const healthMap = auditVaultPasswords(
-      filtered.map((e) => ({
-        id: e.id,
-        password: this.decrypt(e.encryptedPassword),
-        updatedAt: e.updatedAt,
-      })),
-    );
+    const integrityFailures = new Set<string>();
+    const auditInputs: Array<{ id: string; password: string; updatedAt: number }> = [];
+    for (const e of filtered) {
+      try {
+        auditInputs.push({
+          id: e.id,
+          password: this.decryptField(e.id, "password", e.origin, e.encryptedPassword),
+          updatedAt: e.updatedAt,
+        });
+      } catch {
+        integrityFailures.add(e.id);
+        auditInputs.push({ id: e.id, password: "", updatedAt: e.updatedAt });
+      }
+    }
+    const healthMap = auditVaultPasswords(auditInputs);
 
     return filtered.map((e) => {
-      const secret = e.encryptedTotp ? this.decrypt(e.encryptedTotp) : "";
+      let secret = "";
+      if (e.encryptedTotp) {
+        try {
+          secret = this.decryptField(e.id, "totp", e.origin, e.encryptedTotp);
+        } catch {
+          integrityFailures.add(e.id);
+        }
+      }
       const totp = secret ? generateTotpCode(secret) : null;
       const health = healthMap.get(e.id);
+      const compromised = integrityFailures.has(e.id);
       return {
         id: e.id,
         workspaceId: e.workspaceId,
@@ -413,7 +584,11 @@ export class VaultStore {
         updatedAt: e.updatedAt,
         hasTotp: Boolean(secret),
         ...(totp ? { totpCode: totp.code, totpRemainingSec: totp.remainingSec } : {}),
-        ...(health ? { health: health.status, healthReasons: health.reasons } : {}),
+        ...(compromised
+          ? { health: "weak" as const, healthReasons: ["Encrypted entry failed integrity check"] }
+          : health
+            ? { health: health.status, healthReasons: health.reasons }
+            : {}),
       };
     });
   }
@@ -425,21 +600,21 @@ export class VaultStore {
     if (!trimmed) {
       delete found.encryptedTotp;
       found.updatedAt = Date.now();
-      this.flushAllEntries();
+      this.upsertEntryRow(found);
       return true;
     }
     const parsed = parseTotpInput(trimmed);
     if (!parsed) return false;
-    found.encryptedTotp = this.encrypt(parsed);
+    found.encryptedTotp = this.encryptField(found.id, "totp", found.origin, parsed);
     found.updatedAt = Date.now();
-    this.flushAllEntries();
+    this.upsertEntryRow(found);
     return true;
   }
 
   getTotpCode(entryId: string): { code: string; remainingSec: number } | null {
     const found = this.entries.find((e) => e.id === entryId);
     if (!found?.encryptedTotp) return null;
-    const secret = this.decrypt(found.encryptedTotp);
+    const secret = this.decryptField(found.id, "totp", found.origin, found.encryptedTotp);
     if (!secret) return null;
     return generateTotpCode(secret);
   }
@@ -451,8 +626,10 @@ export class VaultStore {
         workspaceId: e.workspaceId,
         origin: e.origin,
         username: e.username,
-        password: this.decrypt(e.encryptedPassword),
-        totpSecret: e.encryptedTotp ? this.decrypt(e.encryptedTotp) : undefined,
+        password: this.decryptField(e.id, "password", e.origin, e.encryptedPassword),
+        totpSecret: e.encryptedTotp
+          ? this.decryptField(e.id, "totp", e.origin, e.encryptedTotp)
+          : undefined,
         updatedAt: e.updatedAt,
       }));
     return encryptVaultBackup(
@@ -492,24 +669,32 @@ export class VaultStore {
         (e) => e.workspaceId === wsId && e.origin === cleanOrigin && e.username === cleanUser,
       );
       if (existing) {
-        existing.encryptedPassword = this.encrypt(item.password);
+        existing.encryptedPassword = this.encryptField(
+          existing.id,
+          "password",
+          cleanOrigin,
+          item.password,
+        );
         if (item.totpSecret) {
           const valid = parseTotpInput(item.totpSecret);
-          if (valid) existing.encryptedTotp = this.encrypt(valid);
+          if (valid) {
+            existing.encryptedTotp = this.encryptField(existing.id, "totp", cleanOrigin, valid);
+          }
         }
         existing.updatedAt = item.updatedAt || Date.now();
         updated += 1;
       } else {
-        const encryptedTotp =
-          item.totpSecret && parseTotpInput(item.totpSecret)
-            ? this.encrypt(parseTotpInput(item.totpSecret)!)
-            : undefined;
+        const entryId = `vault-${crypto.randomUUID().slice(0, 8)}`;
+        const validTotp = item.totpSecret ? parseTotpInput(item.totpSecret) : null;
+        const encryptedTotp = validTotp
+          ? this.encryptField(entryId, "totp", cleanOrigin, validTotp)
+          : undefined;
         this.entries.unshift({
-          id: `vault-${crypto.randomUUID().slice(0, 8)}`,
+          id: entryId,
           workspaceId: wsId,
           origin: cleanOrigin,
           username: cleanUser,
-          encryptedPassword: this.encrypt(item.password),
+          encryptedPassword: this.encryptField(entryId, "password", cleanOrigin, item.password),
           ...(encryptedTotp ? { encryptedTotp } : {}),
           updatedAt: item.updatedAt || Date.now(),
         });
@@ -526,14 +711,13 @@ export class VaultStore {
     const cleanOrigin = origin.trim();
     const cleanUser = username.trim();
     const now = Date.now();
-    const encryptedPassword = this.encrypt(password);
     const existing = this.entries.find(
       (e) => e.workspaceId === workspaceId && e.origin === cleanOrigin && e.username === cleanUser,
     );
     if (existing) {
-      existing.encryptedPassword = encryptedPassword;
+      existing.encryptedPassword = this.encryptField(existing.id, "password", cleanOrigin, password);
       existing.updatedAt = now;
-      this.flushAllEntries();
+      this.upsertEntryRow(existing);
       return {
         id: existing.id,
         workspaceId: existing.workspaceId,
@@ -542,8 +726,10 @@ export class VaultStore {
         updatedAt: existing.updatedAt,
       };
     }
+    const entryId = `vault-${crypto.randomUUID().slice(0, 8)}`;
+    const encryptedPassword = this.encryptField(entryId, "password", cleanOrigin, password);
     const created: StoredVaultEntry = {
-      id: `vault-${crypto.randomUUID().slice(0, 8)}`,
+      id: entryId,
       workspaceId,
       origin: cleanOrigin,
       username: cleanUser,
@@ -551,7 +737,7 @@ export class VaultStore {
       updatedAt: now,
     };
     this.entries.unshift(created);
-    this.flushAllEntries();
+    this.upsertEntryRow(created);
     return {
       id: created.id,
       workspaceId: created.workspaceId,
@@ -568,7 +754,7 @@ export class VaultStore {
       workspaceId: found.workspaceId,
       origin: found.origin,
       username: found.username,
-      password: this.decrypt(found.encryptedPassword),
+      password: this.decryptField(found.id, "password", found.origin, found.encryptedPassword),
     };
   }
 
@@ -585,12 +771,14 @@ export class VaultStore {
     return this.entries
       .filter((e) => e.workspaceId === workspaceId && e.origin === origin)
       .map((e) => {
-        const secret = e.encryptedTotp ? this.decrypt(e.encryptedTotp) : "";
+        const secret = e.encryptedTotp
+          ? this.decryptField(e.id, "totp", e.origin, e.encryptedTotp)
+          : "";
         const totp = secret ? generateTotpCode(secret) : null;
         return {
           id: e.id,
           username: e.username,
-          password: this.decrypt(e.encryptedPassword),
+          password: this.decryptField(e.id, "password", e.origin, e.encryptedPassword),
           ...(totp ? { totpCode: totp.code, totpRemainingSec: totp.remainingSec } : {}),
         };
       });
@@ -600,7 +788,7 @@ export class VaultStore {
     const before = this.entries.length;
     this.entries = this.entries.filter((e) => e.id !== entryId);
     if (this.entries.length === before) return false;
-    this.flushAllEntries();
+    this.deleteEntryRow(entryId);
     return true;
   }
 

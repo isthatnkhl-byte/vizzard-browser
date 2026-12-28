@@ -81,8 +81,12 @@ import {
   ensureSessionHooks,
   flushTouchedWorkspaceSessions,
   getIncognitoSession,
+  getNativeElectronUserAgent,
   getWorkspaceSession,
+  isGoogleAuthSignInUrl,
   isProtectedIdentityHost,
+  isYouTubePlaybackUrl,
+  setNativeElectronUserAgent,
 } from "./browser/sessionManager";
 import { SiteInfoPopoverController } from "./browser/siteInfoPopover";
 import { OmniboxSuggestOverlayController } from "./browser/omniboxSuggestOverlay";
@@ -2401,6 +2405,9 @@ function createAppWindow(shellState: DesktopShellState): void {
   });
   ipc.handle("tabs:set-viewport", (p) => {
     if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized()) return;
+    if (typeof p.hidden === "boolean") {
+      tabPool.setBootSplashHidden(p.hidden);
+    }
     if (p.primary.width < 40 || p.primary.height < 40) return;
     tabPool.setViewportRects(p.primary, p.secondary, p.panes);
   });
@@ -2863,11 +2870,26 @@ function createAppWindow(shellState: DesktopShellState): void {
     }, 30_000);
     return { ok: true };
   });
-  ipc.handle("vault:fill-active", (p) => {
+  ipc.handle("vault:fill-active", async (p) => {
     const creds = vault.getCredentials(p.entryId);
     const active = tabPool.getActiveTab();
     const wc = active?.view?.webContents;
-    if (!creds || !wc || wc.isDestroyed()) return { ok: false };
+    if (!creds || !active || !wc || wc.isDestroyed()) return { ok: false };
+    if (creds.password) {
+      active.agentDOM.addSecrets([creds.password]);
+    }
+    // Route password-only fills through the vz-private isolated world with exact-origin binding
+    if (!creds.username && creds.password && active.currentUrl.startsWith("https://")) {
+      const injected = await active.agentDOM
+        .injectPrivateValue({
+          origin: active.currentUrl,
+          value: creds.password,
+          mode: "insert",
+          isSecret: true,
+        })
+        .catch(() => null);
+      if (injected?.ok) return { ok: true };
+    }
     wc.send("vizzard:vault-fill", {
       username: creds.username,
       password: creds.password,
@@ -3196,6 +3218,35 @@ function createAppWindow(shellState: DesktopShellState): void {
       if (action.type === "fill" && typeof action.entryId === "string") {
         const creds = vault.getCredentials(action.entryId);
         if (!creds) return;
+        if (creds.password) {
+          targetTab.agentDOM.addSecrets([creds.password]);
+        }
+        if (!creds.username && creds.password && targetTab.currentUrl.startsWith("https://")) {
+          void targetTab.agentDOM
+            .injectPrivateValue({
+              origin: targetTab.currentUrl,
+              value: creds.password,
+              mode: "insert",
+              isSecret: true,
+            })
+            .then((res) => {
+              if (!res.ok && !wc.isDestroyed()) {
+                wc.send("vizzard:vault-fill", {
+                  username: creds.username,
+                  password: creds.password,
+                });
+              }
+            })
+            .catch(() => {
+              if (!wc.isDestroyed()) {
+                wc.send("vizzard:vault-fill", {
+                  username: creds.username,
+                  password: creds.password,
+                });
+              }
+            });
+          return;
+        }
         wc.send("vizzard:vault-fill", {
           username: creds.username,
           password: creds.password,
@@ -3204,6 +3255,27 @@ function createAppWindow(shellState: DesktopShellState): void {
         const totp = vault.getTotpCode(action.entryId);
         if (!totp) return;
         clipboard.writeText(totp.code);
+        targetTab.agentDOM.addSecrets([totp.code]);
+        if (targetTab.currentUrl.startsWith("https://")) {
+          void targetTab.agentDOM
+            .injectPrivateValue({
+              origin: targetTab.currentUrl,
+              value: totp.code,
+              mode: "insert",
+              isSecret: true,
+            })
+            .then((res) => {
+              if (!res.ok && !wc.isDestroyed()) {
+                wc.send("vizzard:otp-fill", { code: totp.code });
+              }
+            })
+            .catch(() => {
+              if (!wc.isDestroyed()) {
+                wc.send("vizzard:otp-fill", { code: totp.code });
+              }
+            });
+          return;
+        }
         wc.send("vizzard:otp-fill", { code: totp.code });
       } else if (action.type === "generate") {
         wc.send("vizzard:vault-fill-generated", {
@@ -3684,11 +3756,17 @@ function createAppWindow(shellState: DesktopShellState): void {
       const wsHint =
         sourceTab?.workspaceId ??
         (senderSession === getIncognitoSession() ? INCOGNITO_WORKSPACE_ID : undefined);
-      const uaDataShim = buildChromeUserAgentDataShimScript(process.versions.chrome || "136.0.0.0");
+      const isYtPlayback =
+        !isGoogleAuthSignInUrl(frameUrl) &&
+        (isYouTubePlaybackUrl(topUrl) || isYouTubePlaybackUrl(frameUrl));
+      const uaDataShim = isYtPlayback
+        ? ""
+        : buildChromeUserAgentDataShimScript(process.versions.chrome || "136.0.0.0");
       const fpScript = senderSession
         ? vpnManager.getFingerprintScriptForSession(senderSession, wsHint)
         : "";
-      event.returnValue = fpScript ? `${uaDataShim}\n${fpScript}` : uaDataShim;
+      event.returnValue =
+        uaDataShim && fpScript ? `${uaDataShim}\n${fpScript}` : uaDataShim || fpScript;
     } catch {
       event.returnValue = "";
     }
@@ -5492,10 +5570,8 @@ function createAppWindow(shellState: DesktopShellState): void {
         ev.preventDefault();
       }
     });
-    // Strip Electron from UA so YouTube Music serves its full web app
-    const rawUa = ytMusicView.webContents.getUserAgent();
-    const cleanUa = normalizeUserAgentHeader(rawUa);
-    ytMusicView.webContents.setUserAgent(cleanUa);
+    // Keep native Electron UA on YouTube Music so SABR/UMP media attestation stays consistent
+    ytMusicView.webContents.setUserAgent(getNativeElectronUserAgent());
     ytMusicView.setVisible(false);
     void ytMusicView.webContents.loadURL("https://music.youtube.com");
     if (mainWindow) mainWindow.contentView.addChildView(ytMusicView);
@@ -5532,6 +5608,10 @@ function createAppWindow(shellState: DesktopShellState): void {
       ytMusicView.setBounds(getYtMusicBounds());
     }
   });
+
+  // Keep native tab WebContentsViews hidden while the renderer startup splash plays
+  // so restored web tabs never paint over the splash animation.
+  tabPool.setBootSplashHidden(true);
 
   // Restore persisted tabs per workspace (non-active tabs stay hibernated until focused)
   const activeWsAtBoot = IS_INCOGNITO_PROCESS
@@ -5683,6 +5763,9 @@ function createAppWindow(shellState: DesktopShellState): void {
   };
   uiView.webContents.once("did-finish-load", revealWindowOnce);
   setTimeout(revealWindowOnce, 220);
+  // Safety net: ensure tabs are never left hidden if renderer boot signal fails.
+  const bootRevealFallbackTimer = setTimeout(() => tabPool.setBootSplashHidden(false), 4_500);
+  bootRevealFallbackTimer.unref?.();
 
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
   if (devServerUrl) {
@@ -5779,6 +5862,8 @@ function runMainProcess(): void {
     return;
   }
 
+  // Capture Electron's authentic UA for YouTube SABR/UMP playback before stripping it globally
+  setNativeElectronUserAgent(app.userAgentFallback);
   // Strip Electron/Vizzard from global UA fallback before any session/worker initializes
   const cleanFallbackUa = normalizeUserAgentHeader(app.userAgentFallback);
   if (cleanFallbackUa) {

@@ -124,7 +124,17 @@ async function requestOnce(
         const status = response.statusCode ?? 502;
         if (status >= 300 && status < 400) {
           const location = response.headers.location;
+          const redirectHeaders = new Headers();
+          for (const [name, value] of Object.entries(response.headers)) {
+            if (!allowLoopback && name.toLowerCase() === "set-cookie") continue;
+            if (typeof value === "string") redirectHeaders.set(name, value);
+            else if (Array.isArray(value)) for (const item of value) redirectHeaders.append(name, item);
+          }
           response.destroy();
+          if (init.redirect === "manual") {
+            finish(() => resolve(new Response(null, { status, headers: redirectHeaders })));
+            return;
+          }
           if (!location || redirectsLeft <= 0 || init.redirect === "error") {
             finish(() => reject(new Error("The MCP endpoint redirected; configure its final HTTPS URL directly.")));
             return;
@@ -190,7 +200,12 @@ export const safeRemoteFetch: typeof fetch = async (input, init = {}) => {
     headers: request.headers,
     body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body,
     signal: request.signal,
-    redirect: requestedRedirect === "error" ? "error" : "manual",
+    redirect:
+      requestedRedirect === "error"
+        ? "error"
+        : requestedRedirect === "manual"
+          ? "manual"
+          : "follow",
   }, 5, { allowLoopback: true });
 };
 
@@ -214,7 +229,12 @@ export async function safePublicFetchResolved(
     headers,
     body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body,
     signal: request.signal,
-    redirect: requestedRedirect === "error" ? "error" : "manual",
+    redirect:
+      requestedRedirect === "error"
+        ? "error"
+        : requestedRedirect === "manual"
+          ? "manual"
+          : "follow",
   }, 5, { allowLoopback: false, pinnedAddress: opts.pinnedAddress, resolver: opts.resolver });
 }
 

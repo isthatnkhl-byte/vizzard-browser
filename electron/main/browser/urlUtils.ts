@@ -8,13 +8,16 @@ import {
   buildReaderUrl,
   isReaderSupportedDocument,
 } from "../documents/filePreview";
+import { redactSecretText } from "../security/redaction";
 
 const PROTOCOL_REGEX = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const DANGEROUS_SCHEME_REGEX = /^(javascript|vbscript|jscript|livescript|ms-msdt|search-ms):/i;
 const HOST_PORT_REGEX =
   /^(?:(?:https?|ftp):\/\/)?(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,})(?::\d+)?(?:\/[^\s]*)?$/;
 const SENSITIVE_PARAM_REGEX =
-  /(token|auth|sess(?:ion)?|jwt|bearer|sig|signature|key|secret|password|otp|code|access|refresh|api[_-]?key|nonce)/i;
+  /^(?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|oauth[-_]?token|client[-_]?secret|secret|token|code|state|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|password|auth|session|sess|otp|nonce|jwt|bearer)$/i;
+const SENSITIVE_HASH_PARAM_REGEX =
+  /(?:^|[#&?;])(?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|oauth[-_]?token|client[-_]?secret|secret|token|code|state|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|password|auth|session|sess|otp|nonce|jwt|bearer)(?:=|$)/i;
 
 export function buildSearchUrl(
   query: string,
@@ -318,13 +321,15 @@ export function redactSensitiveUrlParams(rawUrl: string): string {
         cleaned.append(k, v);
       }
     }
+    parsed.username = "";
+    parsed.password = "";
     parsed.search = cleaned.toString() ? `?${cleaned.toString()}` : "";
-    if (parsed.hash && /(token|auth|jwt|bearer|access|refresh)/i.test(parsed.hash)) {
+    if (parsed.hash && SENSITIVE_HASH_PARAM_REGEX.test(parsed.hash)) {
       parsed.hash = "";
     }
     return parsed.toString();
   } catch {
-    return rawUrl;
+    return redactSecretText(rawUrl);
   }
 }
 

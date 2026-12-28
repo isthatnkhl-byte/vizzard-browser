@@ -513,7 +513,7 @@ export interface ArtifactService extends ArtifactStorePort {
 export function createArtifactService(options: ArtifactStoreOptions): ArtifactService {
   const maxBytes = objectLimit(options.maxBytes ?? MAX_ARTIFACT_BYTES);
   const allowedMimes = options.allowedMimeTypes ?? DEFAULT_ALLOWED_ARTIFACT_MIMES;
-  const ownerId = options.ownerId ?? "local-owner";
+  const ownerId = options.ownerId ?? "owner-local";
   const now = options.now ?? (() => Date.now());
   const artifactsRoot = path.resolve(options.dataDir, "artifacts");
   fs.mkdirSync(artifactsRoot, { recursive: true, mode: 0o700 });

@@ -442,19 +442,14 @@ export function isRetryableModelFailure(failure: ModelFailure): boolean {
   );
 }
 
+import { redactSecretText as redactMultiLayerSecretText } from "../security/redaction";
+
 /**
- * Strips known secrets (API keys, query-param keys, bearer tokens) from error text.
+ * Strips known secrets (API keys, query-param keys, bearer/basic tokens, PEM keys, JWTs, Luhn cards)
+ * from error and log text.
  */
 export function redactSecretText(text: string, secrets: readonly string[] = []): string {
-  let out = text
-    .replace(/([?&](?:key|api_key|token|access_token)=)[^&\s"']+/gi, "$1[redacted]")
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[redacted]");
-  for (const secret of secrets) {
-    if (secret && secret.length >= 4) {
-      out = out.replaceAll(secret, "[redacted]");
-    }
-  }
-  return out;
+  return redactMultiLayerSecretText(text, secrets, { minimumSecretLength: 4 });
 }
 
 export function toModelRequestError(

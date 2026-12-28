@@ -18,6 +18,7 @@ export interface DomainPolicy {
   maxDelayMs: number;
   heatDecayMs: number;
   maxPerDay: number;
+  maxPerTenMin?: number;
   maxConcurrentPages: number;
 }
 
@@ -37,6 +38,7 @@ export const PROTECTED_DOMAINS: Record<string, DomainPolicy> = {
     maxDelayMs: 20_000,
     heatDecayMs: 30_000,
     maxPerDay: 140,
+    maxPerTenMin: 30,
     maxConcurrentPages: 4,
   },
   "google.com": {
@@ -45,6 +47,7 @@ export const PROTECTED_DOMAINS: Record<string, DomainPolicy> = {
     maxDelayMs: 10_000,
     heatDecayMs: 20_000,
     maxPerDay: 300,
+    maxPerTenMin: 60,
     maxConcurrentPages: 6,
   },
   "crunchbase.com": {
@@ -53,6 +56,7 @@ export const PROTECTED_DOMAINS: Record<string, DomainPolicy> = {
     maxDelayMs: 24_000,
     heatDecayMs: 45_000,
     maxPerDay: 50,
+    maxPerTenMin: 20,
     maxConcurrentPages: 3,
   },
 };
@@ -747,8 +751,9 @@ export class AgentRateLimiter {
       this.store.pushRateAlert(msg);
       return msg;
     }
-    if (li && recentTenMin + 1 >= 30) {
-      const msg = `Burst notice: ${recentTenMin + 1} LinkedIn navigations in the last 10 minutes.`;
+    if (policy.maxPerTenMin && recentTenMin + 1 >= policy.maxPerTenMin) {
+      const label = li ? "LinkedIn" : domain;
+      const msg = `Burst notice: ${recentTenMin + 1} ${label} navigations in the last 10 minutes.`;
       this.store.pushRateAlert(msg);
       return msg;
     }

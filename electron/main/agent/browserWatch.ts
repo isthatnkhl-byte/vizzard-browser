@@ -7,6 +7,14 @@ import type { CdpSessionController } from "../browser/cdpSession";
 
 export const MAX_BROWSER_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_TEXT_WAIT_TIMEOUT_MS = 12_000;
+export const DEFAULT_NETWORK_IDLE_TIMEOUT_MS = 1_500;
+export const DEFAULT_NETWORK_IDLE_QUIET_MS = 250;
+export const IDLE_TRACKED_RESOURCE_TYPES = new Set([
+  "XHR",
+  "Fetch",
+  "Script",
+  "Document",
+]);
 const MAX_DOWNLOAD_FILENAME_UTF8 = 218;
 
 export interface QuarantinedDownload {
@@ -286,9 +294,11 @@ export async function waitForElectronDownloadItem(
     getFilename?: () => string;
     getSavePath?: () => string;
     getTotalBytes?: () => number;
+    getReceivedBytes?: () => number;
     getURL?: () => string;
     getMimeType?: () => string;
     once: (event: string, listener: (...args: unknown[]) => void) => unknown;
+    on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
     off?: (event: string, listener: (...args: unknown[]) => void) => unknown;
     cancel?: () => void;
   },
@@ -296,9 +306,22 @@ export async function waitForElectronDownloadItem(
   signal?: AbortSignal,
   timeoutMs = 30_000,
   nameOverride?: string,
+  options?: {
+    redactUrl?: (raw: string) => string;
+    assertAllowedUrl?: (raw: string) => void;
+  },
 ): Promise<QuarantinedDownload> {
   if (signal?.aborted) {
     throw new DOMException("Download wait aborted", "AbortError");
+  }
+  const rawSourceUrl = item.getURL?.() || "";
+  if (rawSourceUrl && options?.assertAllowedUrl) {
+    try {
+      options.assertAllowedUrl(rawSourceUrl);
+    } catch (err) {
+      item.cancel?.();
+      throw err;
+    }
   }
   const initialTotal = item.getTotalBytes?.() ?? 0;
   if (initialTotal > MAX_BROWSER_DOWNLOAD_BYTES) {
@@ -313,6 +336,7 @@ export async function waitForElectronDownloadItem(
       settled = true;
       clearTimeout(timer);
       item.off?.("done", onDone);
+      item.off?.("updated", onUpdated);
       signal?.removeEventListener("abort", onAbort);
       if (err) reject(err);
       else resolve(savePath!);
@@ -320,6 +344,14 @@ export async function waitForElectronDownloadItem(
     const onAbort = () => {
       item.cancel?.();
       finish(new DOMException("Download aborted", "AbortError") as Error);
+    };
+    const onUpdated = () => {
+      const received = item.getReceivedBytes?.() ?? 0;
+      const total = item.getTotalBytes?.() ?? 0;
+      if (received > MAX_BROWSER_DOWNLOAD_BYTES || total > MAX_BROWSER_DOWNLOAD_BYTES) {
+        item.cancel?.();
+        finish(new Error("Download exceeds 50 MiB safety limit."));
+      }
     };
     const onDone = (_ev: unknown, state: unknown) => {
       if (state === "completed") {
@@ -339,13 +371,19 @@ export async function waitForElectronDownloadItem(
     }, timeoutMs);
 
     signal?.addEventListener("abort", onAbort, { once: true });
+    item.on?.("updated", onUpdated);
     item.once("done", onDone);
   });
 
+  const safeSourceUrl = rawSourceUrl
+    ? options?.redactUrl
+      ? options.redactUrl(rawSourceUrl)
+      : rawSourceUrl
+    : undefined;
   return await quarantine.adoptIncomingFile(finishedPath, {
     name: nameOverride || item.getFilename?.(),
     mimeType: item.getMimeType?.(),
-    sourceUrl: item.getURL?.(),
+    sourceUrl: safeSourceUrl,
   });
 }
 
@@ -368,21 +406,94 @@ function matchUrlCondition(currentUrl: string, expected: string | RegExp): boole
 
 /**
  * Builds the DOM probe script used by `waitForPageCondition` / `tab_wait`.
- * Normalizes whitespace and non-breaking spaces (`\u00a0`), checks code-editor
- * containers (Monaco `.view-lines`, CodeMirror `.cm-content`, Ace `.ace_editor`),
- * and walks open shadow roots for both `text` and `selector` conditions.
+ * Normalizes whitespace and non-breaking spaces (`\u00a0`), excludes invisible
+ * (`opacity: 0` / `visibility: hidden` / `display: none`) decoys when `checkVisibility`
+ * is available, walks open shadow roots and same-origin `iframe.contentDocument`s,
+ * and checks code-editor containers (Monaco `.view-lines`, CodeMirror `.cm-content`, Ace `.ace_editor`).
  */
 export function buildWaitProbeScript(text?: string, selector?: string): string {
   return `(() => {
     const normalize = (v) => String(v || '').replace(/[\\s\\u00a0]+/g, ' ').trim();
+    const isElementVisible = (el) => {
+      if (!el) return true;
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        try {
+          if (typeof getComputedStyle === 'function') {
+            const st = getComputedStyle(cur);
+            if (st && st.display === 'contents') {
+              cur = cur.parentElement;
+              continue;
+            }
+          }
+        } catch {}
+        if (typeof cur.checkVisibility === 'function') {
+          try {
+            return cur.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+          } catch {}
+        }
+        return true;
+      }
+      return true;
+    };
+    const isDocVisibleText = (doc, wantRaw, wantNorm) => {
+      if (!doc || !doc.body) return false;
+      const bodyInner = doc.body.innerText || '';
+      if (!bodyInner.includes(wantRaw) && !(wantNorm && normalize(bodyInner).includes(wantNorm))) {
+        return false;
+      }
+      if (
+        typeof doc.createTreeWalker === 'function' &&
+        typeof NodeFilter !== 'undefined'
+      ) {
+        try {
+          const visibleParts = [];
+          const visCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+          const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+          let count = 0;
+          for (let node = walker.nextNode(); node && count < 4000; node = walker.nextNode()) {
+            count += 1;
+            const raw = node.textContent;
+            if (!raw || !raw.trim()) continue;
+            const parent = node.parentElement;
+            if (!parent) continue;
+            let vis = visCache ? visCache.get(parent) : undefined;
+            if (vis === undefined) {
+              vis = isElementVisible(parent);
+              if (visCache) visCache.set(parent, vis);
+            }
+            if (vis) visibleParts.push(raw);
+          }
+          const joined = visibleParts.join(' ');
+          return joined.includes(wantRaw) || normalize(joined).includes(wantNorm);
+        } catch {}
+      }
+      return true;
+    };
     const roots = [document];
-    const seen = new Set();
+    const rootSeen = new Set([document]);
+    const elSeen = new Set();
     const queue = document.documentElement ? [document.documentElement] : [];
-    while (queue.length && seen.size < 2000) {
+    while (queue.length && elSeen.size < 2000) {
       const el = queue.shift();
-      if (!el || seen.has(el)) continue;
-      seen.add(el);
-      if (el.shadowRoot) roots.push(el.shadowRoot);
+      if (!el || elSeen.has(el)) continue;
+      elSeen.add(el);
+      if (el.shadowRoot && !rootSeen.has(el.shadowRoot)) {
+        rootSeen.add(el.shadowRoot);
+        roots.push(el.shadowRoot);
+      }
+      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+        try {
+          const childDoc = el.contentDocument;
+          if (childDoc && !rootSeen.has(childDoc)) {
+            rootSeen.add(childDoc);
+            roots.push(childDoc);
+            if (childDoc.documentElement && queue.length < 2000) {
+              queue.push(childDoc.documentElement);
+            }
+          }
+        } catch {}
+      }
       const children = el.children;
       if (children) {
         for (let i = 0; i < children.length && queue.length < 2000; i++) {
@@ -394,28 +505,32 @@ export function buildWaitProbeScript(text?: string, selector?: string): string {
     const wantNorm = wantText ? normalize(wantText) : '';
     let textOk = !wantText;
     if (!textOk) {
-      const bodyInner = document.body ? document.body.innerText : '';
-      if (bodyInner.includes(wantText) || (wantNorm && normalize(bodyInner).includes(wantNorm))) {
-        textOk = true;
-      }
-      if (!textOk && wantNorm) {
-        for (const root of roots) {
-          if (root !== document && normalize(root.textContent || '').includes(wantNorm)) {
+      for (let r = 0; r < roots.length; r++) {
+        const root = roots[r];
+        if (root.body && isDocVisibleText(root, wantText, wantNorm)) {
+          textOk = true;
+          break;
+        }
+        if (root !== document && !root.body) {
+          const host = root.host;
+          if ((!host || isElementVisible(host)) && normalize(root.textContent || '').includes(wantNorm)) {
             textOk = true;
             break;
           }
-          const editors = root.querySelectorAll
-            ? root.querySelectorAll('.monaco-editor .view-lines, .monaco-editor .view-line, .cm-content, .ace_editor, [role="code"]')
-            : [];
-          for (let i = 0; i < editors.length; i++) {
-            const edText = normalize(editors[i].textContent || '');
-            if (edText.includes(wantNorm)) {
-              textOk = true;
-              break;
-            }
-          }
-          if (textOk) break;
         }
+        const editors = root.querySelectorAll
+          ? root.querySelectorAll('.monaco-editor .view-lines, .monaco-editor .view-line, .cm-content, .ace_editor, [role="code"]')
+          : [];
+        for (let i = 0; i < editors.length; i++) {
+          const ed = editors[i];
+          if (!isElementVisible(ed)) continue;
+          const edText = normalize(ed.textContent || '');
+          if (edText.includes(wantNorm)) {
+            textOk = true;
+            break;
+          }
+        }
+        if (textOk) break;
       }
     }
     const wantSel = ${selector ? JSON.stringify(selector) : "''"};
@@ -448,7 +563,11 @@ export async function waitForPageCondition(
   signal?: AbortSignal,
 ): Promise<TabWaitResult> {
   const startedAt = Date.now();
-  const defaultWaitMs = options.text ? DEFAULT_TEXT_WAIT_TIMEOUT_MS : 5_000;
+  const defaultWaitMs = options.text
+    ? DEFAULT_TEXT_WAIT_TIMEOUT_MS
+    : options.load === "networkidle"
+      ? DEFAULT_NETWORK_IDLE_TIMEOUT_MS
+      : 5_000;
   const maxWaitMs = Math.min(30_000, Math.max(50, options.waitMs ?? defaultWaitMs));
 
   if (signal?.aborted) {
@@ -461,9 +580,12 @@ export async function waitForPageCondition(
   // 1. Load-state wait (`load` / `domcontentloaded` / `networkidle`)
   if (options.load) {
     if (options.load === "networkidle") {
-      const idleWindow = Math.max(200, Math.min(2000, options.idleMs ?? 500));
+      const idleWindow = Math.max(
+        100,
+        Math.min(2000, options.idleMs ?? DEFAULT_NETWORK_IDLE_QUIET_MS),
+      );
       const inflightIds = new Set<string>();
-      const longLivedRequestIds = new Set<string>();
+      const ignoredRequestIds = new Set<string>();
       let lastActivityAt = Date.now();
       const pollStart = Date.now();
       let unsubscribe: (() => void) | undefined;
@@ -474,23 +596,31 @@ export async function waitForPageCondition(
           if (!reqId) return;
           if (method === "Network.requestWillBeSent") {
             const requestType = typeof params.type === "string" ? params.type : "";
-            if (requestType === "EventSource" || requestType === "WebSocket") {
-              longLivedRequestIds.add(reqId);
+            const isTracked =
+              requestType === "" || IDLE_TRACKED_RESOURCE_TYPES.has(requestType);
+            if (!isTracked) {
+              ignoredRequestIds.add(reqId);
               inflightIds.delete(reqId);
             } else {
-              longLivedRequestIds.delete(reqId);
+              ignoredRequestIds.delete(reqId);
               inflightIds.add(reqId);
+              lastActivityAt = Date.now();
             }
-            lastActivityAt = Date.now();
           } else if (
             method === "Network.loadingFinished" ||
             method === "Network.loadingFailed" ||
             method === "Network.webSocketClosed"
           ) {
-            inflightIds.delete(reqId);
-            longLivedRequestIds.delete(reqId);
-            lastActivityAt = Date.now();
-          } else if (method === "Network.dataReceived" && !longLivedRequestIds.has(reqId)) {
+            const wasTracked = inflightIds.delete(reqId);
+            ignoredRequestIds.delete(reqId);
+            if (wasTracked) {
+              lastActivityAt = Date.now();
+            }
+          } else if (
+            method === "Network.dataReceived" &&
+            inflightIds.has(reqId) &&
+            !ignoredRequestIds.has(reqId)
+          ) {
             lastActivityAt = Date.now();
           }
         });

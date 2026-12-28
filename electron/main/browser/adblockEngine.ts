@@ -10,6 +10,7 @@ import {
 import type { Session, WebContents } from "electron";
 import type { AdblockStats, BlockedRequestLogEntry, ExtensionInfo } from "../../../shared/types";
 import { extractOnionLocationFromHeaders } from "../network/httpsOnlyGuard";
+import { assertPublicAgentUrl, isLiteralPrivateOrLocalUrl, publicLookup } from "../network/ssrfGuard";
 import { isAuthOrIdentityFlowUrl } from "./sessionManager";
 
 /**
@@ -1099,12 +1100,25 @@ export class AdblockEngine {
     this.statusKind = "updating";
     this.onChanged(this.getStats(null, ""));
     try {
-      const fetchHttpsText = (url: string, depth = 0): Promise<string> =>
-        new Promise((resolve) => {
-          if (depth > 4) return resolve("");
+      const fetchHttpsText = async (url: string, depth = 0): Promise<string> => {
+        if (depth > 4) return "";
+        let parsed: URL;
+        try {
+          parsed = new URL(url);
+        } catch {
+          return "";
+        }
+        if (parsed.protocol !== "https:" || isLiteralPrivateOrLocalUrl(parsed.href)) {
+          return "";
+        }
+        const ssrfCheck = await assertPublicAgentUrl(parsed.href);
+        if (!ssrfCheck.ok) {
+          return "";
+        }
+        return await new Promise<string>((resolve) => {
           const req = https.get(
-            url,
-            { headers: { "User-Agent": "Vizzard/1.1" }, timeout: 25000 },
+            parsed.href,
+            { headers: { "User-Agent": "Vizzard/1.1" }, timeout: 25000, lookup: publicLookup() },
             (res) => {
               if (
                 res.statusCode &&
@@ -1113,7 +1127,14 @@ export class AdblockEngine {
                 res.headers.location
               ) {
                 res.resume();
-                resolve(fetchHttpsText(new URL(res.headers.location, url).toString(), depth + 1));
+                let nextUrl: string;
+                try {
+                  nextUrl = new URL(res.headers.location, parsed).toString();
+                } catch {
+                  resolve("");
+                  return;
+                }
+                void fetchHttpsText(nextUrl, depth + 1).then(resolve, () => resolve(""));
                 return;
               }
               if (res.statusCode !== 200) {
@@ -1133,6 +1154,7 @@ export class AdblockEngine {
           });
           req.on("error", () => resolve(""));
         });
+      };
 
       const prebuiltFull = await FiltersEngine.fromPrebuiltFull(fetch);
       const extraTexts: string[] = [];

@@ -167,7 +167,7 @@ export function isLiteralPrivateOrLocalUrl(rawUrl: string): boolean {
   if (url.username || url.password) {
     return true;
   }
-  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (!host) return true;
   if (
     host === "localhost" ||

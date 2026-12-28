@@ -1,3 +1,6 @@
+// Portions adapted from n8n-io/nod (Copyright 2026 n8n GmbH, Apache-2.0).
+// Modified for Vizzard Browser (SQLite / Electron WebContentsView runtime). See NOTICE.
+
 import type {
   DecisionQuestion,
   TrustBasisSummary,
@@ -26,19 +29,17 @@ export interface TrustWordsInput extends Omit<TrustWords, "scheduledInstructions
  * or local private data and therefore must never auto-authorize as `'read'`.
  */
 export function opensContent(action: string | undefined): boolean {
+  const normalized = typeof action === "string" ? action.trim().toLowerCase() : "";
   return [
     "local_files_read",
     "local_files_import",
     "computer_open",
     "file_open",
-    "LOCAL_FILES_READ",
-    "LOCAL_FILES_IMPORT",
-    "COMPUTER_OPEN",
-  ].includes(action ?? "");
+  ].includes(normalized);
 }
 
 /**
- * Set of 10 owner-facing internal settings & orchestration mutations that can NEVER
+ * Set of 9 owner-facing internal settings & orchestration mutations that can NEVER
  * be classified as `'read'`, `'scheduleApproval'`, or `'standing'`.
  */
 export const ownSettings = new Set<string>([
@@ -47,7 +48,6 @@ export const ownSettings = new Set<string>([
   "schedule_pause",
   "schedule_cancel",
   "limits_update",
-  "bug_report_send",
   "notification_preferences_update",
   "memory_forget",
   "memory_control",
@@ -55,11 +55,12 @@ export const ownSettings = new Set<string>([
 ]);
 
 function canonicalSettingName(name: string): string {
-  return name.replace(/^(?:vizzard_|vz_)/i, "");
+  return name.trim().toLowerCase().replace(/^(?:vizzard_|vz_)/, "");
 }
 
 export function isOwnSettingMutation(name: string): boolean {
-  return ownSettings.has(name) || ownSettings.has(canonicalSettingName(name));
+  const normalized = name.trim().toLowerCase();
+  return ownSettings.has(normalized) || ownSettings.has(canonicalSettingName(name));
 }
 
 export type TrustBasisRejection =
@@ -72,33 +73,32 @@ export type TrustBasisRejection =
   | "replacement_requires_message";
 
 export function isOpenAction(name: string, args: Record<string, unknown>): boolean {
+  const normalized = name.trim().toLowerCase();
   const command = args.command;
   const canonical = canonicalSettingName(name);
+  const step = typeof args.step === "string" ? args.step.trim().toLowerCase() : "";
+  const commandAction =
+    command && typeof command === "object" && typeof (command as { action?: unknown }).action === "string"
+      ? (command as { action: string }).action.trim().toLowerCase()
+      : "";
   return (
     opensContent(name) ||
     ["tab_request_sign_in", "tab_upload", "vault_allow", "sign_in", "vz_sign_in", "vz_vault_allow"].includes(
-      name,
+      normalized,
     ) ||
     ["sign_in", "vault_allow"].includes(canonical) ||
-    (name === "tab_run" && args.step === "upload") ||
-    (["vizzard", "browser", "vz_browser"].includes(name) &&
-      (args.step === "upload" ||
-        (Boolean(command) &&
-          typeof command === "object" &&
-          "action" in (command as Record<string, unknown>) &&
-          (command as { action?: unknown }).action === "upload")))
+    (normalized === "tab_run" && step === "upload") ||
+    (["vizzard", "browser", "vz_browser"].includes(normalized) &&
+      (step === "upload" || commandAction === "upload"))
   );
 }
 
 export function rulesAllowed(name: string, args: Record<string, unknown>): boolean {
   const canonical = canonicalSettingName(name);
-  return (
-    canonical !== "bug_report_send" &&
-    !(
-      canonical === "notification_preferences_update" &&
-      ["rules", "currentRules", "notificationRule", "currentNotificationRule"].some(
-        (key) => key in args,
-      )
+  return !(
+    canonical === "notification_preferences_update" &&
+    ["rules", "currentRules", "notificationRule", "currentNotificationRule"].some(
+      (key) => key in args,
     )
   );
 }

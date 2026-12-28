@@ -560,7 +560,7 @@ export class AiAgentLoop {
   private onContinueResolvedHook?: (continueRunning: boolean) => void;
   private pendingSteer: string | null = null;
   private requestStartedAt = Date.now();
-  private lastActivityAt = Date.now();
+  private lastActivityAt = 0;
   private lastContextUsedTokens = 0;
   private lastCachedProvider: string | undefined;
   private lastCachedModel: string | undefined;
@@ -623,6 +623,7 @@ export class AiAgentLoop {
     this.toolExecutor.configureRuntimeAdapters?.({
       workflowScripts: this.workflowScripts,
       actionCache: this.actionCache,
+      contextOutput: this.contextOutput,
       runSubagents: (req) => this.runDelegatedSubagents(req),
     });
   }
@@ -650,9 +651,11 @@ export class AiAgentLoop {
       { role: "user", text: ctx.prompt || ctx.task.doneWhen, timestamp: Date.now() },
     ];
     const progress = createToolProgress(5);
+    const taskLoadedGroups = new Set(this.loadedToolGroups);
     const taskCtxPrompt = await this.buildPromptContext(null, ctx.signal, ai, {
       prompt: ctx.prompt || ctx.task.doneWhen,
       step: 0,
+      threadId: ctx.threadId,
       taskContext: {
         id: ctx.task.id,
         title: ctx.task.title,
@@ -671,7 +674,7 @@ export class AiAgentLoop {
       const stepTaskTools = buildActiveTools({
         baseTools: AGENT_TOOL_DEFINITIONS,
         externalTools: EXTERNAL_MCP_TOOL_DEFINITIONS,
-        loadedGroups: this.loadedToolGroups,
+        loadedGroups: taskLoadedGroups,
         hasExternalMcp: taskCtxPrompt.hasExternalMcp,
         includeLoadTool: true,
       });
@@ -699,6 +702,8 @@ export class AiAgentLoop {
           role: "assistant",
           text: finalText,
           turnId: ctx.turnId,
+          threadId: ctx.threadId,
+          source: "task",
           createdAt: Date.now(),
         });
         return { result: finalText, finishMessageId: msgId };
@@ -728,11 +733,11 @@ export class AiAgentLoop {
                 allTools: [...AGENT_TOOL_DEFINITIONS, ...EXTERNAL_MCP_TOOL_DEFINITIONS],
                 hasExternalMcp: taskCtxPrompt.hasExternalMcp,
               });
-              for (const g of res.loaded) this.loadedToolGroups.add(g);
+              for (const g of res.loaded) taskLoadedGroups.add(g);
               out = { output: res.output };
             } else {
               const lazyGroup = getToolGroupForName(tc.name);
-              if (lazyGroup) this.loadedToolGroups.add(lazyGroup);
+              if (lazyGroup) taskLoadedGroups.add(lazyGroup);
               out = await stepAdmissions.run((sig) =>
                 this.toolExecutor.execute({
                   toolCallId: tc.id,
@@ -856,18 +861,25 @@ export class AiAgentLoop {
     role: "user" | "assistant" | "system";
     text: string;
     turnId?: string;
+    threadId?: string;
+    source?: "user" | "chat" | "task";
     createdAt?: number;
   }): void {
     if (!this.database || this.database.isClosed() || !entry.text) return;
     try {
+      const targetThreadId = entry.threadId || this.sessionId;
       const iso = new Date(entry.createdAt ?? Date.now()).toISOString();
-      ensureSqliteThread(this.database, "owner-local", this.sessionId, iso);
+      const turnSource = entry.source ?? (entry.role === "user" ? "user" : "chat");
+      ensureSqliteThread(this.database, "owner-local", targetThreadId, iso);
       if (entry.turnId) {
+        const turnPrompt = entry.role === "user" ? entry.text : "";
         this.database.primary.run(
           `INSERT OR IGNORE INTO turns(id, owner_id, thread_id, source, prompt, status, created_at)
-           VALUES (?, 'owner-local', ?, 'chat', '', 'running', ?)`,
+           VALUES (?, 'owner-local', ?, ?, ?, 'running', ?)`,
           entry.turnId,
-          this.sessionId,
+          targetThreadId,
+          turnSource,
+          turnPrompt,
           iso,
         );
       }
@@ -877,10 +889,22 @@ export class AiAgentLoop {
         entry.id,
         entry.role,
         entry.text,
-        this.sessionId,
+        targetThreadId,
         entry.turnId ?? null,
         iso,
       );
+      if (entry.turnId && entry.role === "user" && turnSource === "user") {
+        this.database.primary.run(
+          `UPDATE turns
+           SET source = 'user',
+               prompt = CASE WHEN prompt = '' THEN ? ELSE prompt END,
+               message_id = COALESCE(message_id, ?)
+           WHERE id = ? AND owner_id = 'owner-local'`,
+          entry.text,
+          entry.id,
+          entry.turnId,
+        );
+      }
     } catch {
       // Persistence failure must never interrupt a live conversation step
     }
@@ -2737,6 +2761,7 @@ export class AiAgentLoop {
       mcpCacheKey?: string;
       skipTabPreRead?: boolean;
       repetitionHint?: string;
+      threadId?: string;
       taskContext?: PromptContextInput["taskContext"];
       background?: boolean;
       scheduleCache?: "short" | "long";
@@ -2790,7 +2815,7 @@ export class AiAgentLoop {
     const [taskRecords, recalledBrief, mcpSnap, activeRead] = await Promise.all([
       this.tasks?.read ? this.tasks.read().catch(() => []) : Promise.resolve([]),
       !opts?.memoryBrief && this.recallMemory && stepNum === 0 && rawPrompt.trim() && !skipScreenshotForCasualTurn
-        ? this.recallMemory(rawPrompt, this.sessionId, signal).catch(() => null)
+        ? this.recallMemory(rawPrompt, opts?.threadId || this.sessionId, signal).catch(() => null)
         : Promise.resolve(null),
       this.collectMcpSnapshot(opts?.mcpCacheKey, rawPrompt),
       activeTabForRead
@@ -2812,18 +2837,22 @@ export class AiAgentLoop {
       ? this.preparePromptMemory(resolvedBrief, "reuse")
       : undefined;
 
-    const historyItems: PromptContextInput["history"] = this.messages
-      .slice(-16)
-      .filter((m) => m.role === "user" || m.role === "assistant")
-      .map((m) => ({
-        role: m.role,
-        text: m.text,
-        createdAt: new Date(m.timestamp).toISOString(),
-      }));
+    const isBg = Boolean(opts?.background);
+    const activeThreadId = opts?.threadId || this.sessionId;
+    const historyItems: PromptContextInput["history"] = isBg
+      ? []
+      : this.messages
+          .slice(-16)
+          .filter((m) => m.role === "user" || m.role === "assistant")
+          .map((m) => ({
+            role: m.role,
+            text: m.text,
+            createdAt: new Date(m.timestamp).toISOString(),
+          }));
 
     const promptInput: PromptContextInput = {
       prompt: rawPrompt,
-      threadId: this.sessionId,
+      threadId: activeThreadId,
       taskContext: opts?.taskContext,
       background: opts?.background,
       scheduleCache: opts?.scheduleCache,

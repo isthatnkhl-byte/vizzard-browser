@@ -53,6 +53,11 @@ export function shouldDisableBackgroundThrottling(state: {
 }): boolean {
   return state.visible || state.inPip || state.audible || state.agentControlled || state.loading;
 }
+import {
+  getNativeElectronUserAgent,
+  isGoogleAuthSignInUrl,
+  isYouTubePlaybackUrl,
+} from "./sessionManager";
 import { installWebMcpOnWebContents } from "./webMcp";
 import { TabListenerService, type TabListener } from "../core/tabListenerService";
 import { WITHOUT_PASSKEYS_SCRIPT } from "../network/ssrfGuard";
@@ -331,6 +336,7 @@ export class TabRuntime {
   private overlayEventUnsub: (() => void) | null = null;
   private controlPopupPos: { x: number; y: number } | null = null;
   private chromeUserAgent = "";
+  private nativeElectronUserAgent = "";
   private readonly preloadPath: string;
   private readonly adblock: AdblockEngine;
   private readonly getWindow: () => BrowserWindow;
@@ -450,9 +456,14 @@ export class TabRuntime {
     // redirect to a "Download our app" page instead of playing in-browser.
     // We replace the default "Electron/x" UA with a matching Chrome UA so the
     // site sees a normal desktop Chrome browser.
-    const chromeUA = sanitizeDesktopChromeUserAgent(view.webContents.getUserAgent());
+    const rawUA = view.webContents.getUserAgent();
+    const nativeUA = getNativeElectronUserAgent() || rawUA;
+    const chromeUA = sanitizeDesktopChromeUserAgent(rawUA);
+    this.nativeElectronUserAgent = nativeUA;
     this.chromeUserAgent = chromeUA;
-    view.webContents.setUserAgent(chromeUA);
+    view.webContents.setUserAgent(
+      isYouTubePlaybackUrl(this.url) && !isGoogleAuthSignInUrl(this.url) ? nativeUA : chromeUA,
+    );
 
     const initialNet = this.getSettings().networkConfig;
     applyTabWebRtcPolicy(view.webContents, {
@@ -697,18 +708,22 @@ export class TabRuntime {
     } else if (mode === "ios") {
       wc.setUserAgent(TabRuntime.IOS_UA);
     } else {
-      wc.setUserAgent(this.chromeUserAgent);
+      this.syncNavigationUserAgent(this.url);
     }
   }
 
-  private syncNavigationUserAgent(_targetUrl: string): void {
+  private syncNavigationUserAgent(targetUrl: string): void {
     if (!this.view) return;
     const wc = this.view.webContents;
     if (wc.isDestroyed()) return;
     const mode = this.getSettings().mobileEmulation ?? "none";
     if (mode !== "none") return;
-    if (this.chromeUserAgent && wc.getUserAgent() !== this.chromeUserAgent) {
-      wc.setUserAgent(this.chromeUserAgent);
+    const desiredUa =
+      isYouTubePlaybackUrl(targetUrl) && !isGoogleAuthSignInUrl(targetUrl)
+        ? this.nativeElectronUserAgent || this.chromeUserAgent
+        : this.chromeUserAgent;
+    if (desiredUa && wc.getUserAgent() !== desiredUa) {
+      wc.setUserAgent(desiredUa);
     }
   }
 
@@ -758,6 +773,17 @@ export class TabRuntime {
     if (!wc) return;
     const shouldShow = visible && !this.isInternalPage() && this.errorInfo === null;
     if (!shouldShow) {
+      // Seed non-zero bounds once for background tabs so hidden agent tabs never lay out at 0x0
+      if (!this.lastAppliedBounds && bounds.width >= 100 && bounds.height >= 100) {
+        const seedRect: LayoutViewportRect = {
+          x: Math.max(0, Math.round(bounds.x)),
+          y: Math.max(0, Math.round(bounds.y)),
+          width: Math.max(100, Math.round(bounds.width)),
+          height: Math.max(100, Math.round(bounds.height)),
+        };
+        this.view?.setBounds(seedRect);
+        this.lastAppliedBounds = seedRect;
+      }
       // Keep previous non-zero bounds so switching tabs never forces a 0x0 Chromium reflow
       if (force || this.lastAppliedVisible !== false) {
         this.view?.setVisible(false);
@@ -931,6 +957,10 @@ export class TabRuntime {
 
   getLastHttpStatus(): number | null {
     return this.lastHttpStatus;
+  }
+
+  getNavError(): NavigationErrorInfo | null {
+    return this.errorInfo;
   }
 
   setLastHttpStatus(statusCode: number, sourcePageUrl: string): void {
@@ -2280,6 +2310,7 @@ export class TabPoolManager {
   private tabGroups: TabGroupRecord[] = [];
   private activeGroupId: string | null = null;
   private dragPreviewHidden = false;
+  private bootSplashHidden = false;
   private dragPreviewSeq = 0;
   private activeCompanionVariant = "mira";
   private companionFramesByVariant = new Map<string, Record<string, string[]>>();
@@ -2681,8 +2712,14 @@ export class TabPoolManager {
     return this.tabGroups.find((g) => g.id === groupId);
   }
 
+  setBootSplashHidden(hidden: boolean): void {
+    if (this.bootSplashHidden === hidden) return;
+    this.bootSplashHidden = hidden;
+    this.relayout(true);
+  }
+
   isTabVisibleInStage(tabId: string): boolean {
-    if (this.dragPreviewHidden) return false;
+    if (this.dragPreviewHidden || this.bootSplashHidden) return false;
     if (this.groupedTabIds.length >= 2) {
       return this.groupedTabIds.includes(tabId);
     }
@@ -2705,6 +2742,10 @@ export class TabPoolManager {
     return this.tabOrder
       .map((id) => this.tabs.get(id))
       .filter((t): t is TabRuntime => Boolean(t));
+  }
+
+  getActiveWorkspace(): string {
+    return this.getActiveWorkspaceId();
   }
 
   private getActiveGroup(): TabGroupRecord | null {
@@ -3743,7 +3784,7 @@ export class TabPoolManager {
 
   relayout(force = false): void {
     if (this.window.isDestroyed()) return;
-    if (this.dragPreviewHidden) {
+    if (this.dragPreviewHidden || this.bootSplashHidden) {
       for (const tab of this.tabs.values()) {
         tab.setViewportBounds(this.viewportBounds.primary, false, force);
       }
@@ -3899,7 +3940,11 @@ export class TabPoolManager {
     }
 
     const wc = view.webContents;
-    wc.setUserAgent(sanitizeDesktopChromeUserAgent(wc.getUserAgent()));
+    wc.setUserAgent(
+      isYouTubePlaybackUrl(url) && !isGoogleAuthSignInUrl(url)
+        ? getNativeElectronUserAgent()
+        : sanitizeDesktopChromeUserAgent(wc.getUserAgent()),
+    );
     enforceWebRtcPrivacyPolicy(
       wc,
       shouldUseStrictWebRtc(wsId, this.getSettings(wsId).networkConfig),

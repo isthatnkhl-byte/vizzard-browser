@@ -355,7 +355,7 @@ export function validateWakeCheck(raw: unknown): TaskWakeCheck | null | undefine
         "wakeCheck url_change requires a public HTTPS URL without embedded credentials.",
       );
     }
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
     const privateIpv4 =
       /^(?:127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host);
     const privateIpv6 =

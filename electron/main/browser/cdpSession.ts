@@ -1,8 +1,22 @@
 import type { WebContents } from "electron";
+import {
+  redactKnownSecrets,
+  renderRedactionSpans,
+  secretTextSpans,
+} from "../security/redaction";
 
 export const SNAPSHOT_MAX_CHARS = 40_000;
 export const ACTION_SNAPSHOT_MAX_CHARS = 10_000;
 export const FAST_INSERT_CHUNK_SIZE = 512;
+export const SPECIAL_VALUE_INPUT_TYPES = new Set([
+  "date",
+  "datetime-local",
+  "time",
+  "month",
+  "week",
+  "color",
+  "range",
+]);
 
 export function splitTextIntoSafeChunks(text: string, maxChunkSize = FAST_INSERT_CHUNK_SIZE): string[] {
   if (!text) return [];
@@ -285,66 +299,61 @@ export function parseKeyComboString(keyCombo: string): { key: string; modifiers:
  */
 export function redactBrowserText(text: string, secrets: Iterable<string>): string {
   if (!text) return text;
-  const secretList: string[] = [];
-  const variants = new Set<string>();
-
-  for (const secret of secrets) {
-    if (!secret) continue;
-    secretList.push(secret);
-    variants.add(secret);
-    variants.add(JSON.stringify(secret).slice(1, -1));
-    try {
-      variants.add(encodeURIComponent(secret));
-      variants.add(encodeURI(secret));
-      variants.add(new URLSearchParams({ value: secret }).toString().slice(6));
-    } catch {
-      // Ignore unencodable strings
-    }
-  }
-
-  for (const val of [...variants]) {
-    variants.add(val.replace(/%[0-9A-F]{2}/g, (code) => code.toLowerCase()));
-  }
-
-  let redacted = text;
-  for (const secret of secretList) {
-    if (/^\d{12,19}$/.test(secret)) {
-      redacted = redacted.replace(
-        new RegExp(secret.split("").join("\\D{0,3}"), "g"),
-        secret,
-      );
-    }
-  }
-
-  if (variants.size === 0) return redacted;
-
-  let parts: Array<string | null> = [redacted];
-  for (const variant of [...variants].sort((a, b) => b.length - a.length)) {
-    if (!variant) continue;
-    parts = parts.flatMap((part) => {
-      if (part === null) return [null];
-      return part
-        .split(variant)
-        .flatMap((section, index) => (index ? [null, section] : [section]));
-    });
-  }
-  return parts.map((part) => part ?? "[redacted]").join("");
+  const withLiterals = redactKnownSecrets(text, secrets, 1);
+  // Always strip strong token shapes, auth headers, PEM keys, userinfo, data URIs, and Luhn cards
+  // without over-redacting benign webpage text containing words like state= or key:.
+  const spans = secretTextSpans(withLiterals, {
+    includeCards: true,
+    includeAssignments: false,
+    includeQueryParams: false,
+  });
+  return renderRedactionSpans(withLiterals, spans);
 }
 
+const SENSITIVE_URL_PARAM_RE =
+  /^(?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|oauth[-_]?token|client[-_]?secret|secret|token|code|state|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|password|auth|session|otp|nonce|jwt|bearer)$/i;
+
 /**
- * Redacts secrets and sensitive URL fragment tokens before surfacing a URL to logs or LLMs.
+ * Redacts secrets, URL userinfo, sensitive URL query parameters, and sensitive URL fragment tokens
+ * before surfacing a URL to logs, traces, or LLMs.
  */
 export function redactBrowserUrl(rawUrl: string, secrets: Iterable<string>): string {
   if (!rawUrl) return rawUrl;
   try {
     const parsed = new URL(rawUrl);
+    const hadUserInfo = Boolean(parsed.username || parsed.password);
+    if (hadUserInfo) {
+      parsed.username = "";
+      parsed.password = "";
+    }
+    if (parsed.search) {
+      const pairs: string[] = [];
+      let queryChanged = false;
+      for (const [k, v] of parsed.searchParams.entries()) {
+        if (SENSITIVE_URL_PARAM_RE.test(k)) {
+          queryChanged = true;
+          pairs.push(`${encodeURIComponent(k)}=[redacted]`);
+        } else {
+          pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+        }
+      }
+      if (queryChanged) {
+        parsed.search = pairs.length ? `?${pairs.join("&")}` : "";
+        // Avoid double-encoding `[` and `]` inside URL.search serialization
+        parsed.search = parsed.search.replace(/%5Bredacted%5D/gi, "[redacted]");
+      }
+    }
     if (
       parsed.hash &&
-      /(token|secret|key|auth|code|password|session)=/i.test(parsed.hash)
+      /(token|secret|key|auth|code|password|session|otp|sig|bearer|jwt)=/i.test(parsed.hash)
     ) {
       parsed.hash = "[redacted]";
     }
-    return redactBrowserText(parsed.href, secrets);
+    let out = redactBrowserText(parsed.href, secrets).replace(/%5Bredacted%5D/gi, "[redacted]");
+    if (hadUserInfo) {
+      out = out.replace(/^([a-z][a-z0-9+.-]*:\/\/)/i, "$1[redacted]@");
+    }
+    return out;
   } catch {
     return redactBrowserText(rawUrl, secrets);
   }
@@ -541,7 +550,8 @@ export interface OpenJavaScriptDialog {
 }
 
 export function formatOpenDialogMessage(dialog: { type: string; message: string }): string {
-  return `A JavaScript ${dialog.type} dialog is open (${JSON.stringify(dialog.message)}). Handle it with tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.`;
+  const safeMsg = String(dialog.message ?? "").replace(/<\/?untrusted_dialog>/gi, "[tag]");
+  return `A JavaScript ${dialog.type} dialog is open (<untrusted_dialog>${JSON.stringify(safeMsg)}</untrusted_dialog>). Handle it with tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.`;
 }
 
 function isDialogSafeCdpMethod(method: string): boolean {
@@ -568,7 +578,7 @@ export class CdpSessionController {
     (method: string, params: Record<string, unknown>, sessionId?: string) => void
   >();
   private activeDialog: OpenJavaScriptDialog | null = null;
-  private readonly dialogWaiters = new Set<(dialog: OpenJavaScriptDialog) => void>();
+  private readonly dialogWaiters = new Set<(dialog: OpenJavaScriptDialog | null) => void>();
   private attachedBySelf = false;
   private autoAttachEnabled = false;
   private listenersBound = false;
@@ -582,6 +592,13 @@ export class CdpSessionController {
   private readonly detachListener = () => {
     this.autoAttachEnabled = false;
     this.activeDialog = null;
+    for (const resolve of [...this.dialogWaiters]) {
+      try {
+        resolve(null);
+      } catch {
+        // Ignore waiter errors on detach
+      }
+    }
     this.dialogWaiters.clear();
     this.passkeyInitScriptId = null;
     this.overlayBindingsAdded.clear();
@@ -704,9 +721,15 @@ export class CdpSessionController {
       promise.catch(() => {});
       return { kind: "dialog", dialog: this.activeDialog };
     }
-    let waiter: ((dialog: OpenJavaScriptDialog) => void) | undefined;
-    const dialogPromise = new Promise<{ kind: "dialog"; dialog: OpenJavaScriptDialog }>((resolve) => {
-      waiter = (dialog) => resolve({ kind: "dialog", dialog });
+    let waiter: ((dialog: OpenJavaScriptDialog | null) => void) | undefined;
+    const dialogPromise = new Promise<{ kind: "dialog"; dialog: OpenJavaScriptDialog }>((resolve, reject) => {
+      waiter = (dialog) => {
+        if (!dialog) {
+          reject(new DOMException("CDP session detached while waiting on dialog", "AbortError"));
+          return;
+        }
+        resolve({ kind: "dialog", dialog });
+      };
       this.dialogWaiters.add(waiter);
     });
     const wrapped = promise.then((value) => ({ kind: "ok" as const, value }));
@@ -1351,7 +1374,134 @@ export class CdpSessionController {
       signal,
     ).catch(() => {});
 
+    // Follow with block:'center' so fixed sticky headers never obscure the top edge of scrolled targets
+    const centered = await this.send<{ object?: { objectId?: string } }>(
+      "DOM.resolveNode",
+      { backendNodeId },
+      sessionId,
+      2_000,
+      signal,
+    ).catch(() => null);
+    if (centered?.object?.objectId) {
+      await this.send(
+        "Runtime.callFunctionOn",
+        {
+          objectId: centered.object.objectId,
+          returnByValue: true,
+          functionDeclaration: `function() {
+            try {
+              if (this && typeof this.scrollIntoView === 'function') {
+                this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+              }
+            } catch {}
+            return true;
+          }`,
+        },
+        sessionId,
+        2_000,
+        signal,
+      ).catch(() => {});
+    }
+
     return this.getBoxForBackendNode(backendNodeId, { sessionId, frameId, signal });
+  }
+
+  /**
+   * Verifies that a target backend node is not natively disabled and that `(localX, localY)`
+   * actually resolves to the target, a descendant, or a strict `<label>` control association
+   * (never an intervening link/button or a covering cookie/modal overlay).
+   */
+  async verifyClickReceiver(
+    backendNodeId: number,
+    viewportX: number,
+    viewportY: number,
+    opts: { sessionId?: string; frameId?: string; signal?: AbortSignal } = {},
+  ): Promise<{ blocked: boolean; reason?: string; ariaDisabled?: boolean }> {
+    const resolved = await this.send<{ object?: { objectId?: string } }>(
+      "DOM.resolveNode",
+      { backendNodeId },
+      opts.sessionId,
+      2_000,
+      opts.signal,
+    ).catch(() => null);
+    const objectId = resolved?.object?.objectId;
+    if (!objectId) return { blocked: false };
+
+    let localX = viewportX;
+    let localY = viewportY;
+    if (opts.frameId && (opts.sessionId || opts.frameId !== "main")) {
+      const offset = await this.getAccumulatedFrameOffset(opts.frameId, opts.sessionId, opts.signal).catch(
+        () => ({ x: 0, y: 0 }),
+      );
+      localX = viewportX - offset.x;
+      localY = viewportY - offset.y;
+    }
+
+    const res = await this.send<{
+      result?: { value?: { blocked: boolean; reason?: string; ariaDisabled?: boolean } };
+    }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId,
+        returnByValue: true,
+        arguments: [{ value: localX }, { value: localY }],
+        functionDeclaration: `function(x, y) {
+          const el = this;
+          if (!el || el.nodeType !== 1) return { blocked: false };
+          const tag = el.tagName.toLowerCase();
+          const ariaDisabled = el.getAttribute('aria-disabled') === 'true';
+          if (el.disabled === true && ['button','input','select','textarea','fieldset','option'].includes(tag)) {
+            return { blocked: true, reason: 'Target <' + tag + '> is natively disabled.', ariaDisabled };
+          }
+          if (tag === 'input' && String(el.type || el.getAttribute('type') || '').toLowerCase() === 'file') {
+            return { blocked: true, reason: 'Cannot click <input type="file"> directly (opens blocking OS dialog); use tab_upload instead.', ariaDisabled };
+          }
+          const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+          const hitRaw = root && typeof root.elementFromPoint === 'function'
+            ? root.elementFromPoint(x, y)
+            : document.elementFromPoint(x, y);
+          let hit = hitRaw;
+          // Pierce nested open shadow roots if the point lands on a shadow host
+          while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+            const inner = hit.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === hit) break;
+            hit = inner;
+          }
+          if (!hit) return { blocked: false, ariaDisabled };
+          if (hit === el || (el.contains && el.contains(hit))) {
+            return { blocked: false, ariaDisabled };
+          }
+          // Allow strict <label> -> FormControl hits, but reject intervening interactive controls (e.g. <a> inside <label>)
+          const labelHit = hit.closest ? hit.closest('label') : null;
+          if (labelHit && labelHit.control === el) {
+            const isIntervening = hit !== labelHit && hit.closest && hit.closest('a[href], button, input, select, textarea') !== el && hit.closest('a[href], button, input, select, textarea') !== null;
+            if (!isIntervening) return { blocked: false, ariaDisabled };
+          }
+          // Allow target label pointing at a form control if hit IS its associated control
+          if (tag === 'label' && el.control && (hit === el.control || el.control.contains?.(hit))) {
+            return { blocked: false, ariaDisabled };
+          }
+          // Ignore Vizzard's own overlay hosts if ever hit transiently
+          if (hit.closest && hit.closest('#__vz-cursor-overlay-host, #__vz-control-popup-host, #__vz-watermark-host')) {
+            return { blocked: false, ariaDisabled };
+          }
+          const hitTag = hit.tagName ? hit.tagName.toLowerCase() : 'node';
+          const hitRole = hit.getAttribute ? (hit.getAttribute('role') || '') : '';
+          const hitText = String(hit.getAttribute?.('aria-label') || hit.innerText || hit.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+          const desc = '<' + hitTag + (hitRole ? ' role="' + hitRole + '"' : '') + (hitText ? ' "' + hitText + '"' : '') + '>';
+          return {
+            blocked: true,
+            reason: 'Click intercepted by covering element ' + desc + ' at (' + Math.round(x) + ', ' + Math.round(y) + '). Dismiss the overlay or target it explicitly.',
+            ariaDisabled,
+          };
+        }`,
+      },
+      opts.sessionId,
+      2_000,
+      opts.signal,
+    ).catch(() => null);
+
+    return res?.result?.value ?? { blocked: false };
   }
 
   async resolveControlsAtPoint(
@@ -1972,16 +2122,30 @@ export class CdpSessionController {
             return { ok: false, error: 'Not a select element' };
           }
           const opts = Array.from(this.options || []);
+          const enabledLabels = () => opts.filter((o) => !o.disabled).map((o) => (o.text || o.value || '').trim()).filter(Boolean);
           let idx = -1;
           if (typeof wanted === 'number') idx = wanted;
           else {
-            idx = opts.findIndex((o) => o.value === wanted || o.text.trim() === wanted);
+            const w = String(wanted).trim();
+            const lower = w.toLocaleLowerCase();
+            // Prefer enabled exact match before falling back to disabled match (so disabled error reports clearly)
+            idx = opts.findIndex((o) => !o.disabled && (o.value === w || o.text.trim() === w));
             if (idx < 0) {
-              const lower = String(wanted).toLocaleLowerCase();
-              idx = opts.findIndex((o) => o.value.toLocaleLowerCase() === lower || o.text.trim().toLocaleLowerCase() === lower);
+              idx = opts.findIndex((o) => !o.disabled && (o.value.toLocaleLowerCase() === lower || o.text.trim().toLocaleLowerCase() === lower));
+            }
+            if (idx < 0) {
+              const disabledHit = opts.find((o) => o.disabled && (o.value === w || o.text.trim() === w || o.value.toLocaleLowerCase() === lower || o.text.trim().toLocaleLowerCase() === lower));
+              if (disabledHit) {
+                return { ok: false, error: 'Option "' + (disabledHit.text || disabledHit.value).trim() + '" is disabled. Available options: ' + enabledLabels().join(', ') };
+              }
             }
           }
-          if (idx < 0 || idx >= opts.length) return { ok: false, error: 'Option not found' };
+          if (idx < 0 || idx >= opts.length) {
+            return { ok: false, error: 'Option not found. Available options: ' + enabledLabels().join(', ') };
+          }
+          if (opts[idx].disabled) {
+            return { ok: false, error: 'Option "' + (opts[idx].text || opts[idx].value).trim() + '" is disabled. Available options: ' + enabledLabels().join(', ') };
+          }
           this.selectedIndex = idx;
           this.dispatchEvent(new Event('input', { bubbles: true }));
           this.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1994,6 +2158,96 @@ export class CdpSessionController {
       signal,
     );
     return callRes?.result?.value ?? { ok: false, error: "Select invocation failed" };
+  }
+
+  /**
+   * React/Vue controlled-state-safe setter for `date`, `datetime-local`, `time`,
+   * `month`, `week`, `color`, and `range` inputs using `HTMLInputElement.prototype.value`
+   * descriptor setter + post-write validation & rollback on invalid ISO format.
+   */
+  async setSpecialInputValueBackendNode(
+    backendNodeId: number,
+    value: string,
+    sessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; value?: string; error?: string }> {
+    const resolved = await this.send<{ object?: { objectId?: string } }>(
+      "DOM.resolveNode",
+      { backendNodeId },
+      sessionId,
+      3_000,
+      signal,
+    );
+    const objectId = resolved?.object?.objectId;
+    if (!objectId) {
+      return { ok: false, error: "Could not resolve input element" };
+    }
+    const callRes = await this.send<{
+      result?: { value?: { ok: boolean; value?: string; error?: string } };
+    }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId,
+        returnByValue: true,
+        arguments: [{ value }],
+        functionDeclaration: `function(rawVal) {
+          const el = this;
+          if (!el || el.tagName?.toLowerCase() !== 'input') {
+            return { ok: false, error: 'Not an input element' };
+          }
+          const t = String(el.type || '').toLowerCase();
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+          const prev = el.value;
+          const next = String(rawVal ?? '').trim();
+          const formatHints = {
+            date: 'YYYY-MM-DD',
+            'datetime-local': 'YYYY-MM-DDTHH:mm',
+            time: 'HH:mm',
+            month: 'YYYY-MM',
+            week: 'YYYY-Www',
+            color: '#rrggbb',
+            range: 'numeric string within min..max',
+          };
+          const write = (v) => {
+            if (setter) setter.call(el, v);
+            else el.value = v;
+          };
+          if (t === 'color') {
+            const norm = next.toLowerCase();
+            if (!/^#[0-9a-f]{6}$/.test(norm)) {
+              return { ok: false, error: 'Invalid color value "' + next + '". Expected format #rrggbb.' };
+            }
+            write(norm);
+          } else if (t === 'range') {
+            const num = Number(next);
+            if (!Number.isFinite(num)) {
+              return { ok: false, error: 'Invalid range value "' + next + '". Expected a number.' };
+            }
+            write(String(num));
+          } else {
+            write(next);
+            if (next !== '' && el.value !== next) {
+              // Accept YYYY-MM-DDTHH:mm vs YYYY-MM-DDTHH:mm:ss when browser normalizes seconds
+              const prefixMatch = t === 'datetime-local' && el.value && el.value.startsWith(next.slice(0, 16));
+              if (!prefixMatch) {
+                write(prev);
+                return {
+                  ok: false,
+                  error: 'Invalid ' + t + ' value "' + next + '". Expected ISO format ' + (formatHints[t] || 'valid value') + '.',
+                };
+              }
+            }
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: true, value: el.value };
+        }`,
+      },
+      sessionId,
+      4_000,
+      signal,
+    );
+    return callRes?.result?.value ?? { ok: false, error: "Special input setter failed" };
   }
 
   /**
@@ -2137,6 +2391,13 @@ export class CdpSessionController {
     this.attachedBySelf = false;
     this.autoAttachEnabled = false;
     this.activeDialog = null;
+    for (const resolve of [...this.dialogWaiters]) {
+      try {
+        resolve(null);
+      } catch {
+        // Ignore waiter errors on detach
+      }
+    }
     this.dialogWaiters.clear();
     this.passkeyInitScriptId = null;
     this.childSessions.clear();
@@ -2207,6 +2468,7 @@ export class CdpSessionController {
           type: targetInfo.type,
           url: targetInfo.url,
         });
+        void this.send("Page.enable", {}, childSessionId, 3_000).catch(() => {});
         void this.send(
           "Target.setAutoAttach",
           { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },

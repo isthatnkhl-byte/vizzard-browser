@@ -1082,6 +1082,14 @@ const MIGRATIONS: readonly DatabaseMigration[] = [
         ON action_locator_cache(owner_id, origin, path_pattern, intent_key);
     `,
   },
+  {
+    version: 9,
+    name: "multi_chat_active_threads",
+    sql: `
+      DROP INDEX IF EXISTS threads_active_owner;
+      UPDATE threads SET archived_at = NULL WHERE archived_at IS NOT NULL;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
