@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import https from "node:https";
 import os from "node:os";
@@ -56,6 +57,21 @@ export function isNewerSemver(candidate: string, current: string): boolean {
   return cPat > curPat;
 }
 
+const SAFE_RELEASE_ASSET_RE = /^Vizzard[-A-Za-z0-9._]*\.(zip|exe)$/i;
+
+export function sanitizeReleaseAssetName(rawName: string): string | null {
+  if (typeof rawName !== "string") return null;
+  const trimmed = rawName.trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\0") || trimmed.includes(":")) {
+    return null;
+  }
+  const base = path.basename(trimmed);
+  if (base !== trimmed || !SAFE_RELEASE_ASSET_RE.test(base)) {
+    return null;
+  }
+  return base;
+}
+
 export function selectReleaseAsset(
   assets?: GitHubReleaseAsset[],
 ): { name: string; url: string; size?: number } | null {
@@ -63,13 +79,13 @@ export function selectReleaseAsset(
   const preferredZip = assets.find(
     (a) =>
       typeof a.name === "string" &&
-      a.name.toLowerCase() === "vizzard-win32-x64.zip" &&
+      sanitizeReleaseAssetName(a.name)?.toLowerCase() === "vizzard-win32-x64.zip" &&
       typeof a.browser_download_url === "string" &&
       a.browser_download_url.startsWith("https://"),
   );
   if (preferredZip) {
     return {
-      name: preferredZip.name!,
+      name: sanitizeReleaseAssetName(preferredZip.name!)!,
       url: preferredZip.browser_download_url!,
       size: typeof preferredZip.size === "number" ? preferredZip.size : undefined,
     };
@@ -77,13 +93,13 @@ export function selectReleaseAsset(
   const anyZip = assets.find(
     (a) =>
       typeof a.name === "string" &&
-      a.name.toLowerCase().endsWith(".zip") &&
+      sanitizeReleaseAssetName(a.name)?.toLowerCase().endsWith(".zip") &&
       typeof a.browser_download_url === "string" &&
       a.browser_download_url.startsWith("https://"),
   );
   if (anyZip) {
     return {
-      name: anyZip.name!,
+      name: sanitizeReleaseAssetName(anyZip.name!)!,
       url: anyZip.browser_download_url!,
       size: typeof anyZip.size === "number" ? anyZip.size : undefined,
     };
@@ -91,13 +107,13 @@ export function selectReleaseAsset(
   const setupExe = assets.find(
     (a) =>
       typeof a.name === "string" &&
-      a.name.toLowerCase().endsWith(".exe") &&
+      sanitizeReleaseAssetName(a.name)?.toLowerCase().endsWith(".exe") &&
       typeof a.browser_download_url === "string" &&
       a.browser_download_url.startsWith("https://"),
   );
   if (setupExe) {
     return {
-      name: setupExe.name!,
+      name: sanitizeReleaseAssetName(setupExe.name!)!,
       url: setupExe.browser_download_url!,
       size: typeof setupExe.size === "number" ? setupExe.size : undefined,
     };
@@ -112,13 +128,13 @@ export function selectReleaseSetupAsset(
   const setupExe = assets.find(
     (a) =>
       typeof a.name === "string" &&
-      a.name.toLowerCase().endsWith(".exe") &&
+      sanitizeReleaseAssetName(a.name)?.toLowerCase().endsWith(".exe") &&
       typeof a.browser_download_url === "string" &&
       a.browser_download_url.startsWith("https://"),
   );
   if (!setupExe) return null;
   return {
-    name: setupExe.name!,
+    name: sanitizeReleaseAssetName(setupExe.name!)!,
     url: setupExe.browser_download_url!,
     size: typeof setupExe.size === "number" ? setupExe.size : undefined,
   };
@@ -143,10 +159,6 @@ export function resolveExtractedAppRoot(extractDir: string): string | null {
   return null;
 }
 
-function escapePsSingleQuoted(value: string): string {
-  return value.replace(/'/g, "''");
-}
-
 const TRUSTED_UPDATER_HOSTS = new Set([
   "api.github.com",
   "github.com",
@@ -156,10 +168,44 @@ const TRUSTED_UPDATER_HOSTS = new Set([
   "codeload.github.com",
 ]);
 
+const MAX_UPDATER_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+
+function getSystemPowerShellPath(): string {
+  if (process.platform !== "win32") return "powershell.exe";
+  return path.join(
+    process.env.SystemRoot || "C:\\Windows",
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+}
+
+function getMinimalPowerShellEnv(extraEnv?: Record<string, string>): Record<string, string | undefined> {
+  return {
+    SystemRoot: process.env.SystemRoot,
+    WINDIR: process.env.WINDIR,
+    PATH: process.env.PATH,
+    PATHEXT: process.env.PATHEXT,
+    TEMP: process.env.TEMP,
+    TMP: process.env.TMP,
+    USERPROFILE: process.env.USERPROFILE,
+    APPDATA: process.env.APPDATA,
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+    ...(extraEnv ?? {}),
+  };
+}
+
 export function assertTrustedUpdaterUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== "https:") {
     throw new Error(`Blocked insecure updater URL scheme: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Blocked updater URL with embedded credentials.");
+  }
+  if (parsed.port && parsed.port !== "443") {
+    throw new Error(`Blocked non-standard updater port: ${parsed.port}`);
   }
   const host = parsed.hostname.toLowerCase();
   if (!TRUSTED_UPDATER_HOSTS.has(host)) {
@@ -195,7 +241,14 @@ function fetchJsonWithRedirects<T>(
           maxRedirects > 0
         ) {
           res.resume();
-          const nextUrl = new URL(location, url).toString();
+          let nextUrl: string;
+          try {
+            nextUrl = new URL(location, url).toString();
+            assertTrustedUpdaterUrl(nextUrl);
+          } catch (err) {
+            reject(err);
+            return;
+          }
           resolve(fetchJsonWithRedirects<T>(nextUrl, userAgent, maxRedirects - 1));
           return;
         }
@@ -205,7 +258,17 @@ function fetchJsonWithRedirects<T>(
           return;
         }
         const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
+        let totalBytes = 0;
+        const MAX_JSON_BYTES = 2 * 1024 * 1024;
+        res.on("data", (c: Buffer) => {
+          totalBytes += c.length;
+          if (totalBytes > MAX_JSON_BYTES) {
+            res.destroy(new Error("GitHub release metadata exceeded 2 MiB limit."));
+            reject(new Error("GitHub release metadata exceeded 2 MiB limit."));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on("end", () => {
           try {
             const raw = Buffer.concat(chunks).toString("utf8");
@@ -380,10 +443,15 @@ export function downloadBinaryWithProgress(
           cleanup();
           settled = true;
           res.resume();
-          const nextUrl = new URL(location, url).toString();
-          resolve(
-            downloadBinaryWithProgress(nextUrl, destPath, userAgent, onProgress, maxRedirects - 1, opts),
-          );
+          try {
+            const nextUrl = new URL(location, url).toString();
+            assertTrustedUpdaterUrl(nextUrl);
+            resolve(
+              downloadBinaryWithProgress(nextUrl, destPath, userAgent, onProgress, maxRedirects - 1, opts),
+            );
+          } catch (redirErr) {
+            reject(redirErr instanceof Error ? redirErr : new Error(String(redirErr)));
+          }
           return;
         }
         if (status < 200 || status >= 300) {
@@ -394,6 +462,20 @@ export function downloadBinaryWithProgress(
 
         const totalHeader = Number(res.headers["content-length"] || "0");
         const total = Number.isFinite(totalHeader) && totalHeader > 0 ? totalHeader : undefined;
+        if (total && total > MAX_UPDATER_DOWNLOAD_BYTES) {
+          res.resume();
+          fail(new Error("Update download exceeds maximum allowed size."), req);
+          return;
+        }
+        try {
+          if (fs.existsSync(destPath) && fs.lstatSync(destPath).isSymbolicLink()) {
+            res.resume();
+            fail(new Error("Refusing to write update download through a symbolic link."), req);
+            return;
+          }
+        } catch {
+          // Proceed if path does not exist yet
+        }
         let downloaded = 0;
         const out = fs.createWriteStream(destPath);
         outStream = out;
@@ -401,6 +483,10 @@ export function downloadBinaryWithProgress(
         res.on("data", (chunk: Buffer) => {
           armWatchdog();
           downloaded += chunk.length;
+          if (downloaded > MAX_UPDATER_DOWNLOAD_BYTES) {
+            fail(new Error("Update download exceeded maximum allowed size."), req);
+            return;
+          }
           onProgress(downloaded, total);
         });
         res.on("aborted", () => {
@@ -441,14 +527,72 @@ export function downloadBinaryWithProgress(
   });
 }
 
-function runPowerShell(args: string[]): Promise<void> {
+function sha256FileHex(filePath: string): string {
+  const hash = crypto.createHash("sha256");
+  const data = fs.readFileSync(filePath);
+  hash.update(data);
+  return hash.digest("hex");
+}
+
+function parseSha256FromChecksumText(text: string, assetName: string): string | null {
+  const lowerAsset = assetName.toLowerCase();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Require an explicit filename column so a bare hash cannot match arbitrary assets.
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (!match) continue;
+    if (path.basename(match[2].trim()).toLowerCase() === lowerAsset) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
+function verifyAuthenticodeValid(filePath: string): Promise<boolean> {
+  if (process.platform !== "win32") return Promise.resolve(false);
+  const pinnedThumbprint = (process.env.VIZZARD_UPDATE_CERT_THUMBPRINT || "").replace(/\s+/g, "").toUpperCase();
+  return new Promise((resolve) => {
+    const child = spawn(
+      getSystemPowerShellPath(),
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$sig = Get-AuthenticodeSignature -LiteralPath $env:VIZZARD_VERIFY_PATH; if ($sig.Status -ne 'Valid') { exit 1 }; if ($env:VIZZARD_PIN_THUMB -and ($sig.SignerCertificate.Thumbprint.ToUpperInvariant() -ne $env:VIZZARD_PIN_THUMB)) { exit 1 }; exit 0",
+      ],
+      {
+        windowsHide: true,
+        stdio: "ignore",
+        env: getMinimalPowerShellEnv({
+          VIZZARD_VERIFY_PATH: filePath,
+          ...(pinnedThumbprint ? { VIZZARD_PIN_THUMB: pinnedThumbprint } : {}),
+        }),
+      },
+    );
+    child.on("error", () => resolve(false));
+    child.on("close", (code) => resolve(code === 0));
+  });
+}
+
+function verifyDetachedEd25519(filePath: string, sigBytes: Buffer, publicKeyPem: string): boolean {
+  try {
+    const fileData = fs.readFileSync(filePath);
+    return crypto.verify(null, fileData, publicKeyPem, sigBytes);
+  } catch {
+    return false;
+  }
+}
+
+function runPowerShell(args: string[], extraEnv?: Record<string, string>): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", ...args], {
+    const child = spawn(getSystemPowerShellPath(), ["-NoProfile", "-ExecutionPolicy", "Bypass", ...args], {
       windowsHide: true,
+      env: getMinimalPowerShellEnv(extraEnv),
     });
     let stderr = "";
     child.stderr?.on("data", (d: Buffer) => {
-      stderr += d.toString("utf8");
+      stderr += d.toString("utf8").slice(0, 4096);
     });
     child.on("error", reject);
     child.on("close", (code) => {
@@ -464,7 +608,8 @@ export class AppUpdater {
   private isPackaged: boolean;
   private execPath: string;
   private logFilePath?: string;
-  private setupAssetUrl?: string;
+  private trustedPublicKeyPem?: string;
+  private requireSignature: boolean;
   private onQuitForInstall: () => void;
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
   private intervalTimer: ReturnType<typeof setInterval> | null = null;
@@ -475,12 +620,18 @@ export class AppUpdater {
     isPackaged: boolean;
     execPath: string;
     logFilePath?: string;
+    trustedPublicKeyPem?: string;
+    requireSignature?: boolean;
     onChange: (state: UpdateState) => void;
     onQuitForInstall: () => void;
   }) {
     this.isPackaged = options.isPackaged;
     this.execPath = options.execPath;
     this.logFilePath = options.logFilePath;
+    this.trustedPublicKeyPem =
+      options.trustedPublicKeyPem?.trim() || process.env.VIZZARD_UPDATE_PUBLIC_KEY_PEM?.trim() || undefined;
+    this.requireSignature =
+      options.requireSignature ?? process.env.VIZZARD_REQUIRE_SIGNED_UPDATES === "1";
     this.onChange = options.onChange;
     this.onQuitForInstall = options.onQuitForInstall;
     this.state = {
@@ -494,7 +645,11 @@ export class AppUpdater {
     if (!this.logFilePath) return;
     try {
       fs.mkdirSync(path.dirname(this.logFilePath), { recursive: true });
-      fs.appendFileSync(this.logFilePath, `[${new Date().toISOString()}] ${line}\n`, "utf8");
+      const cleanLine = line.replace(/(?:Bearer|Token)\s+\S+/gi, "[redacted]").slice(0, 1024);
+      fs.appendFileSync(this.logFilePath, `[${new Date().toISOString()}] ${cleanLine}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
     } catch {
       // Non-fatal updater diagnostic log failure
     }
@@ -563,8 +718,6 @@ export class AppUpdater {
         }
         const latestVersion = normalizeVersionLabel(release.tag_name);
         const asset = selectReleaseAsset(release.assets);
-        const setupAsset = selectReleaseSetupAsset(release.assets);
-        this.setupAssetUrl = setupAsset?.url;
         const hasNewer = isNewerSemver(latestVersion, this.state.currentVersion);
         this.log(`checkForUpdates(manual=${manual}): current=${this.state.currentVersion} latest=${latestVersion} newer=${hasNewer}`);
         const releaseUrl =
@@ -615,25 +768,59 @@ export class AppUpdater {
       await this.checkForUpdates(true);
     }
     const assetUrl = this.state.assetUrl;
-    const assetName = this.state.assetName || "Vizzard-win32-x64.zip";
-    if (!assetUrl) {
-      const msg = "No downloadable release package was found for the latest version.";
+    const assetName = sanitizeReleaseAssetName(this.state.assetName || "Vizzard-win32-x64.zip");
+    if (!assetUrl || !assetName) {
+      const msg = "No valid, safe downloadable release package was found for the latest version.";
+      this.setState({ status: "error", error: msg });
+      return { ok: false, error: msg };
+    }
+    if (
+      this.state.latestVersion &&
+      !isNewerSemver(this.state.latestVersion, this.state.currentVersion)
+    ) {
+      const msg = "Refusing to install an older or identical release version.";
       this.setState({ status: "error", error: msg });
       return { ok: false, error: msg };
     }
 
-    const workDir = path.join(os.tmpdir(), `vizzard-update-${Date.now()}`);
-    const downloadPath = path.join(workDir, assetName);
-    fs.mkdirSync(workDir, { recursive: true });
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "vizzard-update-"));
+    try {
+      fs.chmodSync(workDir, 0o700);
+    } catch {
+      // Best-effort owner-only permissions
+    }
+    const downloadPath = path.resolve(workDir, assetName);
+    if (!downloadPath.startsWith(path.resolve(workDir) + path.sep)) {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      const msg = "Blocked unsafe release asset filename.";
+      this.setState({ status: "error", error: msg });
+      return { ok: false, error: msg };
+    }
 
     try {
       let lastReportAt = 0;
+      let latestAssets: GitHubReleaseAsset[] = [];
       this.setState({
         status: "downloading",
         downloadedBytes: 0,
         progressPercent: 0,
         error: undefined,
       });
+
+      const expectedVersion = this.state.latestVersion
+        ? normalizeVersionLabel(this.state.latestVersion)
+        : undefined;
+      const releaseMeta = await fetchLatestReleaseWithFallback(
+        `Vizzard/${this.state.currentVersion}`,
+      ).catch(() => null);
+      if (
+        releaseMeta?.tag_name &&
+        releaseMeta.assets &&
+        (!expectedVersion || normalizeVersionLabel(releaseMeta.tag_name) === expectedVersion) &&
+        isNewerSemver(normalizeVersionLabel(releaseMeta.tag_name), this.state.currentVersion)
+      ) {
+        latestAssets = releaseMeta.assets;
+      }
 
       let currentAssetUrl = assetUrl;
       let lastDownloadErr: Error | null = null;
@@ -672,14 +859,24 @@ export class AppUpdater {
           }
           if (attempt < 3) {
             await new Promise((r) => setTimeout(r, 800 * attempt));
-            // Refresh release asset URL in case tag asset was replaced mid-download
             const refreshed = await fetchLatestReleaseWithFallback(
               `Vizzard/${this.state.currentVersion}`,
             ).catch(() => null);
-            const nextAsset = selectReleaseAsset(refreshed?.assets);
-            if (nextAsset?.url) currentAssetUrl = nextAsset.url;
-            const nextSetup = selectReleaseSetupAsset(refreshed?.assets);
-            if (nextSetup?.url) this.setupAssetUrl = nextSetup.url;
+            const refreshedVersion = refreshed?.tag_name
+              ? normalizeVersionLabel(refreshed.tag_name)
+              : undefined;
+            if (
+              refreshedVersion &&
+              (!expectedVersion || refreshedVersion === expectedVersion) &&
+              isNewerSemver(refreshedVersion, this.state.currentVersion) &&
+              refreshed?.assets
+            ) {
+              latestAssets = refreshed.assets;
+              const nextAsset = selectReleaseAsset(refreshed.assets);
+              if (nextAsset?.url && nextAsset.name === assetName) {
+                currentAssetUrl = nextAsset.url;
+              }
+            }
           }
         }
       }
@@ -687,7 +884,66 @@ export class AppUpdater {
         throw lastDownloadErr;
       }
 
-      // Basic signature validation (ZIP = "PK", EXE = "MZ")
+      // Require published SHA-256 manifest in packaged builds (fail closed).
+      const checksumAsset = latestAssets.find(
+        (a) =>
+          typeof a.name === "string" &&
+          typeof a.browser_download_url === "string" &&
+          a.browser_download_url.startsWith("https://") &&
+          (a.name.toLowerCase() === "sha256sums" ||
+            a.name.toLowerCase() === "sha256sums.txt" ||
+            a.name.toLowerCase() === `${assetName.toLowerCase()}.sha256`),
+      );
+      if (checksumAsset?.browser_download_url) {
+        const sumPath = path.join(workDir, "checksums.txt");
+        await downloadBinaryWithProgress(
+          checksumAsset.browser_download_url,
+          sumPath,
+          `Vizzard/${this.state.currentVersion}`,
+          () => {},
+        );
+        const expectedSha = parseSha256FromChecksumText(fs.readFileSync(sumPath, "utf8"), assetName);
+        if (!expectedSha) {
+          throw new Error(`Release checksum manifest did not contain an entry for ${assetName}.`);
+        }
+        const actualSha = sha256FileHex(downloadPath);
+        if (actualSha !== expectedSha) {
+          throw new Error("Downloaded update failed SHA-256 integrity verification.");
+        }
+      } else if (this.isPackaged) {
+        throw new Error("Release SHA-256 checksum manifest missing; refusing unverified update package.");
+      }
+
+      // Verify detached Ed25519 signature when a pinned public key is configured or required (fail closed).
+      if (this.requireSignature && !this.trustedPublicKeyPem) {
+        throw new Error("Signed updates are required, but no pinned Ed25519 release public key is configured.");
+      }
+      let cryptographicallyVerified = false;
+      if (this.trustedPublicKeyPem) {
+        const sigAsset = latestAssets.find(
+          (a) =>
+            typeof a.name === "string" &&
+            typeof a.browser_download_url === "string" &&
+            a.browser_download_url.startsWith("https://") &&
+            a.name.toLowerCase() === `${assetName.toLowerCase()}.sig`,
+        );
+        if (!sigAsset?.browser_download_url) {
+          throw new Error("Update signature (.sig) missing; refusing unverified release.");
+        }
+        const sigPath = path.join(workDir, "update.sig");
+        await downloadBinaryWithProgress(
+          sigAsset.browser_download_url,
+          sigPath,
+          `Vizzard/${this.state.currentVersion}`,
+          () => {},
+        );
+        if (!verifyDetachedEd25519(downloadPath, fs.readFileSync(sigPath), this.trustedPublicKeyPem)) {
+          throw new Error("Downloaded update failed Ed25519 signature verification.");
+        }
+        cryptographicallyVerified = true;
+      }
+
+      // Basic format validation (ZIP = "PK", EXE = "MZ")
       const fd = fs.openSync(downloadPath, "r");
       const header = Buffer.alloc(2);
       const bytesRead = fs.readSync(fd, header, 0, 2, 0);
@@ -697,6 +953,11 @@ export class AppUpdater {
       if (assetName.toLowerCase().endsWith(".exe")) {
         if (magic !== "MZ") {
           throw new Error("Downloaded installer file is invalid or incomplete.");
+        }
+        if (!cryptographicallyVerified && !(await verifyAuthenticodeValid(downloadPath))) {
+          throw new Error(
+            "Refusing to execute unsigned update installer (.exe). Download manually from the official GitHub release or configure a pinned Ed25519 key.",
+          );
         }
         this.setState({ status: "installing", progressPercent: 100 });
         const child = spawn(downloadPath, [], {
@@ -715,38 +976,22 @@ export class AppUpdater {
       this.setState({ status: "installing", progressPercent: 100 });
       const installDir = path.dirname(this.execPath);
       const nextVersion = this.state.latestVersion || "";
-      this.log(`ZIP verified (${magic}). Launching native updater helper into ${installDir}`);
+      this.log(`ZIP verified (${magic}). Preparing update into ${installDir}`);
 
-      // Prefer compiled native C# updater binary (VizzardSetup.exe --apply-update) so Windows
-      // Defender/PowerShell policies never block updates cleanly.
+      // Never download and execute an unverified remote VizzardUpdater.exe helper.
+      // Only reuse the already-installed local VizzardUninstall.exe if present.
       let updaterExePath = "";
-      if (this.setupAssetUrl) {
-        const downloadedHelper = path.join(workDir, "VizzardUpdater.exe");
+      const localUninst = path.join(installDir, "VizzardUninstall.exe");
+      if (fs.existsSync(localUninst)) {
+        const copiedHelper = path.join(workDir, "VizzardUpdater.exe");
         try {
-          await downloadBinaryWithProgress(
-            this.setupAssetUrl,
-            downloadedHelper,
-            `Vizzard/${this.state.currentVersion}`,
-            () => {},
-          );
-          if (fs.existsSync(downloadedHelper) && fs.statSync(downloadedHelper).size > 20000) {
-            updaterExePath = downloadedHelper;
-          }
-        } catch (err) {
-          this.log(`Optional helper fetch fallback: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-
-      if (!updaterExePath) {
-        const localUninst = path.join(installDir, "VizzardUninstall.exe");
-        if (fs.existsSync(localUninst)) {
-          const copiedHelper = path.join(workDir, "VizzardUpdater.exe");
-          try {
+          const stat = fs.lstatSync(localUninst);
+          if (stat.isFile() && !stat.isSymbolicLink()) {
             fs.copyFileSync(localUninst, copiedHelper);
             updaterExePath = copiedHelper;
-          } catch {
-            // Fall through to PowerShell fallback below
           }
+        } catch {
+          // Fall through to env-var-isolated PowerShell fallback below
         }
       }
 
@@ -760,9 +1005,9 @@ export class AppUpdater {
           `--version=${nextVersion}`,
           ...(this.logFilePath ? [`--log=${this.logFilePath}`] : []),
         ];
-        this.log(`Spawning native updater: ${updaterExePath}`);
+        this.log(`Spawning local native updater: ${updaterExePath}`);
         const helper = spawn(updaterExePath, args, {
-          cwd: os.tmpdir(),
+          cwd: workDir,
           detached: true,
           stdio: "ignore",
         });
@@ -771,13 +1016,54 @@ export class AppUpdater {
         return { ok: true };
       }
 
-      // Fallback PowerShell updater if native helper binary wasn't found
+      // Fallback PowerShell updater passing ALL dynamic paths strictly via environment variables
+      // so no single-quote or Unicode-quote injection is possible.
       const extractDir = path.join(workDir, "extracted");
       fs.mkdirSync(extractDir, { recursive: true });
-      await runPowerShell([
-        "-Command",
-        `Expand-Archive -LiteralPath '${escapePsSingleQuoted(downloadPath)}' -DestinationPath '${escapePsSingleQuoted(extractDir)}' -Force`,
-      ]);
+      // Extract ZIP with strict zip-slip, symlink, entry-count, and uncompressed byte caps (no Expand-Archive).
+      await runPowerShell(
+        [
+          "-Command",
+          [
+            "Add-Type -AssemblyName System.IO.Compression.FileSystem",
+            "$destRoot = [System.IO.Path]::GetFullPath($env:VIZZARD_UPDATE_EXTRACT)",
+            "if (-not $destRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $destRoot += [System.IO.Path]::DirectorySeparatorChar }",
+            "$maxEntries = 12000",
+            "$maxTotal = [int64]1610612736",
+            "$maxEntry = [int64]536870912",
+            "$zip = [System.IO.Compression.ZipFile]::OpenRead($env:VIZZARD_UPDATE_ZIP)",
+            "try {",
+            "  if ($zip.Entries.Count -gt $maxEntries) { throw 'Update ZIP exceeded max entry count.' }",
+            "  $total = [int64]0",
+            "  foreach ($entry in $zip.Entries) {",
+            "    $rel = $entry.FullName -replace '/', '\\'",
+            "    if ([System.IO.Path]::IsPathRooted($rel) -or $rel -match '(^|\\\\)\\.\\.(\\\\|$)' -or $rel -match ':') { throw 'Blocked unsafe path in update ZIP.' }",
+            "    $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destRoot, $rel))",
+            "    if (-not $target.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'Blocked zip-slip entry in update ZIP.' }",
+            "    if (($entry.ExternalAttributes -band 0xA0000000) -eq 0xA0000000) { throw 'Blocked symlink entry in update ZIP.' }",
+            "    if ([string]::IsNullOrEmpty($entry.Name)) { [System.IO.Directory]::CreateDirectory($target) | Out-Null; continue }",
+            "    if ($entry.Length -gt $maxEntry) { throw 'Update ZIP entry exceeded size limit.' }",
+            "    $parent = [System.IO.Path]::GetDirectoryName($target)",
+            "    if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }",
+            "    $in = $entry.Open()",
+            "    $out = [System.IO.File]::Create($target)",
+            "    try {",
+            "      $buf = New-Object byte[] 81920",
+            "      while (($read = $in.Read($buf, 0, $buf.Length)) -gt 0) {",
+            "        $total += $read",
+            "        if ($total -gt $maxTotal) { throw 'Update ZIP exceeded max uncompressed size.' }",
+            "        $out.Write($buf, 0, $read)",
+            "      }",
+            "    } finally { $out.Dispose(); $in.Dispose() }",
+            "  }",
+            "} finally { $zip.Dispose() }",
+          ].join("; "),
+        ],
+        {
+          VIZZARD_UPDATE_ZIP: downloadPath,
+          VIZZARD_UPDATE_EXTRACT: extractDir,
+        },
+      );
       const sourceDir = resolveExtractedAppRoot(extractDir);
       if (!sourceDir) {
         throw new Error("Update archive did not contain Vizzard.exe.");
@@ -785,12 +1071,12 @@ export class AppUpdater {
 
       const psScriptPath = path.join(workDir, "apply-update.ps1");
       const scriptContent = [
-        `$targetPid = ${process.pid}`,
-        `$sourceDir = '${escapePsSingleQuoted(sourceDir)}'`,
-        `$installDir = '${escapePsSingleQuoted(installDir)}'`,
-        `$exePath = '${escapePsSingleQuoted(this.execPath)}'`,
-        `$workDir = '${escapePsSingleQuoted(workDir)}'`,
-        `$nextVersion = '${escapePsSingleQuoted(nextVersion)}'`,
+        `$targetPid = [int]$env:VIZZARD_UPDATE_PID`,
+        `$sourceDir = $env:VIZZARD_UPDATE_SRC`,
+        `$installDir = $env:VIZZARD_UPDATE_DEST`,
+        `$exePath = $env:VIZZARD_UPDATE_EXE`,
+        `$workDir = $env:VIZZARD_UPDATE_WORKDIR`,
+        `$nextVersion = $env:VIZZARD_UPDATE_VERSION`,
         `for ($i = 0; $i -lt 40; $i++) {`,
         `  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }`,
         `  Start-Sleep -Milliseconds 200`,
@@ -806,23 +1092,34 @@ export class AppUpdater {
         `    Start-Sleep -Milliseconds 250`,
         `  }`,
         `}`,
-        `robocopy $sourceDir $installDir /E /IS /IT /R:10 /W:1 | Out-Null`,
+        `robocopy $sourceDir $installDir /E /XJ /IS /IT /R:10 /W:1 | Out-Null`,
         `if ($nextVersion -and (Test-Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Vizzard')) {`,
         `  Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Vizzard' -Name 'DisplayVersion' -Value $nextVersion -ErrorAction SilentlyContinue`,
         `}`,
         `if (Test-Path $exePath) { Start-Process -FilePath $exePath }`,
         `try { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}`,
       ].join("\r\n");
-      fs.writeFileSync(psScriptPath, scriptContent, "utf8");
+      if (fs.existsSync(psScriptPath) && fs.lstatSync(psScriptPath).isSymbolicLink()) {
+        throw new Error("Refusing to write update script through a symbolic link.");
+      }
+      fs.writeFileSync(psScriptPath, scriptContent, { encoding: "utf8", mode: 0o600 });
 
       const updater = spawn(
-        "powershell.exe",
+        getSystemPowerShellPath(),
         ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", psScriptPath],
         {
-          cwd: os.tmpdir(),
+          cwd: workDir,
           detached: true,
           stdio: "ignore",
           windowsHide: true,
+          env: getMinimalPowerShellEnv({
+            VIZZARD_UPDATE_PID: String(process.pid),
+            VIZZARD_UPDATE_SRC: sourceDir,
+            VIZZARD_UPDATE_DEST: installDir,
+            VIZZARD_UPDATE_EXE: this.execPath,
+            VIZZARD_UPDATE_WORKDIR: workDir,
+            VIZZARD_UPDATE_VERSION: nextVersion,
+          }),
         },
       );
       updater.unref();

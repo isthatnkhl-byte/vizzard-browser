@@ -141,8 +141,28 @@ export class AgyAcpClient {
       return this.child;
     }
     const cmd = resolveCliSpawnCommand(this.executablePath, ["acp", "--stdio"]);
+    const env: NodeJS.ProcessEnv = {};
+    for (const k of [
+      "PATH",
+      "Path",
+      "PATHEXT",
+      "SystemRoot",
+      "WINDIR",
+      "TEMP",
+      "TMP",
+      "HOME",
+      "USERPROFILE",
+      "APPDATA",
+      "LOCALAPPDATA",
+      "LANG",
+      "TERM",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+    ]) {
+      if (process.env[k] !== undefined) env[k] = process.env[k];
+    }
     const child = spawn(cmd.file, cmd.args, {
-      env: { ...process.env },
+      env,
       shell: false,
       ...(cmd.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       stdio: ["pipe", "pipe", "pipe"],
@@ -192,16 +212,33 @@ export class AgyAcpClient {
     child.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  private request<T = unknown>(method: string, params: Record<string, unknown>): Promise<T> {
+  private request<T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = 30_000,
+  ): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        reject(new Error(`agy acp RPC "${method}" timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+      timer.unref?.();
       this.pending.set(id, {
-        resolve: (val) => resolve(val as T),
-        reject,
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       try {
         this.sendRaw({ jsonrpc: "2.0", id, method, params });
       } catch (err) {
+        clearTimeout(timer);
         this.pending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -250,9 +287,21 @@ export class AgyAcpClient {
       }
       const options = Array.isArray(params.options) ? params.options : [];
       const chosen = decision.allow
-        ? options.find((o) => /allow_once|allow/i.test(`${o.kind || ""} ${o.optionId || ""}`))
+        ? options.find((o) => {
+            const label = `${o.kind || ""} ${o.optionId || ""}`;
+            return (
+              !/allow_always|always_allow|allow_session|session_allow|\balways\b/i.test(label) &&
+              /\ballow_once\b|\ballow\b/i.test(label)
+            );
+          })
         : options.find((o) => /reject_once|reject|deny/i.test(`${o.kind || ""} ${o.optionId || ""}`));
       if (this.child && this.child.exitCode === null && !this.child.killed) {
+        const denyOption = options.find((o) =>
+          /reject_once|reject|deny/i.test(`${o.kind || ""} ${o.optionId || ""}`),
+        );
+        const outcomeOptionId = decision.allow
+          ? chosen?.optionId ?? denyOption?.optionId ?? "deny"
+          : chosen?.optionId ?? "deny";
         this.child.stdin.write(
           `${JSON.stringify({
             jsonrpc: "2.0",
@@ -260,7 +309,7 @@ export class AgyAcpClient {
             result: {
               outcome: {
                 outcome: "selected",
-                optionId: chosen?.optionId || (decision.allow ? "allow" : "deny"),
+                optionId: outcomeOptionId,
               },
             },
           })}\n`,

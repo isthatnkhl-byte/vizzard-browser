@@ -300,25 +300,29 @@ export function parseKeyComboString(keyCombo: string): { key: string; modifiers:
 export function redactBrowserText(text: string, secrets: Iterable<string>): string {
   if (!text) return text;
   const withLiterals = redactKnownSecrets(text, secrets, 1);
-  // Always strip strong token shapes, auth headers, PEM keys, userinfo, data URIs, and Luhn cards
-  // without over-redacting benign webpage text containing words like state= or key:.
+  // Always strip strong token shapes, auth headers, PEM keys, userinfo, sensitive query/hash params,
+  // data URIs, and Luhn cards without over-redacting benign webpage text like state=active.
   const spans = secretTextSpans(withLiterals, {
     includeCards: true,
     includeAssignments: false,
-    includeQueryParams: false,
+    includeQueryParams: true,
   });
   return renderRedactionSpans(withLiterals, spans);
 }
 
 const SENSITIVE_URL_PARAM_RE =
-  /^(?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|oauth[-_]?token|client[-_]?secret|secret|token|code|state|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|password|auth|session|otp|nonce|jwt|bearer)$/i;
+  /^(?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|oauth[-_]?token|user[-_]?token|auth[-_]?token|csrf[-_]?token|jwt[-_]?token|reset[-_]?token|client[-_]?secret|secret|token|code|state|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|password|passwd|passphrase|private[-_]?key|auth|session|session[-_]?id|sessionid|sess|otp|nonce|jwt|bearer)$/i;
+
+const SENSITIVE_HASH_PARAM_RE =
+  /(?:^|[#&?;/!])(?:api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|oauth[-_]?token|user[-_]?token|auth[-_]?token|csrf[-_]?token|jwt[-_]?token|reset[-_]?token|client[-_]?secret|token|secret|key|auth|code|state|password|passwd|passphrase|private[-_]?key|session|session[-_]?id|sessionid|sess|otp|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|bearer|jwt|nonce)(?:=|%3d|%253d)/i;
 
 /**
  * Redacts secrets, URL userinfo, sensitive URL query parameters, and sensitive URL fragment tokens
  * before surfacing a URL to logs, traces, or LLMs.
  */
-export function redactBrowserUrl(rawUrl: string, secrets: Iterable<string>): string {
+export function redactBrowserUrl(rawUrl: string, secrets: Iterable<string>, depth = 0): string {
   if (!rawUrl) return rawUrl;
+  if (depth > 3) return "[redacted]";
   try {
     const parsed = new URL(rawUrl);
     const hadUserInfo = Boolean(parsed.username || parsed.password);
@@ -334,7 +338,12 @@ export function redactBrowserUrl(rawUrl: string, secrets: Iterable<string>): str
           queryChanged = true;
           pairs.push(`${encodeURIComponent(k)}=[redacted]`);
         } else {
-          pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+          // Recursively scrub nested URLs / embedded secret params (bounded depth) before re-encoding.
+          const safeVal = /^https?:\/\//i.test(v)
+            ? redactBrowserUrl(v, secrets, depth + 1)
+            : redactBrowserText(v, secrets);
+          if (safeVal !== v) queryChanged = true;
+          pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(safeVal)}`);
         }
       }
       if (queryChanged) {
@@ -343,10 +352,7 @@ export function redactBrowserUrl(rawUrl: string, secrets: Iterable<string>): str
         parsed.search = parsed.search.replace(/%5Bredacted%5D/gi, "[redacted]");
       }
     }
-    if (
-      parsed.hash &&
-      /(token|secret|key|auth|code|password|session|otp|sig|bearer|jwt)=/i.test(parsed.hash)
-    ) {
+    if (parsed.hash && SENSITIVE_HASH_PARAM_RE.test(parsed.hash)) {
       parsed.hash = "[redacted]";
     }
     let out = redactBrowserText(parsed.href, secrets).replace(/%5Bredacted%5D/gi, "[redacted]");
@@ -927,17 +933,17 @@ export class CdpSessionController {
    * ensuring a binding like `__vzOverlayAction` is registered solely in that
    * isolated world so untrusted page scripts cannot invoke or spoof host actions.
    */
-  async evalInOverlayWorld(
+  async evalInOverlayWorldResult(
     expression: string,
     bindingName = "__vzOverlayAction",
-  ): Promise<number | null> {
+  ): Promise<{ ok: boolean; value?: unknown; contextId?: number }> {
     try {
       await this.ensureAttached();
       const frames = await this.getFrameTree();
       const mainFrame = frames.find((f) => !f.parentId) ?? frames[0];
-      if (!mainFrame?.frameId) return null;
+      if (!mainFrame?.frameId) return { ok: false };
       const key = `root:${mainFrame.frameId}`;
-      const runInWorld = async (): Promise<number> => {
+      const runInWorld = async (): Promise<{ ok: boolean; value?: unknown; contextId?: number }> => {
         const contextId = await this.getOrCreateIsolatedWorld(mainFrame.frameId);
         if (bindingName && !this.overlayBindingsAdded.has(bindingName)) {
           await this.send("Runtime.enable", {}, undefined, 2_000).catch(() => {});
@@ -949,13 +955,19 @@ export class CdpSessionController {
           ).catch(() => {});
           this.overlayBindingsAdded.add(bindingName);
         }
-        await this.send(
+        const res = await this.send<{
+          result?: { value?: unknown };
+          exceptionDetails?: unknown;
+        }>(
           "Runtime.evaluate",
-          { expression, contextId, awaitPromise: false },
+          { expression, contextId, awaitPromise: true, returnByValue: true },
           undefined,
           3_000,
         );
-        return contextId;
+        if (res?.exceptionDetails) {
+          return { ok: false, contextId };
+        }
+        return { ok: true, value: res?.result?.value, contextId };
       };
       try {
         return await runInWorld();
@@ -966,8 +978,16 @@ export class CdpSessionController {
         return await runInWorld();
       }
     } catch {
-      return null;
+      return { ok: false };
     }
+  }
+
+  async evalInOverlayWorld(
+    expression: string,
+    bindingName = "__vzOverlayAction",
+  ): Promise<number | null> {
+    const out = await this.evalInOverlayWorldResult(expression, bindingName);
+    return out.ok && out.contextId !== undefined ? out.contextId : null;
   }
 
   private collectClosedShadowRoots(
@@ -1006,6 +1026,10 @@ export class CdpSessionController {
         () => undefined,
       );
     }
+    if (contextId === undefined) {
+      // Never execute scripts carrying live secrets in the untrusted page main world.
+      throw new Error("Isolated world unavailable for frame evaluation.");
+    }
 
     if (contextId !== undefined && closedBackendNodeIds.length > 0) {
       const args: Array<{ objectId: string }> = [];
@@ -1041,7 +1065,7 @@ export class CdpSessionController {
     }
 
     try {
-      const res = await this.send<{ result?: { value?: unknown } }>(
+      const res = await this.send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
         "Runtime.evaluate",
         {
           ...(contextId !== undefined ? { contextId } : {}),
@@ -1052,6 +1076,9 @@ export class CdpSessionController {
         2_000,
         signal,
       );
+      if (res?.exceptionDetails) {
+        throw new Error("Isolated-world frame evaluation threw an exception.");
+      }
       return res?.result?.value;
     } finally {
       if (closedBackendNodeIds.length > 0) {
@@ -1063,6 +1090,54 @@ export class CdpSessionController {
           signal,
         ).catch(() => {});
       }
+    }
+  }
+
+  /**
+   * Evaluates a script inside `vizzard-dom-private` across the main frame, every subframe,
+   * and every attached OOPIF child session, optionally exposing closed shadow roots via
+   * `globalThis.__vzClosedRoots`. Fails closed if any session or frame evaluation fails.
+   */
+  async evalInOverlayWorldAllFrames(
+    expression: string,
+    opts: { includeClosedRoots?: boolean; signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean; totalMasked: number }> {
+    let totalMasked = 0;
+    try {
+      await this.ensureAttached(opts.signal);
+      const sessions: Array<string | undefined> = [undefined, ...this.childSessions.keys()];
+      for (const sessionId of sessions) {
+        const frames = await this.getFrameTree(sessionId, opts.signal).catch(() => []);
+        if (frames.length === 0) {
+          return { ok: false, totalMasked };
+        }
+        let closedByFrame = new Map<string, number[]>();
+        if (opts.includeClosedRoots !== false) {
+          const docRes = await this.send<{ root?: CdpDomNode }>(
+            "DOM.getDocument",
+            { depth: -1, pierce: true },
+            sessionId,
+            3_000,
+            opts.signal,
+          ).catch(() => null);
+          closedByFrame = this.collectClosedShadowRoots(docRes?.root, frames[0].frameId);
+        }
+        for (const frame of frames) {
+          const val = await this.evaluateInFrame(
+            frame.frameId,
+            expression,
+            sessionId,
+            closedByFrame.get(frame.frameId) ?? [],
+            opts.signal,
+          );
+          if (typeof val === "number" && Number.isFinite(val)) {
+            totalMasked += val;
+          }
+        }
+      }
+      return { ok: true, totalMasked };
+    } catch {
+      return { ok: false, totalMasked };
     }
   }
 
@@ -1083,14 +1158,8 @@ export class CdpSessionController {
     for (const sessionId of sessions) {
       const frames = await this.getFrameTree(sessionId, signal).catch(() => []);
       if (frames.length === 0) {
-        await this.send(
-          "Runtime.evaluate",
-          { expression: expr, returnByValue: true },
-          sessionId,
-          2_000,
-          signal,
-        ).catch(() => {});
-        continue;
+        // Never run secret-bearing mask scripts in the untrusted page main world.
+        throw new Error("Frame tree unavailable for isolated-world DOM masking.");
       }
 
       const docRes = await this.send<{ root?: CdpDomNode }>(
@@ -1105,14 +1174,22 @@ export class CdpSessionController {
         frames[0].frameId,
       );
 
+      let firstFrameErr: unknown = null;
       for (const frame of frames) {
-        await this.evaluateInFrame(
-          frame.frameId,
-          expr,
-          sessionId,
-          closedByFrame.get(frame.frameId) ?? [],
-          signal,
-        ).catch(() => {});
+        try {
+          await this.evaluateInFrame(
+            frame.frameId,
+            expr,
+            sessionId,
+            closedByFrame.get(frame.frameId) ?? [],
+            signal,
+          );
+        } catch (err) {
+          if (!firstFrameErr) firstFrameErr = err;
+        }
+      }
+      if (firstFrameErr) {
+        throw firstFrameErr;
       }
     }
   }
@@ -1124,14 +1201,8 @@ export class CdpSessionController {
     for (const sessionId of sessions) {
       const frames = await this.getFrameTree(sessionId, signal).catch(() => []);
       if (frames.length === 0) {
-        await this.send(
-          "Runtime.evaluate",
-          { expression: expr, returnByValue: true },
-          sessionId,
-          2_000,
-          signal,
-        ).catch(() => {});
-        continue;
+        // Never run secret-bearing mask scripts in the untrusted page main world.
+        throw new Error("Frame tree unavailable for isolated-world DOM masking.");
       }
       for (const frame of frames) {
         await this.evaluateInFrame(frame.frameId, expr, sessionId, [], signal).catch(

@@ -143,21 +143,15 @@ export const SiteLogo: React.FC<{
   faviconUrl?: string;
   pageUrl?: string;
   size?: number;
-}> = ({ faviconUrl, pageUrl, size = 15 }) => {
+}> = ({ faviconUrl, pageUrl: _pageUrl, size = 15 }) => {
   const [failedSrc, setFailedSrc] = React.useState<string | null>(null);
   const candidateSrc = React.useMemo(() => {
-    if (faviconUrl && (faviconUrl.startsWith("http://") || faviconUrl.startsWith("https://") || faviconUrl.startsWith("data:"))) {
+    // Only render pre-fetched data:image/ favicons so UI never emits ambient requests bypassing workspace Tor/VPN.
+    if (faviconUrl && faviconUrl.startsWith("data:image/")) {
       return faviconUrl;
     }
-    if (pageUrl && (pageUrl.startsWith("http://") || pageUrl.startsWith("https://"))) {
-      try {
-        return `${new URL(pageUrl).origin}/favicon.ico`;
-      } catch {
-        return undefined;
-      }
-    }
     return undefined;
-  }, [faviconUrl, pageUrl]);
+  }, [faviconUrl]);
 
   if (!candidateSrc || failedSrc === candidateSrc) {
     return (

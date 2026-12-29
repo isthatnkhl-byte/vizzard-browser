@@ -66,6 +66,32 @@ async function main() {
     ],
   });
   console.log("Packaged output:", appPaths);
+  for (const appDir of appPaths) {
+    const exePath = path.join(appDir, "Vizzard.exe");
+    if (!fs.existsSync(exePath)) continue;
+    try {
+      const fusesMod = await import("@electron/fuses");
+      await fusesMod.flipFuses(exePath, {
+        version: fusesMod.FuseVersion.V1,
+        [fusesMod.FuseV1Options.RunAsNode]: false,
+        [fusesMod.FuseV1Options.EnableCookieEncryption]: true,
+        [fusesMod.FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
+        [fusesMod.FuseV1Options.EnableNodeCliInspectArguments]: false,
+        [fusesMod.FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true,
+        [fusesMod.FuseV1Options.OnlyLoadAppFromAsar]: true,
+        // Keep true while uiView loads dist/index.html over file:// inside app.asar (false causes ERR_FILE_NOT_FOUND).
+        [fusesMod.FuseV1Options.GrantFileProtocolExtraPrivileges]: true,
+      });
+      console.log("Applied Electron fuses to:", exePath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/Cannot find package '@electron\/fuses'|ERR_MODULE_NOT_FOUND/i.test(msg)) {
+        console.warn("Skipping Electron fuses: @electron/fuses is not installed in devDependencies.");
+      } else {
+        throw err;
+      }
+    }
+  }
 }
 
 main().catch((err) => {

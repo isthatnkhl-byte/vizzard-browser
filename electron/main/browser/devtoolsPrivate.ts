@@ -117,10 +117,40 @@ export function buildBlurScript(): string {
   })()`;
 }
 
-export function buildArmScript(privateValue: boolean): string {
+const PRIVATE_VISIBLE_GUARD = `(node) => {
+  if (!node || node.disabled || node.readOnly) return false;
+  const r = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+  if (!r || r.width <= 0 || r.height <= 0) return false;
+  const st = window.getComputedStyle ? window.getComputedStyle(node) : null;
+  if (st && (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0')) return false;
+  return true;
+}`;
+
+const PRIVATE_OTP_GUARD = `(node) => {
+  if (node.tagName !== 'INPUT') return false;
+  const t = (node.getAttribute('type') || 'text').toLowerCase();
+  if (!['text', 'tel', 'number', 'password', ''].includes(t)) return false;
+  const ac = (node.getAttribute('autocomplete') || '').toLowerCase();
+  if (ac.includes('one-time-code')) return true;
+  if ((node.getAttribute('inputmode') || '').toLowerCase() === 'numeric') return true;
+  const maxLen = Number(node.getAttribute('maxlength'));
+  if (Number.isInteger(maxLen) && maxLen >= 1 && maxLen <= 8) return true;
+  const meta = ((node.getAttribute('name') || '') + ' ' + (node.getAttribute('id') || '') + ' ' + (node.getAttribute('aria-label') || '') + ' ' + (node.getAttribute('placeholder') || '')).toLowerCase();
+  return /(?:otp|totp|2fa|mfa|verif|auth[-_]?code|one[-_]?time|pin|code)/.test(meta);
+}`;
+
+export function buildArmScript(
+  privateValue: boolean,
+  requirePasswordField = false,
+  requireOtpField = false,
+): string {
   return `(() => {
     const node = ${ACTIVE_ELEMENT_EXPR};
     if (!node || node !== globalThis.__vzFocused) return '';
+    const isVis = ${PRIVATE_VISIBLE_GUARD};
+    const isOtp = ${PRIVATE_OTP_GUARD};
+    if (${Boolean(requirePasswordField)} && (node.tagName !== 'INPUT' || (node.getAttribute('type') || '').toLowerCase() !== 'password' || !isVis(node))) return '';
+    if (${Boolean(requireOtpField)} && (!isVis(node) || !isOtp(node))) return '';
     globalThis.__vzField = node;
     if (${Boolean(privateValue)}) (globalThis.__vzPrivateFields ??= new Set()).add(node);
     node.setAttribute('autocomplete', 'off');
@@ -133,10 +163,18 @@ export function buildArmScript(privateValue: boolean): string {
   })()`;
 }
 
-export function buildInsertScript(text: string): string {
+export function buildInsertScript(
+  text: string,
+  requirePasswordField = false,
+  requireOtpField = false,
+): string {
   return `(() => {
     const node = ${ACTIVE_ELEMENT_EXPR};
     if (!node || node !== globalThis.__vzField || node.tagName === 'SELECT') return false;
+    const isVis = ${PRIVATE_VISIBLE_GUARD};
+    const isOtp = ${PRIVATE_OTP_GUARD};
+    if (${Boolean(requirePasswordField)} && (node.tagName !== 'INPUT' || (node.getAttribute('type') || '').toLowerCase() !== 'password' || !isVis(node))) return false;
+    if (${Boolean(requireOtpField)} && (!isVis(node) || !isOtp(node))) return false;
     for (const character of ${JSON.stringify(text)}) {
       if (!node.isConnected || ${ACTIVE_ELEMENT_EXPR} !== node || !document.execCommand('insertText', false, character)) {
         return false;
@@ -377,12 +415,16 @@ export interface DevtoolsPrivateController {
     expectedOrigin: string,
     privateValue?: boolean,
     signal?: AbortSignal,
+    requirePasswordField?: boolean,
+    requireOtpField?: boolean,
   ): Promise<string>;
   insert(
     field: FocusedPrivateField,
     expectedOrigin: string,
     text: string,
     signal?: AbortSignal,
+    requirePasswordField?: boolean,
+    requireOtpField?: boolean,
   ): Promise<boolean>;
   code(
     field: FocusedPrivateField,
@@ -461,8 +503,13 @@ export function createDevtoolsPrivateController(
     return frames;
   };
 
-  const frameOriginOf = (frame: PrivateFrameInfo | undefined): string | null =>
-    normalizeExactOrigin(frame?.securityOrigin) ?? normalizeExactOrigin(frame?.url);
+  const frameOriginOf = (frame: PrivateFrameInfo | undefined): string | null => {
+    // Opaque sandboxed iframes report securityOrigin === "null" — never fall back to frame.url.
+    if (typeof frame?.securityOrigin === "string" && frame.securityOrigin.trim().toLowerCase() === "null") {
+      return null;
+    }
+    return normalizeExactOrigin(frame?.securityOrigin) ?? normalizeExactOrigin(frame?.url);
+  };
 
   const getWorldId = async (
     sessionId: string | undefined,
@@ -678,7 +725,7 @@ export function createDevtoolsPrivateController(
               }
             }
             results.push({
-              origin: frameOriginOf(frame) ?? frame.securityOrigin ?? "",
+              origin: frameOriginOf(frame) ?? "",
               sessionId: sid,
               frameId: frame.id,
               loaderId: frame.loaderId ?? "",
@@ -851,11 +898,18 @@ export function createDevtoolsPrivateController(
       expectedOrigin: string,
       privateValue = true,
       signal?: AbortSignal,
+      requirePasswordField = false,
+      requireOtpField = false,
     ): Promise<string> {
       await assertOriginAndLoader(field, expectedOrigin, signal);
       try {
         const value = String(
-          (await evalInWorld(field.sessionId, field.contextId, buildArmScript(privateValue), signal)) ?? "",
+          (await evalInWorld(
+            field.sessionId,
+            field.contextId,
+            buildArmScript(privateValue, requirePasswordField, requireOtpField),
+            signal,
+          )) ?? "",
         );
         await assertOriginAndLoader(field, expectedOrigin, signal);
         return value;
@@ -869,11 +923,18 @@ export function createDevtoolsPrivateController(
       expectedOrigin: string,
       text: string,
       signal?: AbortSignal,
+      requirePasswordField = false,
+      requireOtpField = false,
     ): Promise<boolean> {
       await assertOriginAndLoader(field, expectedOrigin, signal);
       try {
         const ok =
-          (await evalInWorld(field.sessionId, field.contextId, buildInsertScript(text), signal)) === true;
+          (await evalInWorld(
+            field.sessionId,
+            field.contextId,
+            buildInsertScript(text, requirePasswordField, requireOtpField),
+            signal,
+          )) === true;
         await assertOriginAndLoader(field, expectedOrigin, signal);
         return ok;
       } catch (error) {

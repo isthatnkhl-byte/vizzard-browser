@@ -49,11 +49,17 @@ export class VpnKeyStore {
     if (this.isEncryptionAvailable()) {
       return safeStorage.encryptString(plain).toString("base64");
     }
-    return `plain:${Buffer.from(plain, "utf8").toString("base64")}`;
+    if (process.env.VIZZARD_ALLOW_PLAINTEXT_VPN_KEYS === "1") {
+      return `plain:${Buffer.from(plain, "utf8").toString("base64")}`;
+    }
+    throw new Error("OS credential encryption is unavailable; refusing to persist plaintext VPN private keys.");
   }
 
   private decrypt(blob: string): string {
     if (blob.startsWith("plain:")) {
+      if (process.env.VIZZARD_ALLOW_PLAINTEXT_VPN_KEYS !== "1") {
+        return "";
+      }
       return Buffer.from(blob.slice("plain:".length), "base64").toString("utf8");
     }
     if (!this.isEncryptionAvailable()) {
@@ -72,6 +78,11 @@ export class VpnKeyStore {
         this.profiles = [];
         return;
       }
+      const stat = fs.lstatSync(this.filePath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        this.profiles = [];
+        return;
+      }
       const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as StoredVpnProfile[];
       if (Array.isArray(parsed)) {
         this.profiles = parsed.filter(
@@ -84,18 +95,30 @@ export class VpnKeyStore {
         );
       }
     } catch {
+      try {
+        const corruptBackup = `${this.filePath}.corrupt-${Date.now()}`;
+        if (fs.existsSync(this.filePath)) fs.copyFileSync(this.filePath, corruptBackup);
+      } catch {
+        // Ignore backup errors
+      }
       this.profiles = [];
     }
   }
 
   private flush(): void {
+    const tmp = `${this.filePath}.tmp`;
     try {
-      const tmp = `${this.filePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.profiles, null, 2), { encoding: "utf8", mode: 0o600 });
-      fs.renameSync(tmp, this.filePath);
-    } catch {
-      // Ignore write failures cleanly
+      const st = fs.lstatSync(tmp);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error("Refusing to write VPN keystore through symlink temp file.");
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
     }
+    fs.writeFileSync(tmp, JSON.stringify(this.profiles, null, 2), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, this.filePath);
   }
 
   private toPublicView(p: StoredVpnProfile): VpnProfile {
@@ -143,15 +166,18 @@ export class VpnKeyStore {
       encryptedRawConfig: this.encrypt(sanitizedRaw),
     };
 
-    if (opts.backend === "warp") {
-      // Maintain at most one auto-registered WARP identity
-      this.profiles = this.profiles.filter((p) => p.backend !== "warp");
-    } else {
-      this.profiles = this.profiles.filter((p) => p.id !== id);
+    const prevProfiles = this.profiles;
+    const nextProfiles =
+      opts.backend === "warp"
+        ? prevProfiles.filter((p) => p.backend !== "warp")
+        : prevProfiles.filter((p) => p.id !== id);
+    this.profiles = [record, ...nextProfiles];
+    try {
+      this.flush();
+    } catch (err) {
+      this.profiles = prevProfiles;
+      throw err;
     }
-
-    this.profiles.unshift(record);
-    this.flush();
 
     return {
       profile: this.toPublicView(record),
@@ -165,17 +191,19 @@ export class VpnKeyStore {
     const raw = this.decrypt(found.encryptedRawConfig);
     if (!raw) return null;
 
-    if (found.configSha256) {
-      const actualSha = crypto.createHash("sha256").update(raw, "utf8").digest("hex");
-      if (actualSha.length !== found.configSha256.length) return null;
-      if (
-        !crypto.timingSafeEqual(
-          Buffer.from(actualSha, "utf8"),
-          Buffer.from(found.configSha256, "utf8"),
-        )
-      ) {
-        return null;
-      }
+    if (!found.configSha256 || typeof found.configSha256 !== "string") {
+      // P1-26: Fail closed when SHA-256 integrity digest is missing (prevent downgrade stripping).
+      return null;
+    }
+    const actualSha = crypto.createHash("sha256").update(raw, "utf8").digest("hex");
+    if (actualSha.length !== found.configSha256.length) return null;
+    if (
+      !crypto.timingSafeEqual(
+        Buffer.from(actualSha, "utf8"),
+        Buffer.from(found.configSha256, "utf8"),
+      )
+    ) {
+      return null;
     }
 
     try {
@@ -188,9 +216,18 @@ export class VpnKeyStore {
   deleteProfile(profileId: string): boolean {
     const idx = this.profiles.findIndex((p) => p.id === profileId);
     if (idx < 0) return false;
-    this.profiles[idx].encryptedRawConfig = "";
-    this.profiles.splice(idx, 1);
-    this.flush();
+    const prevProfiles = this.profiles;
+    const removed = prevProfiles[idx]!;
+    const prevEncrypted = removed.encryptedRawConfig;
+    this.profiles = prevProfiles.filter((p) => p.id !== profileId);
+    try {
+      this.flush();
+    } catch (err) {
+      removed.encryptedRawConfig = prevEncrypted;
+      this.profiles = prevProfiles;
+      throw err;
+    }
+    removed.encryptedRawConfig = "";
     return true;
   }
 }

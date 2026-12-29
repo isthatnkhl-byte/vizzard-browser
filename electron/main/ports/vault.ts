@@ -34,6 +34,7 @@ export interface VaultPort {
     username: string,
     password: string,
   ): VaultEntryView;
+  getEntryMeta?(entryId: string): { workspaceId: string; origin: string } | null;
   getCredentials(entryId: string): VaultLoginDetails | null;
   deleteEntry(entryId: string): boolean;
   clearWorkspace(workspaceId: string): void;

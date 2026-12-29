@@ -25,6 +25,7 @@ function makeSettings(): BrowserSettings {
       effort: "medium",
       includeActiveTabScreenshot: false,
       rateLimiterEnabled: false,
+      permissionMode: "autopilot",
     },
   } as unknown as BrowserSettings;
 }

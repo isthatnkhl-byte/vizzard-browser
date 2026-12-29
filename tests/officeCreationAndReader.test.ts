@@ -33,6 +33,7 @@ function makeMinimalSettings(): BrowserSettings {
       effort: "medium",
       includeActiveTabScreenshot: false,
       rateLimiterEnabled: false,
+      permissionMode: "autopilot",
     },
   } as unknown as BrowserSettings;
 }
@@ -142,35 +143,37 @@ describe("Agent File Creation & Previewers (.md, .docx, .pptx, .xlsx/.csv)", () 
       getSettings: makeMinimalSettings,
     });
 
-    const mdPath = path.join(dir, "summary.md");
+    const mdName = `test-summary-${Date.now()}.md`;
     const mdOut = await executor.execute({
       toolCallId: "c1",
       sessionId: "s1",
       name: "create_file",
       input: {
-        fileName: mdPath,
+        fileName: mdName,
         content: "# Release Notes\n\n| Feature | Status |\n| --- | --- |\n| Reader | **Ready** |\n",
       },
     });
     expect(mdOut.isError).toBeFalsy();
     const mdParsed = JSON.parse(mdOut.output) as { filePath: string; previewUrl: string };
+    tempFiles.push(mdParsed.filePath);
     expect(mdParsed.previewUrl).toContain("vizzard://reader?file=");
     const loadedMd = await loadReaderDocument(mdParsed.filePath);
     expect(loadedMd.kind).toBe("markdown");
     expect(loadedMd.textContent).toContain("Release Notes");
 
-    const xlsxPath = path.join(dir, "expenses.xlsx");
+    const xlsxName = `test-expenses-${Date.now()}.xlsx`;
     const xlsxOut = await executor.execute({
       toolCallId: "c2",
       sessionId: "s1",
       name: "create_spreadsheet",
       input: {
-        fileName: xlsxPath,
+        fileName: xlsxName,
         sheets: [{ name: "Q4", rows: [["Item", "Cost"], ["API", 50], ["Sum", "=SUM(B2:B2)"]] }],
       },
     });
     expect(xlsxOut.isError).toBeFalsy();
     const xlsxParsed = JSON.parse(xlsxOut.output) as { filePath: string };
+    tempFiles.push(xlsxParsed.filePath);
     const loadedSheet = await loadReaderDocument(xlsxParsed.filePath);
     expect(loadedSheet.kind).toBe("sheet");
     expect(loadedSheet.sheets?.[0]?.formulas?.B3).toBe("=SUM(B2:B2)");

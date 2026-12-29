@@ -28,12 +28,28 @@ const PASSWORD_OTP_SCRUB_SCRIPT = `(() => {
     }
   }
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  const areaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
   if (!setter) return false;
   const sensitive = roots.flatMap((r) =>
-    Array.from(r.querySelectorAll('input[type="password"],input[autocomplete~="one-time-code"]'))
+    Array.from(r.querySelectorAll('input,textarea,[contenteditable]')).filter((el) => {
+      if (el.isContentEditable) {
+        const meta = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('id') || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+        return /(?:^|[^a-z0-9])(?:otp|totp|cvv|cvc|passcode|password|passwd|pin|secret|token|card_?number)(?:$|[^a-z0-9])/.test(meta);
+      }
+      const t = (el.getAttribute('type') || '').toLowerCase();
+      if (el.tagName === 'INPUT' && t === 'password') return true;
+      const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+      if (/(?:password|one-time-code|cc-)/.test(ac)) return true;
+      const meta = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('id') || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+      return /(?:^|[^a-z0-9])(?:otp|totp|cvv|cvc|passcode|password|passwd|pin|card_?number|secret|token)(?:$|[^a-z0-9])/.test(meta);
+    })
   );
-  for (const input of sensitive) setter.call(input, '');
-  return sensitive.every((input) => input.value === '');
+  for (const el of sensitive) {
+    if (el.tagName === 'INPUT') setter.call(el, '');
+    else if (el.tagName === 'TEXTAREA' && areaSetter) areaSetter.call(el, '');
+    else if (el.isContentEditable) el.textContent = '';
+  }
+  return sensitive.every((el) => el.isContentEditable ? el.textContent === '' : el.value === '');
 })()`;
 
 function isSavableLoginOrigin(origin: string): boolean {
@@ -59,6 +75,7 @@ interface PendingPageEntry {
   tab: TabRuntime;
   view: UserRequestView;
   resolve: (outcome: { status: string; reason?: string }) => void;
+  capturingReturn?: boolean;
   finishingTask?: Promise<boolean>;
 }
 
@@ -162,7 +179,7 @@ export class UserRequestsManager {
 
     const requestId = crypto.randomUUID();
     const previewShot =
-      tab.agentDOM.isPrivateDocumentLocked?.() || purpose === "payment"
+      tab.agentDOM.isPrivateDocumentLocked?.() || purpose === "payment" || purpose === "sign-in"
         ? null
         : await tab.agentDOM.captureScreenshotWithHiddenFallback(signal).catch(() => null);
     const transitioned =
@@ -560,6 +577,10 @@ export class UserRequestsManager {
   }
 
   private captureSavableLoginForEntry(entry: PendingPageEntry | PendingCaptchaEntry): SavableLoginSummary | undefined {
+    if (entry.kind !== "page" || entry.view.purpose !== "sign-in") {
+      entry.tab.agentDOM.clearTypedLogin?.();
+      return undefined;
+    }
     const login = entry.tab.agentDOM.getTypedLogin?.(entry.view.createdAt);
     if (!login || !login.password || !isSavableLoginOrigin(login.origin)) {
       return undefined;
@@ -627,13 +648,11 @@ export class UserRequestsManager {
         return { handled: true };
       }
       this.stopHandoffStreamsForRequest(requestId);
-      const savable =
-        answer.action === "return" ? this.captureSavableLoginForEntry(entry) : undefined;
       entry.tab.agentDOM.clearTypedLogin?.();
       this.pending.delete(requestId);
       this.publish();
       await Promise.resolve(entry.resolve(answer.action === "return" ? "confirmed" : "skipped"));
-      return { handled: true, ...(savable ? { savableLogin: savable } : {}) };
+      return { handled: true };
     }
 
     if (entry.kind === "question") {
@@ -657,19 +676,31 @@ export class UserRequestsManager {
         this.updateStage(entry, { kind: "user" });
         return { handled: true };
       case "return": {
+        if (entry.finishingTask || entry.capturingReturn) {
+          return { handled: true };
+        }
+        entry.capturingReturn = true;
         this.stopHandoffStreamsForRequest(requestId);
-        if (entry.view.purpose === "sign-in") {
-          await entry.tab.agentDOM.captureActiveDomInputsForLogin?.().catch(() => {});
+        let savable: SavableLoginSummary | undefined;
+        try {
+          if (entry.view.purpose === "sign-in") {
+            await entry.tab.agentDOM.captureActiveDomInputsForLogin?.().catch(() => {});
+            savable = this.captureSavableLoginForEntry(entry);
+          } else {
+            entry.tab.agentDOM.clearTypedLogin?.();
+          }
+          const ok = await this.finishPage(entry, "returned");
+          if (!ok && savable) {
+            this.consumeSavableLogin(requestId);
+            return { handled: false };
+          }
+          return { handled: ok, ...(ok && savable ? { savableLogin: savable } : {}) };
+        } finally {
+          entry.capturingReturn = false;
         }
-        const savable = this.captureSavableLoginForEntry(entry);
-        const ok = await this.finishPage(entry, "returned");
-        if (!ok && savable) {
-          this.consumeSavableLogin(requestId);
-          return { handled: false };
-        }
-        return { handled: ok, ...(ok && savable ? { savableLogin: savable } : {}) };
       }
       case "failed":
+        if (entry.capturingReturn) return { handled: true };
         this.stopHandoffStreamsForRequest(requestId);
         entry.tab.agentDOM.clearTypedLogin?.();
         return {
@@ -681,7 +712,9 @@ export class UserRequestsManager {
               : "User could not finish sign-in.",
           ),
         };
+      case "skip":
       case "cancel":
+        if (entry.capturingReturn) return { handled: true };
         this.stopHandoffStreamsForRequest(requestId);
         entry.tab.agentDOM.clearTypedLogin?.();
         return { handled: await this.finishPage(entry, "cancelled") };

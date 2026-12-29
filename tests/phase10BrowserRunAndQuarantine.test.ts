@@ -559,7 +559,7 @@ describe("Phase 10.4 — Event-Driven tab_wait & MOTW Download Quarantine", () =
           waitForTurn: async () => ({ release: () => {} }),
           recordRateLimitSuccess: () => {},
         } as never,
-        getSettings: () => ({ ai: { rateLimiterEnabled: true } }) as never,
+        getSettings: () => ({ ai: { rateLimiterEnabled: true, permissionMode: "autopilot" } }) as never,
         downloadQuarantine: quarantine,
         dnsResolver: async () => [{ address: "93.184.216.34", family: 4 }],
       });

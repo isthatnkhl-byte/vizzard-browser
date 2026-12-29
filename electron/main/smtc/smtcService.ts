@@ -1,9 +1,35 @@
 import path from "node:path";
 import fs from "node:fs";
-import os from "node:os";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { app } from "electron";
 import type { SmtcState } from "../../../shared/types";
+
+const ALLOWED_MEDIA_KEYS = new Set([0xb0, 0xb1, 0xb2, 0xb3]);
+
+function getSystemPowerShellPath(): string {
+  if (process.platform !== "win32") return "powershell.exe";
+  return path.join(
+    process.env.SystemRoot || "C:\\Windows",
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+}
+
+function getMinimalPowerShellEnv(): Record<string, string | undefined> {
+  return {
+    SystemRoot: process.env.SystemRoot,
+    WINDIR: process.env.WINDIR,
+    PATH: process.env.PATH,
+    PATHEXT: process.env.PATHEXT,
+    TEMP: process.env.TEMP,
+    TMP: process.env.TMP,
+    USERPROFILE: process.env.USERPROFILE,
+    APPDATA: process.env.APPDATA,
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+  };
+}
 
 export interface SmtcServiceOptions {
   onStateChanged: (state: SmtcState) => void;
@@ -31,7 +57,13 @@ function resolvePs1Path(): string | null {
       // If inside an .asar archive, PowerShell cannot read it directly — copy to userData
       if (c.includes(".asar")) {
         const outPath = path.join(app.getPath("userData"), "smtc-poll.ps1");
-        fs.writeFileSync(outPath, fs.readFileSync(c, "utf8"), "utf8");
+        try {
+          const st = fs.lstatSync(outPath);
+          if (st.isSymbolicLink() || !st.isFile()) return null;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
+        }
+        fs.writeFileSync(outPath, fs.readFileSync(c, "utf8"), { encoding: "utf8", mode: 0o600 });
         return outPath;
       }
       return c;
@@ -40,9 +72,9 @@ function resolvePs1Path(): string | null {
   return null;
 }
 
-/** Writes a tiny C# snippet to a temp .ps1 and runs it for media key injection. */
+/** Sends an allowlisted virtual media key via PowerShell -EncodedCommand without creating temp files. */
 function sendMediaKey(vk: number): void {
-  const tmpFile = path.join(os.tmpdir(), `vz-mk-${Date.now()}.ps1`);
+  if (process.platform !== "win32" || !ALLOWED_MEDIA_KEYS.has(vk)) return;
   const script = `
 Add-Type -TypeDefinition @"
 using System;
@@ -57,14 +89,12 @@ public class VzMediaKey {
 "@ -Language CSharp
 [VzMediaKey]::Send(${vk})
 `;
-  fs.writeFileSync(tmpFile, script, "utf8");
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
   execFile(
-    "powershell",
-    ["-ExecutionPolicy", "Bypass", "-NonInteractive", "-File", tmpFile],
-    { timeout: 5000 },
-    () => {
-      try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
-    },
+    getSystemPowerShellPath(),
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+    { timeout: 5000, windowsHide: true, env: getMinimalPowerShellEnv() },
+    () => {},
   );
 }
 
@@ -95,18 +125,24 @@ export class SmtcService {
       return;
     }
 
-    this.ps = spawn("powershell", [
-      "-ExecutionPolicy", "Bypass",
+    this.ps = spawn(getSystemPowerShellPath(), [
+      "-NoProfile",
       "-NonInteractive",
+      "-ExecutionPolicy", "Bypass",
       "-File", ps1,
     ], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      env: getMinimalPowerShellEnv(),
     });
 
+    const MAX_SMTC_BUF_BYTES = 64 * 1024;
     let buf = "";
     this.ps.stdout?.on("data", (chunk: Buffer) => {
       buf += chunk.toString("utf8");
+      if (buf.length > MAX_SMTC_BUF_BYTES) {
+        buf = buf.slice(buf.length - MAX_SMTC_BUF_BYTES);
+      }
       let nl: number;
       while ((nl = buf.indexOf("\n")) !== -1) {
         const line = buf.slice(0, nl).trim();

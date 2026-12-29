@@ -189,9 +189,16 @@ describe("Phase 13: Prompt-Injection-Isolated TrustWords Gate & Asymmetric Risk 
         threadId,
       );
 
-      // All 9 Vizzard ownSettings + opensContent tools cannot be granted 'read'
+      // All 9 ownSettings + real Vizzard non-read tools cannot be granted 'read'
       expect(ownSettings.size).toBe(9);
-      for (const settingName of [...ownSettings, "tab_upload", "local_files_read", "computer_open"]) {
+      for (const settingName of [
+        ...ownSettings,
+        "tab_upload",
+        "tab_download",
+        "tab_request_payment",
+        "save_workflow_script",
+        "create_document",
+      ]) {
         const res = evaluateTrustBasis(
           { run: true, source: "read", rule: false },
           {

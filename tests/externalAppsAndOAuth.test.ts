@@ -78,15 +78,15 @@ describe("External Apps Catalog & Streamlined OAuth MCP Workflow", () => {
       })?.id,
     ).toBe("slack");
 
-    // Favicon URLs & JSON file upload presets
+    // Ambient Google S2 favicon fetches are disabled to avoid leaking connected MCP domains outside workspace VPN/Tor.
     const linear = EXTERNAL_APPS_CATALOG.find((a) => a.id === "linear")!;
-    expect(getExternalAppFaviconUrl(linear.domain)).toContain("linear.app");
+    expect(getExternalAppFaviconUrl(linear.domain)).toBe("");
     expect(
       getConnectionFaviconUrl({
         name: "My Custom Team",
         endpoint: "https://mcp.figma.com/mcp",
       }),
-    ).toContain("figma.com");
+    ).toBeUndefined();
 
     const gmail = EXTERNAL_APPS_CATALOG.find((a) => a.id === "gmail")!;
     expect(gmail.stdioPreset?.envFields[0]?.isJsonFile).toBe(true);

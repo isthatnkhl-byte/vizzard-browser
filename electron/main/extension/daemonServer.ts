@@ -4,8 +4,6 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type {
-  AiProviderConfig,
-  BrowserSettings,
   ChatAttachmentSummary,
   ChatLoopState,
   IPCStateSnapshotMap,
@@ -22,6 +20,13 @@ import type { TabPoolManager } from "../browser/tabManager";
 import { BrowserControlMcpServer, type BrowserMcpStatus } from "../mcp/browserControlServer";
 import { VizzardSpeechProvider } from "../providers/speechProvider";
 import { createKeepOutStore } from "../security/keepOutStore";
+import { assertPublicAgentUrl, isLiteralPrivateOrLocalUrl } from "../network/ssrfGuard";
+import { redactSecretText } from "../security/redaction";
+import {
+  assertNoDangerousObjectKeys,
+  buildSafeSettingsPatch,
+  sanitizeSettingsForClient,
+} from "../security/settingsSecurity";
 import { AppStore } from "../storage/appStore";
 import { openVizzardDatabase } from "../storage/database";
 import { createSqliteModelTraces } from "../storage/traces";
@@ -53,12 +58,16 @@ interface WebSocketServerLike {
   close(): void;
 }
 
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const EXTENSION_ORIGIN_RE = /^(?:chrome|edge)-extension:\/\/([a-p]{32})$/i;
+const LOCAL_HOST_HEADER_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+
 function createWsServer(): WebSocketServerLike {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const wsMod = require("ws") as {
-    WebSocketServer: new (opts: { noServer: boolean }) => WebSocketServerLike;
+    WebSocketServer: new (opts: { noServer: boolean; maxPayload?: number }) => WebSocketServerLike;
   };
-  return new wsMod.WebSocketServer({ noServer: true });
+  return new wsMod.WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD_BYTES });
 }
 
 function resolveDefaultDataDir(): string {
@@ -66,12 +75,66 @@ function resolveDefaultDataDir(): string {
   return path.join(localAppData, "VizzardExtension", "vizzard-data");
 }
 
-function isAllowedOrigin(origin: string | undefined): boolean {
-  if (!origin) return true;
-  if (/^chrome-extension:\/\/[a-z0-9_-]+$/i.test(origin)) return true;
-  if (/^edge-extension:\/\/[a-z0-9_-]+$/i.test(origin)) return true;
-  if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) return true;
-  return false;
+function parseAllowedExtensionIds(raw?: string[]): Set<string> {
+  const source =
+    raw ??
+    (process.env.VIZZARD_ALLOWED_EXTENSION_IDS
+      ? process.env.VIZZARD_ALLOWED_EXTENSION_IDS.split(",")
+      : []);
+  const out = new Set<string>();
+  for (const item of source) {
+    const clean = item.trim().toLowerCase();
+    if (/^[a-p]{32}$/.test(clean)) out.add(clean);
+  }
+  return out;
+}
+
+function isAllowedExtensionOrigin(
+  origin: string | undefined,
+  allowedExtensionIds: Set<string>,
+): boolean {
+  if (!origin) return false;
+  const match = EXTENSION_ORIGIN_RE.exec(origin.trim());
+  if (!match) return false;
+  const extId = match[1]!.toLowerCase();
+  if (allowedExtensionIds.size > 0 && !allowedExtensionIds.has(extId)) {
+    return false;
+  }
+  return true;
+}
+
+function isAllowedHostHeader(hostHeader: string | string[] | undefined): boolean {
+  if (typeof hostHeader !== "string") return false;
+  const match = LOCAL_HOST_HEADER_RE.exec(hostHeader.trim());
+  if (!match) return false;
+  if (match[1] !== undefined) {
+    const port = Number(match[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+function safeTokenEquals(provided: string | undefined, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = crypto.createHash("sha256").update(provided, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function extractBearerToken(req: IncomingMessage): string | undefined {
+  const auth = req.headers.authorization;
+  if (typeof auth !== "string") return undefined;
+  const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+  return match?.[1];
+}
+
+function rejectUpgrade(socket: { write?: (data: string) => void; destroy: () => void }, status: number, label: string): void {
+  try {
+    socket.write?.(`HTTP/1.1 ${status} ${label}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  } catch {
+    // Ignore write failure on already-closed socket
+  }
+  socket.destroy();
 }
 
 function writeCorsJson(
@@ -79,16 +142,19 @@ function writeCorsJson(
   res: ServerResponse,
   status: number,
   body: unknown,
+  allowedExtensionIds: Set<string>,
 ): void {
   const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
   const headers: Record<string, string | number> = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
   };
-  if (origin && isAllowedOrigin(origin)) {
+  if (origin && isAllowedExtensionOrigin(origin, allowedExtensionIds)) {
     headers["Access-Control-Allow-Origin"] = origin;
     headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+    headers["Vary"] = "Origin";
   }
   const json = JSON.stringify(body);
   headers["Content-Length"] = Buffer.byteLength(json);
@@ -103,18 +169,29 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > 12 * 1024 * 1024) {
-      throw new Error("Request body too large.");
+      throw Object.assign(new Error("Request body too large."), { statusCode: 413 });
     }
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
-  return JSON.parse(raw) as Record<string, unknown>;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error("Invalid JSON request body."), { statusCode: 400 });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw Object.assign(new Error("Request body must be a JSON object."), { statusCode: 400 });
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export interface ExtensionDaemonHandle {
   daemonPort: number;
   daemonUrl: string;
+  authToken: string;
+  authTokenPath: string;
   mcpStatus: BrowserMcpStatus;
   tabPool: ExtensionTabPoolAdapter;
   toolExecutor: ToolExecutor;
@@ -130,6 +207,13 @@ export interface ExtensionDaemonOptions {
   dataDir?: string;
   autoStartMcp?: boolean;
   longTaskCheckInMs?: number;
+  authToken?: string;
+  allowedExtensionIds?: string[];
+  allowMissingOrigin?: boolean;
+  /** Must be explicitly true to allow daemon clients to submit reply/take-over answers to UserRequests. */
+  allowRemoteApprovals?: boolean;
+  /** Must be explicitly true to allow daemon clients to open/navigate loopback or private-IP tabs. */
+  allowLocalTabs?: boolean;
 }
 
 /**
@@ -145,10 +229,19 @@ export async function startExtensionDaemon(
   const daemonPort = options.port ?? Number(process.env.VIZZARD_DAEMON_PORT || DEFAULT_DAEMON_PORT);
   const mcpPort = options.mcpPort ?? Number(process.env.VIZZARD_MCP_PORT || DEFAULT_MCP_PORT);
   const dataDir = options.dataDir ?? process.env.VIZZARD_EXT_DATA_DIR ?? resolveDefaultDataDir();
-  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const allowedExtensionIds = parseAllowedExtensionIds(options.allowedExtensionIds);
+  const configuredToken = (options.authToken ?? process.env.VIZZARD_DAEMON_TOKEN ?? "").trim();
+  if (configuredToken && configuredToken.length < 32) {
+    throw new Error("Vizzard daemon auth token must be at least 32 characters.");
+  }
+  const tokenGenerated = !configuredToken;
+  const authToken = configuredToken || crypto.randomBytes(32).toString("base64url");
+  const authTokenPath = path.join(dataDir, "daemon-auth.token");
 
   const database = openVizzardDatabase({ dataDir });
   const store = new AppStore(dataDir, { database, safeStorage: null });
+  let mcpTokenRef = "";
   const collectSettingsSecrets = (): string[] => {
     const out: string[] = [];
     const push = (val: unknown) => {
@@ -159,6 +252,8 @@ export async function startExtensionDaemon(
     if (Array.isArray(s.ai?.backups)) {
       for (const backup of s.ai.backups) push(backup?.apiKey);
     }
+    push(authToken);
+    push(mcpTokenRef);
     return out;
   };
   const traces = createSqliteModelTraces({ database, getSecrets: collectSettingsSecrets });
@@ -167,31 +262,50 @@ export async function startExtensionDaemon(
     database,
     review: createFailClosedBaselineReview(),
   });
-  const approvals = createApprovals({ database });
+  const approvals = createApprovals({ database, secrets: collectSettingsSecrets });
 
-  // Seed provider key from environment if configured and store has no key yet
+  // Seed provider key from environment strictly in memory (never write env keys to plaintext SQLite).
+  const allowPlaintextDaemonKeys = process.env.VIZZARD_ALLOW_PLAINTEXT_DAEMON_KEYS === "1";
+  let warnedPlaintextDaemonKey = false;
+  let hasInMemoryDaemonKey = false;
   const curSettings = store.getSettings();
+  let envSeededApiKey = "";
   if (!curSettings.ai.apiKey) {
     const envOpenAi = process.env.OPENAI_API_KEY?.trim();
     const envGemini = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)?.trim();
     const envAnthropic = process.env.ANTHROPIC_API_KEY?.trim();
     if (envGemini) {
-      store.updateSettings({
-        ai: { ...curSettings.ai, provider: "gemini", model: "gemini-2.5-flash", apiKey: envGemini },
-      });
-    } else if (envOpenAi) {
-      store.updateSettings({
-        ai: { ...curSettings.ai, provider: "openai", model: "gpt-4o-mini", apiKey: envOpenAi },
-      });
-    } else if (envAnthropic) {
-      store.updateSettings({
-        ai: {
-          ...curSettings.ai,
-          provider: "anthropic",
-          model: "claude-sonnet-4-20250514",
-          apiKey: envAnthropic,
+      envSeededApiKey = envGemini;
+      store.updateSettings(
+        {
+          ai: { ...curSettings.ai, provider: "gemini", model: "gemini-2.5-flash", apiKey: envGemini },
         },
-      });
+        undefined,
+        { persist: false },
+      );
+    } else if (envOpenAi) {
+      envSeededApiKey = envOpenAi;
+      store.updateSettings(
+        {
+          ai: { ...curSettings.ai, provider: "openai", model: "gpt-4o-mini", apiKey: envOpenAi },
+        },
+        undefined,
+        { persist: false },
+      );
+    } else if (envAnthropic) {
+      envSeededApiKey = envAnthropic;
+      store.updateSettings(
+        {
+          ai: {
+            ...curSettings.ai,
+            provider: "anthropic",
+            model: "claude-sonnet-4-20250514",
+            apiKey: envAnthropic,
+          },
+        },
+        undefined,
+        { persist: false },
+      );
     }
   }
 
@@ -228,13 +342,23 @@ export async function startExtensionDaemon(
           reject,
           timer,
         });
-        sock.send(JSON.stringify({ kind: "rpc:req", reqId, type, payload }));
+        try {
+          sock.send(JSON.stringify({ kind: "rpc:req", reqId, type, payload }));
+        } catch (err) {
+          pendingRpc.delete(reqId);
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
       });
     },
   };
 
   const publishState = <T extends IPCStateTopic>(topic: T, state: IPCStateSnapshotMap[T]): void => {
-    const msg = JSON.stringify({ topic, state });
+    const safePayload =
+      topic === "settings.state" && state && typeof state === "object"
+        ? sanitizeSettingsForClient(state as IPCStateSnapshotMap["settings.state"])
+        : state;
+    const msg = JSON.stringify({ topic, state: safePayload });
     for (const client of [...stateClients]) {
       if (client.readyState !== 1) {
         stateClients.delete(client);
@@ -300,8 +424,16 @@ export async function startExtensionDaemon(
       publishState("chat.state", state);
     },
     onStreamDelta: (delta) => {
-      publishState("chat.delta", delta);
+      const secrets = collectSettingsSecrets();
+      publishState("chat.delta", {
+        ...delta,
+        text: redactSecretText(delta.text, secrets),
+        ...(delta.thinkingText !== undefined
+          ? { thinkingText: redactSecretText(delta.thinkingText, secrets) }
+          : {}),
+      });
     },
+    getSecrets: collectSettingsSecrets,
     traces,
     keepOutStore,
     database,
@@ -320,6 +452,7 @@ export async function startExtensionDaemon(
     getWorkspaces: () => [chromeWorkspace],
   });
 
+  let activeMcpServer: BrowserControlMcpServer = mcpServer;
   let mcpStatus: BrowserMcpStatus = { enabled: false, allowActions: false };
   if (options.autoStartMcp !== false) {
     try {
@@ -334,8 +467,15 @@ export async function startExtensionDaemon(
         getActiveWorkspaceId: () => CHROME_WORKSPACE_ID,
         getWorkspaces: () => [chromeWorkspace],
       });
-      mcpStatus = await fallbackMcp.start({ allowActions: true });
+      try {
+        mcpStatus = await fallbackMcp.start({ allowActions: true });
+        activeMcpServer = fallbackMcp;
+      } catch (fallbackErr) {
+        await fallbackMcp.stop().catch(() => {});
+        throw fallbackErr;
+      }
     }
+    mcpTokenRef = mcpStatus.token || "";
   }
 
   const getStateSnapshot = (topic: string): unknown => {
@@ -358,17 +498,14 @@ export async function startExtensionDaemon(
           activeWorkspaceId: CHROME_WORKSPACE_ID,
         };
       case "settings.state": {
-        const s = store.getSettings();
-        return {
-          ...s,
-          ai: {
-            ...s.ai,
-            apiKey: s.ai.apiKey ? "********" : "",
-          },
-        };
+        return sanitizeSettingsForClient(store.getSettings());
       }
       case "mcp.state":
-        return mcpStatus;
+        return {
+          ...mcpStatus,
+          token: undefined,
+          hasToken: Boolean(mcpStatus.token),
+        };
       case "mcp.connections":
         return { connections: [], updatedAt: Date.now() };
       default:
@@ -427,14 +564,53 @@ export async function startExtensionDaemon(
         return aiLoop.saveAgentSkill?.(payload as unknown as Parameters<NonNullable<AiAgentLoop["saveAgentSkill"]>>[0]) ?? null;
       case "skills:delete":
         return { ok: aiLoop.deleteAgentSkill?.(String(payload.idOrSlug || "")) ?? false };
-      case "userRequests:answer":
-        return userRequests.answerWithResult(
-          String(payload.requestId || ""),
-          payload.answer as UserRequestAnswer,
-        );
+      case "userRequests:answer": {
+        const ans = payload.answer as UserRequestAnswer | undefined;
+        // Without explicit opt-in, remote daemon clients may only cancel/skip/fail prompts.
+        if (
+          !options.allowRemoteApprovals &&
+          (!ans || (ans.action !== "cancel" && ans.action !== "skip" && ans.action !== "failed"))
+        ) {
+          throw Object.assign(
+            new Error("Remote daemon clients cannot approve, return, or take over user requests without explicit opt-in."),
+            { statusCode: 403 },
+          );
+        }
+        return userRequests.answerWithResult(String(payload.requestId || ""), ans as UserRequestAnswer);
+      }
       case "tabs:create": {
+        const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "about:blank";
+        if (rawUrl !== "about:blank") {
+          let parsed: URL;
+          try {
+            parsed = new URL(rawUrl);
+          } catch {
+            throw Object.assign(new Error("Invalid tab URL."), { statusCode: 400 });
+          }
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            throw Object.assign(new Error("Only HTTP(S) or about:blank URLs are permitted."), { statusCode: 400 });
+          }
+          if (!options.allowLocalTabs) {
+            if (isLiteralPrivateOrLocalUrl(parsed.href)) {
+              throw Object.assign(
+                new Error("Private, loopback, link-local, or credentialed tab URLs are blocked via daemon API."),
+                { statusCode: 400 },
+              );
+            }
+            const dnsCheck = await assertPublicAgentUrl(parsed.href, {
+              isKeepOutBlocked: (u) => {
+                const m = keepOutStore.matchUrl(u);
+                return m ? { blocked: true, pattern: m.pattern } : { blocked: false };
+              },
+            });
+            if (!dnsCheck.ok) {
+              throw Object.assign(new Error(dnsCheck.reason), { statusCode: 400 });
+            }
+          }
+          keepOutStore.assertAllowed(parsed.href);
+        }
         const tab = await tabPool.createTabAsync({
-          url: typeof payload.url === "string" ? payload.url : "about:blank",
+          url: rawUrl,
           focus: payload.focus !== false,
         });
         return tab.getSnapshot();
@@ -445,9 +621,65 @@ export async function startExtensionDaemon(
       case "tabs:focus":
         tabPool.focusTab(String(payload.tabId || ""));
         return { ok: true };
-      case "tabs:navigate":
-        tabPool.navigateTab(String(payload.tabId || ""), String(payload.input || ""));
+      case "tabs:navigate": {
+        const navInput = String(payload.input || "").trim();
+        if (navInput && navInput !== "about:blank") {
+          let parsed: URL | null = null;
+          try {
+            parsed = new URL(navInput);
+          } catch {
+            parsed = null;
+          }
+          if (parsed && parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            throw Object.assign(new Error("Only HTTP(S) navigation URLs are permitted."), { statusCode: 400 });
+          }
+          if (parsed) {
+            if (!options.allowLocalTabs) {
+              if (isLiteralPrivateOrLocalUrl(parsed.href)) {
+                throw Object.assign(
+                  new Error("Private, loopback, link-local, or credentialed tab URLs are blocked via daemon API."),
+                  { statusCode: 400 },
+                );
+              }
+              const dnsCheck = await assertPublicAgentUrl(parsed.href, {
+                isKeepOutBlocked: (u) => {
+                  const m = keepOutStore.matchUrl(u);
+                  return m ? { blocked: true, pattern: m.pattern } : { blocked: false };
+                },
+              });
+              if (!dnsCheck.ok) {
+                throw Object.assign(new Error(dnsCheck.reason), { statusCode: 400 });
+              }
+            }
+            keepOutStore.assertAllowed(parsed.href);
+          } else {
+            // Check schemeless hosts (including single-label intranet/metadata and decimal/hex IPs).
+            const httpsCandidate = `https://${navInput}`;
+            const httpCandidate = `http://${navInput}`;
+            if (!options.allowLocalTabs) {
+              if (isLiteralPrivateOrLocalUrl(httpsCandidate) || isLiteralPrivateOrLocalUrl(httpCandidate)) {
+                throw Object.assign(
+                  new Error("Private, loopback, link-local, or credentialed tab URLs are blocked via daemon API."),
+                  { statusCode: 400 },
+                );
+              }
+              const dnsCheck = await assertPublicAgentUrl(httpsCandidate, {
+                isKeepOutBlocked: (u) => {
+                  const m = keepOutStore.matchUrl(u);
+                  return m ? { blocked: true, pattern: m.pattern } : { blocked: false };
+                },
+              });
+              if (!dnsCheck.ok) {
+                throw Object.assign(new Error(dnsCheck.reason), { statusCode: 400 });
+              }
+            }
+            keepOutStore.assertAllowed(httpsCandidate);
+            keepOutStore.assertAllowed(httpCandidate);
+          }
+        }
+        tabPool.navigateTab(String(payload.tabId || ""), navInput);
         return { ok: true };
+      }
       case "tabs:take-over": {
         const tab = tabPool.getTab(String(payload.tabId || ""));
         if (tab) await tab.pauseDriveForUserTakeover();
@@ -460,27 +692,35 @@ export async function startExtensionDaemon(
       }
       case "settings:update": {
         const prev = store.getSettings();
-        const rawPatch = payload as Partial<BrowserSettings>;
-        const aiPatch = rawPatch.ai as Partial<AiProviderConfig> | undefined;
-        const nextPatch: Partial<BrowserSettings> = {
-          ...rawPatch,
-          ...(aiPatch
-            ? {
-                ai: {
-                  ...prev.ai,
-                  ...aiPatch,
-                  apiKey:
-                    aiPatch.apiKey && aiPatch.apiKey !== "********"
-                      ? aiPatch.apiKey
-                      : prev.ai.apiKey,
-                },
-              }
-            : {}),
-        };
-        const updated = store.updateSettings(nextPatch);
-        const safeSettings = getStateSnapshot("settings.state") as BrowserSettings;
+        const nextPatch = buildSafeSettingsPatch(prev, payload, { isDaemon: true });
+        const hasBackupKey = Boolean(
+          nextPatch.ai &&
+            Array.isArray(nextPatch.ai.backups) &&
+            nextPatch.ai.backups.some((b) => Boolean(b.apiKey)),
+        );
+        const hasAnyPlaintextKey = Boolean(nextPatch.ai?.apiKey || hasBackupKey || prev.ai.apiKey || prev.ai.backups?.some((b) => Boolean(b.apiKey)));
+        const keepEnvKeyInMemoryOnly = Boolean(
+          envSeededApiKey && nextPatch.ai && nextPatch.ai.apiKey === envSeededApiKey,
+        );
+        if (nextPatch.ai && nextPatch.ai.apiKey && nextPatch.ai.apiKey !== envSeededApiKey) {
+          envSeededApiKey = "";
+        }
+        if (hasAnyPlaintextKey && !allowPlaintextDaemonKeys) {
+          hasInMemoryDaemonKey = true;
+          if (!warnedPlaintextDaemonKey) {
+            warnedPlaintextDaemonKey = true;
+            console.warn(
+              "[Vizzard Daemon] Keeping daemon API key in memory only (no OS keychain available). Set VIZZARD_ALLOW_PLAINTEXT_DAEMON_KEYS=1 to opt in to disk persistence.",
+            );
+          }
+        } else if (!hasAnyPlaintextKey) {
+          hasInMemoryDaemonKey = false;
+        }
+        const shouldPersist = !keepEnvKeyInMemoryOnly && (!hasInMemoryDaemonKey || allowPlaintextDaemonKeys);
+        store.updateSettings(nextPatch, undefined, { persist: shouldPersist });
+        const safeSettings = sanitizeSettingsForClient(store.getSettings());
         publishState("settings.state", safeSettings);
-        return { ...updated, ai: safeSettings.ai };
+        return safeSettings;
       }
       case "speech:status":
         return speechProvider.getStatus();
@@ -501,69 +741,123 @@ export async function startExtensionDaemon(
         );
       }
       case "mcp:browser-status":
-        return mcpStatus;
+        return {
+          ...mcpStatus,
+          token: undefined,
+          hasToken: Boolean(mcpStatus.token),
+        };
       case "mcp:connections-list":
         return [];
       case "companion:set-active":
       case "companion:set-frames":
         return { ok: true };
       default:
-        return { ok: true };
+        throw Object.assign(new Error(`Unsupported daemon channel: ${channel}`), { statusCode: 400 });
     }
   };
 
   const httpServer = http.createServer(async (req, res) => {
+    if (!isAllowedHostHeader(req.headers.host)) {
+      writeCorsJson(req, res, 403, { ok: false, error: "Host not permitted." }, allowedExtensionIds);
+      return;
+    }
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-    if (origin && !isAllowedOrigin(origin)) {
-      writeCorsJson(req, res, 403, { ok: false, error: "Origin not permitted." });
+    if (origin) {
+      if (!isAllowedExtensionOrigin(origin, allowedExtensionIds)) {
+        writeCorsJson(req, res, 403, { ok: false, error: "Origin not permitted." }, allowedExtensionIds);
+        return;
+      }
+    } else if (allowedExtensionIds.size > 0 && !options.allowMissingOrigin) {
+      writeCorsJson(req, res, 403, { ok: false, error: "Origin required." }, allowedExtensionIds);
       return;
     }
     if (req.method === "OPTIONS") {
-      writeCorsJson(req, res, 200, { ok: true });
+      if (!origin) {
+        writeCorsJson(req, res, 403, { ok: false, error: "Origin required for preflight." }, allowedExtensionIds);
+        return;
+      }
+      writeCorsJson(req, res, 200, { ok: true }, allowedExtensionIds);
       return;
     }
 
-    const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${daemonPort}`);
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url || "/", `http://127.0.0.1:${daemonPort}`);
+    } catch {
+      writeCorsJson(req, res, 400, { ok: false, error: "Malformed request URL." }, allowedExtensionIds);
+      return;
+    }
+    const isAuthenticated = safeTokenEquals(extractBearerToken(req), authToken);
     try {
       if (req.method === "GET" && reqUrl.pathname === "/api/health") {
-        writeCorsJson(req, res, 200, {
-          ok: true,
-          daemonPort,
-          bridgeConnected: bridgeTransport.isConnected(),
-          tabCount: tabPool.listTabs().length,
-          activeTabId: tabPool.getActiveTabId(),
-          mcpStatus,
-          hasAiKey: Boolean(store.getSettings().ai.apiKey),
-          provider: store.getSettings().ai.provider,
-          model: store.getSettings().ai.model,
-        });
+        if (!isAuthenticated) {
+          writeCorsJson(req, res, 200, { ok: true }, allowedExtensionIds);
+          return;
+        }
+        writeCorsJson(
+          req,
+          res,
+          200,
+          {
+            ok: true,
+            daemonPort,
+            bridgeConnected: bridgeTransport.isConnected(),
+            tabCount: tabPool.listTabs().length,
+            activeTabId: tabPool.getActiveTabId(),
+            mcpStatus: {
+              ...mcpStatus,
+              token: undefined,
+              hasToken: Boolean(mcpStatus.token),
+            },
+            hasAiKey: Boolean(store.getSettings().ai.apiKey),
+            provider: store.getSettings().ai.provider,
+            model: store.getSettings().ai.model,
+          },
+          allowedExtensionIds,
+        );
+        return;
+      }
+
+      if (!isAuthenticated) {
+        writeCorsJson(req, res, 401, { ok: false, error: "Unauthorized." }, allowedExtensionIds);
         return;
       }
 
       if (req.method === "GET" && reqUrl.pathname === "/api/state") {
         const topic = (reqUrl.searchParams.get("topic") || "chat.state") as IPCStateTopic;
-        writeCorsJson(req, res, 200, { ok: true, state: getStateSnapshot(topic) });
+        writeCorsJson(req, res, 200, { ok: true, state: getStateSnapshot(topic) }, allowedExtensionIds);
         return;
       }
 
       if (req.method === "POST" && reqUrl.pathname === "/api/invoke") {
         const body = await readJsonBody(req);
         const channel = String(body.channel || "");
+        assertNoDangerousObjectKeys(body.payload);
         const payload =
-          body.payload && typeof body.payload === "object"
+          body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
             ? (body.payload as Record<string, unknown>)
             : {};
         const result = await handleInvoke(channel, payload);
-        writeCorsJson(req, res, 200, { ok: true, result });
+        writeCorsJson(req, res, 200, { ok: true, result }, allowedExtensionIds);
         return;
       }
 
-      writeCorsJson(req, res, 404, { ok: false, error: "Not found." });
+      writeCorsJson(req, res, 404, { ok: false, error: "Not found." }, allowedExtensionIds);
     } catch (err) {
-      writeCorsJson(req, res, 500, {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const status =
+        err && typeof err === "object" && typeof (err as { statusCode?: unknown }).statusCode === "number"
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      writeCorsJson(
+        req,
+        res,
+        status,
+        {
+          ok: false,
+          error: redactSecretText(err instanceof Error ? err.message : String(err), collectSettingsSecrets()),
+        },
+        allowedExtensionIds,
+      );
     }
   });
 
@@ -571,14 +865,48 @@ export async function startExtensionDaemon(
   const stateWss = createWsServer();
 
   httpServer.on("upgrade", (req, socket, head) => {
-    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-    if (origin && !isAllowedOrigin(origin)) {
-      socket.destroy();
+    socket.on("error", () => {
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore already-closed socket
+      }
+    });
+    if (!isAllowedHostHeader(req.headers.host)) {
+      rejectUpgrade(socket, 403, "Forbidden");
       return;
     }
-    const reqUrl = new URL(req.url || "/", `http://127.0.0.1:${daemonPort}`);
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    if (origin) {
+      if (!isAllowedExtensionOrigin(origin, allowedExtensionIds)) {
+        rejectUpgrade(socket, 403, "Forbidden");
+        return;
+      }
+    } else if (allowedExtensionIds.size > 0 && !options.allowMissingOrigin) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url || "/", `http://127.0.0.1:${daemonPort}`);
+    } catch {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    const wsToken = extractBearerToken(req) ?? reqUrl.searchParams.get("token") ?? undefined;
+    if (!safeTokenEquals(wsToken, authToken)) {
+      rejectUpgrade(socket, 401, "Unauthorized");
+      return;
+    }
     if (reqUrl.pathname === "/ws/bridge") {
       bridgeWss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("error", () => {
+          try {
+            ws.close();
+          } catch {
+            // Ignore close error on broken socket
+          }
+        });
         if (bridgeSocket && bridgeSocket !== ws) {
           try {
             bridgeSocket.close();
@@ -643,6 +971,14 @@ export async function startExtensionDaemon(
 
     if (reqUrl.pathname === "/ws/state") {
       stateWss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("error", () => {
+          stateClients.delete(ws);
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+        });
         stateClients.add(ws);
         ws.on("close", () => stateClients.delete(ws));
       });
@@ -652,14 +988,81 @@ export async function startExtensionDaemon(
     socket.destroy();
   });
 
-  await new Promise<void>((resolve, reject) => {
-    const onErr = (err: Error) => reject(err);
-    httpServer.once("error", onErr);
-    httpServer.listen(daemonPort, "127.0.0.1", () => {
-      httpServer.off("error", onErr);
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onErr = (err: Error) => reject(err);
+      httpServer.once("error", onErr);
+      httpServer.listen(daemonPort, "127.0.0.1", () => {
+        httpServer.off("error", onErr);
+        resolve();
+      });
     });
-  });
+  } catch (listenErr) {
+    bridgeWss.close();
+    stateWss.close();
+    await activeMcpServer.stop().catch(() => {});
+    if (activeMcpServer !== mcpServer) {
+      await mcpServer.stop().catch(() => {});
+    }
+    speechProvider.dispose();
+    database.close();
+    throw listenErr;
+  }
+
+  // Write auth token atomically ONLY after listening succeeds so EADDRINUSE never breaks a live daemon.
+  let existingTokenStat: fs.Stats | null = null;
+  try {
+    existingTokenStat = fs.lstatSync(authTokenPath);
+  } catch (statErr) {
+    if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      bridgeWss.close();
+      stateWss.close();
+      await activeMcpServer.stop().catch(() => {});
+      if (activeMcpServer !== mcpServer) await mcpServer.stop().catch(() => {});
+      speechProvider.dispose();
+      database.close();
+      httpServer.close();
+      throw statErr;
+    }
+  }
+  if (existingTokenStat?.isSymbolicLink()) {
+    bridgeWss.close();
+    stateWss.close();
+    await activeMcpServer.stop().catch(() => {});
+    if (activeMcpServer !== mcpServer) await mcpServer.stop().catch(() => {});
+    speechProvider.dispose();
+    database.close();
+    httpServer.close();
+    throw new Error("Refusing to write daemon auth token through a symbolic link.");
+  }
+  const tmpTokenPath = `${authTokenPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  fs.writeFileSync(tmpTokenPath, authToken, { encoding: "utf8", mode: 0o600 });
+  if (process.platform === "win32") {
+    try {
+      const user = os.userInfo().username;
+      const domain = process.env.USERDOMAIN;
+      const principal = domain ? `${domain}\\${user}` : user;
+      if (principal) {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { execFileSync } = require("node:child_process") as typeof import("node:child_process");
+        const sysRoot = process.env.SystemRoot || "C:\\Windows";
+        const icaclsExe = path.join(sysRoot, "System32", "icacls.exe");
+        execFileSync(icaclsExe, [tmpTokenPath, "/inheritance:r", "/grant:r", `${principal}:(R,W)`], {
+          windowsHide: true,
+          stdio: "ignore",
+        });
+      }
+    } catch {
+      // Best-effort NTFS ACL hardening before atomic rename
+    }
+  } else {
+    try {
+      fs.chmodSync(tmpTokenPath, 0o600);
+    } catch {
+      // Best-effort POSIX permission clamp
+    }
+  }
+  fs.renameSync(tmpTokenPath, authTokenPath);
 
   const addr = httpServer.address();
   const actualPort = addr && typeof addr !== "string" ? addr.port : daemonPort;
@@ -667,11 +1070,13 @@ export async function startExtensionDaemon(
   return {
     daemonPort: actualPort,
     daemonUrl: `http://127.0.0.1:${actualPort}`,
+    authToken,
+    authTokenPath,
     mcpStatus,
     tabPool,
     toolExecutor,
     aiLoop,
-    mcpServer,
+    mcpServer: activeMcpServer,
     isExtensionConnected: () => bridgeTransport.isConnected(),
     close: async () => {
       for (const client of [...stateClients]) {
@@ -692,10 +1097,23 @@ export async function startExtensionDaemon(
       }
       bridgeWss.close();
       stateWss.close();
-      await mcpServer.stop().catch(() => {});
+      await activeMcpServer.stop().catch(() => {});
+      if (activeMcpServer !== mcpServer) {
+        await mcpServer.stop().catch(() => {});
+      }
       speechProvider.dispose();
       database.close();
+      if (tokenGenerated) {
+        try {
+          if (fs.existsSync(authTokenPath) && !fs.lstatSync(authTokenPath).isSymbolicLink()) {
+            fs.unlinkSync(authTokenPath);
+          }
+        } catch {
+          // Ignore cleanup error
+        }
+      }
       await new Promise<void>((resolve) => {
+        (httpServer as { closeAllConnections?: () => void }).closeAllConnections?.();
         httpServer.close(() => resolve());
       });
     },
@@ -706,8 +1124,9 @@ if (require.main === module) {
   void startExtensionDaemon()
     .then((handle) => {
       console.log(`[Vizzard Daemon] Listening at ${handle.daemonUrl}`);
+      console.log(`[Vizzard Daemon] Auth token saved to ${handle.authTokenPath}`);
       console.log(
-        `[Vizzard MCP] ${handle.mcpStatus.enabled ? `${handle.mcpStatus.endpoint} (token=${handle.mcpStatus.token})` : "disabled"}`,
+        `[Vizzard MCP] ${handle.mcpStatus.enabled ? handle.mcpStatus.endpoint : "disabled"}`,
       );
       const shutdown = () => {
         void handle.close().finally(() => process.exit(0));

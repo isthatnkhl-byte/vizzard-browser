@@ -1310,16 +1310,18 @@ export class BrowserControlMcpServer {
             if (!selected) {
               throw new Error("That external MCP tool is not currently available.");
             }
-            if (!selected.readOnly && this.confirmExternalTool) {
-              const approved = await this.confirmExternalTool({
-                serverId,
-                toolName,
-                readOnly: selected.readOnly,
-                args,
-              });
-              if (!approved) {
-                throw new Error("External MCP action was declined by the user.");
-              }
+            // Remote read-only annotations are untrusted hints and must never bypass confirmation.
+            if (!this.confirmExternalTool) {
+              throw new Error("External MCP actions require an interactive confirmation handler.");
+            }
+            const approved = await this.confirmExternalTool({
+              serverId,
+              toolName,
+              readOnly: selected.readOnly,
+              args,
+            });
+            if (!approved) {
+              throw new Error("External MCP action was declined by the user.");
             }
             const result = await this.integrations!.callTool!(serverId, toolName, args, scope.signal);
             const output = safeText(JSON.stringify(result ?? null));

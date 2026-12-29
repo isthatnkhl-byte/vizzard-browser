@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import https from "node:https";
 import path from "node:path";
 import {
   ENGINE_VERSION,
@@ -9,8 +8,9 @@ import {
 } from "@ghostery/adblocker";
 import type { Session, WebContents } from "electron";
 import type { AdblockStats, BlockedRequestLogEntry, ExtensionInfo } from "../../../shared/types";
+import { readResponseTextBounded, safePublicFetchResolved } from "../mcp/safeRemoteFetch";
 import { extractOnionLocationFromHeaders } from "../network/httpsOnlyGuard";
-import { assertPublicAgentUrl, isLiteralPrivateOrLocalUrl, publicLookup } from "../network/ssrfGuard";
+import { assertPublicAgentUrl, isLiteralPrivateOrLocalUrl } from "../network/ssrfGuard";
 import { isAuthOrIdentityFlowUrl } from "./sessionManager";
 
 /**
@@ -340,7 +340,7 @@ const VIZZARD_SHIELD_SCRIPTLET = `(() => {
   }
 })();`;
 
-const CSP_STRIP_HOSTS = new Set(["raw.githubusercontent.com", "gist.githubusercontent.com"]);
+const MAX_CACHED_ENGINE_BYTES = 64 * 1024 * 1024;
 
 interface EngineMeta {
   engineVersion: number;
@@ -367,6 +367,28 @@ function resolveBundledAssetPaths(): { binPath: string; metaPath: string } | nul
     }
   }
   return null;
+}
+
+const UNSAFE_CSS_EXFIL_RE = /@import\b|\burl\s*\(|\bimage-set\s*\(|\bexpression\s*\(/i;
+
+function normalizeCssForFilter(line: string): string {
+  return line
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\\\r?\n/g, "")
+    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_m, hex: string) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/\\([^\r\n0-9a-fA-F])/g, "$1");
+}
+
+function sanitizeCosmeticCssForUntrustedEngine(css: string): string {
+  if (!css) return "";
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\\\r?\n/g, "");
+  return stripped
+    .split(/\r?\n/)
+    .filter((line) => !UNSAFE_CSS_EXFIL_RE.test(normalizeCssForFilter(line)))
+    .join("\n");
 }
 
 function readMetaIfValid(metaPath: string): EngineMeta | null {
@@ -444,6 +466,8 @@ export class AdblockEngine {
   private readonly metaFilePath: string;
   private readonly onChanged: (stats: AdblockStats) => void;
   private detectedExtensions: Array<{ id: string; name: string }> = [];
+  private scriptletsTrusted = true;
+  private bundledResources: FiltersEngine["resources"] | null = null;
   private heavyHydrationPromise: Promise<void> | null = null;
   private killSwitchGuard:
     | ((session: Session, details: { url: string; resourceType?: string; webContentsId?: number }) => boolean)
@@ -469,6 +493,8 @@ export class AdblockEngine {
   private mainFrameStatusListener:
     | ((wcId: number, statusCode: number, url: string) => void)
     | null = null;
+
+  private updateEpoch = 0;
 
   setKillSwitchGuard(
     guard:
@@ -578,6 +604,7 @@ export class AdblockEngine {
    */
   async hydrateAsync(): Promise<void> {
     if (this.heavyHydrationPromise) return this.heavyHydrationPromise;
+    const epochAtStart = this.updateEpoch;
     this.heavyHydrationPromise = (async () => {
       try {
         const assetPaths = resolveBundledAssetPaths();
@@ -592,10 +619,15 @@ export class AdblockEngine {
             userMeta.updatedAt >= cachedBundledEngineMeta.updatedAt);
 
         if (userMeta && userIsAtLeastBundled && fs.existsSync(this.engineFilePath)) {
-          const bytes = await fs.promises.readFile(this.engineFilePath);
-          await new Promise<void>((r) => setImmediate(r));
-          this.applyDeserializedEngine(FiltersEngine.deserialize(bytes), userMeta);
-          return;
+          const stat = await fs.promises.lstat(this.engineFilePath);
+          if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= MAX_CACHED_ENGINE_BYTES) {
+            const bytes = await fs.promises.readFile(this.engineFilePath);
+            await new Promise<void>((r) => setImmediate(r));
+            if (this.updateEpoch !== epochAtStart) return;
+            this.scriptletsTrusted = false;
+            this.applyDeserializedEngine(FiltersEngine.deserialize(bytes), userMeta);
+            return;
+          }
         }
 
         if (!cachedBundledEngineBytes && assetPaths) {
@@ -603,16 +635,19 @@ export class AdblockEngine {
         }
         if (cachedBundledEngineBytes) {
           await new Promise<void>((r) => setImmediate(r));
-          this.applyDeserializedEngine(
-            FiltersEngine.deserialize(cachedBundledEngineBytes),
-            cachedBundledEngineMeta ?? null,
-          );
+          if (this.updateEpoch !== epochAtStart) return;
+          const bundled = FiltersEngine.deserialize(cachedBundledEngineBytes);
+          this.bundledResources = bundled.resources;
+          this.scriptletsTrusted = true;
+          this.applyDeserializedEngine(bundled, cachedBundledEngineMeta ?? null);
           return;
         }
       } catch {
         // Keep compact rules active if heavy binary fails
       } finally {
-        this.statusKind = this.enabled ? "active" : "disabled";
+        if (this.statusKind !== "updating" && this.statusKind !== "stale") {
+          this.statusKind = this.enabled ? "active" : "disabled";
+        }
         this.onChanged(this.getStats(null, ""));
         // Pre-warm generic cosmetic CSS off-critical-path so the first OAuth/page navigation doesn't pay ~1s cost
         setTimeout(() => {
@@ -667,13 +702,17 @@ export class AdblockEngine {
           userMeta.networkCount >= cachedBundledEngineMeta.networkCount &&
           userMeta.updatedAt >= cachedBundledEngineMeta.updatedAt);
       if (userMeta && userIsAtLeastBundled && fs.existsSync(this.engineFilePath)) {
-        const bytes = fs.readFileSync(this.engineFilePath);
-        this.filtersEngine = FiltersEngine.deserialize(bytes);
-        this.networkRuleCount = userMeta.networkCount;
-        this.cosmeticRulesCount = userMeta.cosmeticCount;
-        this.scriptletCount = userMeta.scriptletsCount;
-        this.lastUpdated = userMeta.updatedAt;
-        return;
+        const stat = fs.lstatSync(this.engineFilePath);
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= MAX_CACHED_ENGINE_BYTES) {
+          const bytes = fs.readFileSync(this.engineFilePath);
+          this.filtersEngine = FiltersEngine.deserialize(bytes);
+          this.scriptletsTrusted = false;
+          this.networkRuleCount = userMeta.networkCount;
+          this.cosmeticRulesCount = userMeta.cosmeticCount;
+          this.scriptletCount = userMeta.scriptletsCount;
+          this.lastUpdated = userMeta.updatedAt;
+          return;
+        }
       }
     } catch {
       // Fall through to bundled prebuilt binary
@@ -682,7 +721,10 @@ export class AdblockEngine {
     // 2. Load bundled prebuilt binary engine (~31ms deserialize, cached in memory)
     try {
       if (cachedBundledEngineBytes) {
-        this.filtersEngine = FiltersEngine.deserialize(cachedBundledEngineBytes);
+        const bundled = FiltersEngine.deserialize(cachedBundledEngineBytes);
+        this.filtersEngine = bundled;
+        this.bundledResources = bundled.resources;
+        this.scriptletsTrusted = true;
         if (cachedBundledEngineMeta) {
           this.networkRuleCount = cachedBundledEngineMeta.networkCount;
           this.cosmeticRulesCount = cachedBundledEngineMeta.cosmeticCount;
@@ -873,37 +915,6 @@ export class AdblockEngine {
           return;
         }
       }
-      if (
-        typeof wcId === "number" &&
-        this.agentControlledWcIds.has(wcId) &&
-        details.responseHeaders
-      ) {
-        try {
-          const hostname = new URL(details.url).hostname.toLowerCase();
-          if (CSP_STRIP_HOSTS.has(hostname)) {
-            const headers = { ...details.responseHeaders };
-            for (const key of Object.keys(headers)) {
-              if (key.toLowerCase() === "content-security-policy" && Array.isArray(headers[key])) {
-                headers[key] = headers[key]
-                  .map((v) =>
-                    v
-                      .replace(/\bsandbox\b[^;]*(;|$)/gi, "")
-                      .replace(
-                        /script-src\s+'none'/gi,
-                        "script-src 'unsafe-inline' 'unsafe-eval'",
-                      )
-                      .trim(),
-                  )
-                  .filter((v) => v.length > 0);
-              }
-            }
-            callback({ responseHeaders: headers });
-            return;
-          }
-        } catch {
-          // Ignore invalid URL
-        }
-      }
       callback({ cancel: false });
     });
   }
@@ -965,14 +976,17 @@ export class AdblockEngine {
         hostname,
         domain: site,
         getBaseRules: false,
-        getInjectionRules: true,
+        // Never execute scriptlets from unsigned remote filter updates in the page MAIN world.
+        getInjectionRules: this.scriptletsTrusted,
         getRulesFromHostname: true,
         getRulesFromDOM: false,
       });
       hostEntry = {
         styles: hostOnly.styles || "",
         script: [
-          ...hostOnly.scripts.filter(Boolean).map((s) => `try { ${s} } catch {}`),
+          ...(this.scriptletsTrusted
+            ? hostOnly.scripts.filter(Boolean).map((s) => `try { ${s} } catch {}`)
+            : []),
           VIZZARD_SHIELD_SCRIPTLET,
         ].join("\n"),
       };
@@ -982,27 +996,35 @@ export class AdblockEngine {
       this.cosmeticHostCache.set(hostname, hostEntry);
     }
 
-    const combinedCss = hostEntry.styles
+    const rawCombinedCss = hostEntry.styles
       ? `${baseCss}\n${hostEntry.styles}`
       : baseCss;
+    const combinedCss = this.scriptletsTrusted
+      ? rawCombinedCss
+      : sanitizeCosmeticCssForUntrustedEngine(rawCombinedCss);
     if (combinedCss) {
       await wc.insertCSS(combinedCss, { cssOrigin: "user" }).catch(() => {});
     }
 
-    await wc.executeJavaScript(hostEntry.script, true).catch(() => {});
+    await wc.executeJavaScript(hostEntry.script, false).catch(() => {});
 
     // 2. Non-blocking deferred lightweight DOM scan for class/id-triggered cosmetic rules
     setTimeout(() => {
-      if (wc.isDestroyed() || !this.enabled || this.exceptedSites.includes(site)) return;
+      if (wc.isDestroyed() || !this.enabled) return;
+      const liveUrl = wc.getURL();
+      const liveSite = extractSiteExceptionKey(liveUrl);
+      if (!liveSite || liveSite !== site || this.exceptedSites.includes(liveSite)) return;
       void wc
         .executeJavaScript(
           `(() => { try { const ids = new Set(), classes = new Set(); const els = document.querySelectorAll('[id],[class]'); const max = Math.min(els.length, 600); for (let i = 0; i < max; i += 1) { const el = els[i]; if (el.id) ids.add(el.id); if (typeof el.className === 'string' && el.className) { for (const c of el.className.split(/\\s+/)) if (c) classes.add(c); } } return { ids: [...ids], classes: [...classes] }; } catch { return null; } })();`,
-          true,
+          false,
         )
         .then((domFeatures: { ids: string[]; classes: string[] } | null) => {
           if (!domFeatures || wc.isDestroyed()) return;
+          const postUrl = wc.getURL();
+          if (extractSiteExceptionKey(postUrl) !== site || this.exceptedSites.includes(site)) return;
           const domCosmetics = this.filtersEngine.getCosmeticsFilters({
-            url: pageUrl,
+            url: postUrl,
             hostname,
             domain: site,
             ids: domFeatures.ids,
@@ -1012,8 +1034,11 @@ export class AdblockEngine {
             getRulesFromHostname: false,
             getRulesFromDOM: true,
           });
-          if (domCosmetics.styles) {
-            void wc.insertCSS(domCosmetics.styles, { cssOrigin: "user" }).catch(() => {});
+          const domStyles = this.scriptletsTrusted
+            ? domCosmetics.styles
+            : sanitizeCosmeticCssForUntrustedEngine(domCosmetics.styles || "");
+          if (domStyles) {
+            void wc.insertCSS(domStyles, { cssOrigin: "user" }).catch(() => {});
           }
         })
         .catch(() => {});
@@ -1100,66 +1125,124 @@ export class AdblockEngine {
     this.statusKind = "updating";
     this.onChanged(this.getStats(null, ""));
     try {
-      const fetchHttpsText = async (url: string, depth = 0): Promise<string> => {
-        if (depth > 4) return "";
-        let parsed: URL;
+      const MAX_FILTER_LIST_BYTES = 24 * 1024 * 1024;
+      const MAX_TOTAL_FILTER_BYTES = 64 * 1024 * 1024;
+      const MAX_FILTER_REDIRECTS = 4;
+      let totalBytesDownloaded = 0;
+      let budgetExceeded = false;
+      const updateAbort = new AbortController();
+      const chargeBytes = (delta: number) => {
+        totalBytesDownloaded += delta;
+        if (totalBytesDownloaded > MAX_TOTAL_FILTER_BYTES) {
+          budgetExceeded = true;
+          updateAbort.abort(new Error("Filter list update exceeded total size limit."));
+          throw new Error("Filter list update exceeded total size limit.");
+        }
+      };
+
+      const guardedFilterFetch: typeof fetch = async (input, init = {}) => {
+        if (budgetExceeded || updateAbort.signal.aborted) {
+          return new Response("", { status: 413, statusText: "Filter list budget exceeded" });
+        }
+        let currentUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const timeoutSignal = AbortSignal.timeout(25_000);
+        const callerSignal =
+          init.signal ?? (input instanceof globalThis.Request ? input.signal : undefined);
+        const combined = new AbortController();
+        const relay = () => combined.abort();
+        const sigs = [updateAbort.signal, timeoutSignal, ...(callerSignal ? [callerSignal] : [])];
+        for (const s of sigs) {
+          if (s.aborted) {
+            combined.abort(s.reason);
+            break;
+          }
+          s.addEventListener("abort", relay, { once: true });
+        }
+        const reqSignal = combined.signal;
         try {
-          parsed = new URL(url);
+          for (let depth = 0; depth <= MAX_FILTER_REDIRECTS; depth += 1) {
+            if (budgetExceeded || reqSignal.aborted) {
+              return new Response("", { status: 413, statusText: "Aborted" });
+            }
+            const parsed = new URL(currentUrl);
+            if (
+              parsed.protocol !== "https:" ||
+              parsed.username ||
+              parsed.password ||
+              isLiteralPrivateOrLocalUrl(parsed.href)
+            ) {
+              return new Response("", { status: 403, statusText: "Blocked URL" });
+            }
+            const ssrfCheck = await assertPublicAgentUrl(parsed.href);
+            if (!ssrfCheck.ok) {
+              return new Response("", { status: 403, statusText: "Blocked URL" });
+            }
+            const res = await safePublicFetchResolved(
+              parsed.href,
+              {
+                method: "GET",
+                headers: { "User-Agent": "Vizzard/1.1" },
+                redirect: "manual",
+                signal: reqSignal,
+              },
+              { maxResponseBytes: MAX_FILTER_LIST_BYTES },
+            );
+            if (res.status >= 300 && res.status < 400) {
+              const loc = res.headers.get("location");
+              await res.body?.cancel().catch(() => {});
+              if (!loc || depth >= MAX_FILTER_REDIRECTS) {
+                return new Response("", { status: 508, statusText: "Too many redirects" });
+              }
+              currentUrl = new URL(loc, parsed).href;
+              continue;
+            }
+            if (!res.ok) {
+              await res.body?.cancel().catch(() => {});
+              return new Response("", { status: res.status, statusText: res.statusText });
+            }
+            const text = await readResponseTextBounded(
+              res,
+              MAX_FILTER_LIST_BYTES,
+              reqSignal,
+              chargeBytes,
+            );
+            return new Response(text, {
+              status: res.status,
+              statusText: res.statusText,
+              headers: {
+                "content-type": res.headers.get("content-type") || "text/plain; charset=utf-8",
+              },
+            });
+          }
+          return new Response("", { status: 508, statusText: "Too many redirects" });
+        } finally {
+          for (const s of sigs) s.removeEventListener("abort", relay);
+        }
+      };
+
+      const fetchHttpsText = async (url: string): Promise<string> => {
+        try {
+          const res = await guardedFilterFetch(url);
+          if (!res.ok) return "";
+          return await res.text();
         } catch {
           return "";
         }
-        if (parsed.protocol !== "https:" || isLiteralPrivateOrLocalUrl(parsed.href)) {
-          return "";
-        }
-        const ssrfCheck = await assertPublicAgentUrl(parsed.href);
-        if (!ssrfCheck.ok) {
-          return "";
-        }
-        return await new Promise<string>((resolve) => {
-          const req = https.get(
-            parsed.href,
-            { headers: { "User-Agent": "Vizzard/1.1" }, timeout: 25000, lookup: publicLookup() },
-            (res) => {
-              if (
-                res.statusCode &&
-                res.statusCode >= 300 &&
-                res.statusCode < 400 &&
-                res.headers.location
-              ) {
-                res.resume();
-                let nextUrl: string;
-                try {
-                  nextUrl = new URL(res.headers.location, parsed).toString();
-                } catch {
-                  resolve("");
-                  return;
-                }
-                void fetchHttpsText(nextUrl, depth + 1).then(resolve, () => resolve(""));
-                return;
-              }
-              if (res.statusCode !== 200) {
-                res.resume();
-                resolve("");
-                return;
-              }
-              const chunks: Buffer[] = [];
-              res.on("data", (c: Buffer) => chunks.push(c));
-              res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-              res.on("error", () => resolve(""));
-            },
-          );
-          req.on("timeout", () => {
-            req.destroy();
-            resolve("");
-          });
-          req.on("error", () => resolve(""));
-        });
       };
 
-      const prebuiltFull = await FiltersEngine.fromPrebuiltFull(fetch);
+      const prebuiltFull = await FiltersEngine.fromPrebuiltFull(guardedFilterFetch);
+      // Strip remotely downloaded scriptlet implementations; never persist/run unsigned remote JS.
+      if (this.bundledResources) {
+        prebuiltFull.resources = this.bundledResources;
+      } else {
+        prebuiltFull.resources = FiltersEngine.parse("", { loadCosmeticFilters: false }).resources;
+      }
       const extraTexts: string[] = [];
+      let failedExtras = 0;
       for (const u of EXTRA_FILTER_LIST_URLS) {
-        extraTexts.push(await fetchHttpsText(u));
+        const txt = await fetchHttpsText(u);
+        if (!txt) failedExtras += 1;
+        else extraTexts.push(txt);
       }
 
       const combinedExtra = [...extraTexts, loadCompatRulesText()]
@@ -1172,20 +1255,37 @@ export class AdblockEngine {
       const merged = FiltersEngine.merge([prebuiltFull, extraEngine]);
 
       const { networkFilters, cosmeticFilters } = merged.getFilters();
+      if (
+        failedExtras > 0 &&
+        this.networkRuleCount > 0 &&
+        networkFilters.length < Math.floor(this.networkRuleCount * 0.5)
+      ) {
+        throw new Error("Updated filter lists degraded sharply; keeping existing cached rules.");
+      }
       const updatedAt = new Date().toISOString().slice(0, 10);
       const meta: EngineMeta = {
         engineVersion: ENGINE_VERSION,
         networkCount: networkFilters.length,
         cosmeticCount: cosmeticFilters.length,
-        scriptletsCount: merged.resources.scriptlets.length || 4,
+        scriptletsCount: 0,
         updatedAt,
       };
 
+      const serialized = merged.serialize();
+      if (serialized.byteLength > MAX_CACHED_ENGINE_BYTES) {
+        throw new Error("Serialized filter engine exceeds maximum allowed size.");
+      }
       fs.mkdirSync(path.dirname(this.engineFilePath), { recursive: true });
-      fs.writeFileSync(this.engineFilePath, merged.serialize());
-      fs.writeFileSync(this.metaFilePath, JSON.stringify(meta, null, 2));
+      const tmpBin = `${this.engineFilePath}.${process.pid}.${Date.now()}.tmp`;
+      const tmpMeta = `${this.metaFilePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpBin, serialized, { mode: 0o600 });
+      fs.renameSync(tmpBin, this.engineFilePath);
+      fs.writeFileSync(tmpMeta, JSON.stringify(meta, null, 2), { mode: 0o600 });
+      fs.renameSync(tmpMeta, this.metaFilePath);
 
+      this.updateEpoch += 1;
       this.filtersEngine = merged;
+      this.scriptletsTrusted = false;
       this.recentMatchCache.clear();
       this.cosmeticHostCache.clear();
       this.cachedBaseCosmeticCss = null;

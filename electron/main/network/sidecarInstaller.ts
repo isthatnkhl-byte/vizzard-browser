@@ -198,22 +198,55 @@ export class SidecarInstaller {
     return path.join(engineRoot, "vizzard-attestation.json");
   }
 
-  private verifyAttestedBinary(engineRoot: string, relPath: string, fullPath: string): boolean {
+  private verifyAttestedBinary(
+    engineRoot: string,
+    relPath: string,
+    fullPath: string,
+    spec: SidecarSpec,
+  ): boolean {
     const attPath = this.getAttestationPath(engineRoot);
-    if (!fs.existsSync(attPath)) {
-      // Pre-staged test binaries without an extracted attestation still verify size > 0
-      try {
-        return fs.statSync(fullPath).size > 0;
-      } catch {
-        return false;
-      }
-    }
     try {
+      const attStat = fs.lstatSync(attPath);
+      if (!attStat.isFile() || attStat.isSymbolicLink()) return false;
+      const stat = fs.lstatSync(fullPath);
+      if (!stat.isFile() || stat.isSymbolicLink()) return false;
       const att = JSON.parse(fs.readFileSync(attPath, "utf8")) as BinaryAttestationRecord;
-      const expected = att.files?.[relPath];
+      if (att.version !== spec.version || att.archiveSha256 !== spec.sha256) return false;
+      if (!att.files || Object.keys(att.files).length === 0) return false;
+      const normKey = (p: string) => p.replace(/\\/g, "/");
+      const normalizedFiles = new Map<string, string>();
+      for (const [k, v] of Object.entries(att.files)) {
+        normalizedFiles.set(normKey(k), v);
+      }
+      const expected = normalizedFiles.get(normKey(relPath));
       if (!expected) return false;
-      const diskBuf = fs.readFileSync(fullPath);
-      return verifySha256(diskBuf, expected);
+      const resolvedRoot = path.resolve(engineRoot);
+      for (const [entryRel, entryHash] of normalizedFiles.entries()) {
+        const entryFull = path.resolve(engineRoot, entryRel);
+        if (!entryFull.startsWith(resolvedRoot + path.sep)) return false;
+        const entryStat = fs.lstatSync(entryFull);
+        if (!entryStat.isFile() || entryStat.isSymbolicLink()) return false;
+        if (!verifySha256(fs.readFileSync(entryFull), entryHash)) return false;
+      }
+      // Reject any unlisted executable/DLL dropped into engineRoot (prevents DLL sideloading).
+      const checkUnlisted = (dir: string): boolean => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isSymbolicLink()) return false;
+          if (entry.isDirectory()) {
+            if (!checkUnlisted(full)) return false;
+          } else if (entry.isFile() && /\.(?:exe|dll|so|dylib)$/i.test(entry.name)) {
+            const rel = normKey(path.relative(engineRoot, full));
+            const matches =
+              process.platform === "win32"
+                ? [...normalizedFiles.keys()].some((k) => k.toLowerCase() === rel.toLowerCase())
+                : normalizedFiles.has(rel);
+            if (!matches) return false;
+          }
+        }
+        return true;
+      };
+      return checkUnlisted(engineRoot);
     } catch {
       return false;
     }
@@ -229,7 +262,7 @@ export class SidecarInstaller {
       for (const rel of spec.executableRelativePaths) {
         const candidate = path.join(engineRoot, rel);
         if (fs.existsSync(candidate)) {
-          if (!this.verifyAttestedBinary(engineRoot, rel, candidate)) {
+          if (!this.verifyAttestedBinary(engineRoot, rel, candidate, spec)) {
             throw new Error(
               `Tampered or corrupted ${kind} binary detected at ${candidate} (attestation mismatch).`,
             );
@@ -239,18 +272,20 @@ export class SidecarInstaller {
       }
     }
 
-    const exeName = process.platform === "win32" ? `${kind}.exe` : kind;
-    const directCandidate = path.join(this.tunnelsDir, kind, exeName);
-    if (fs.existsSync(directCandidate)) return directCandidate;
+    if (process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS === "1") {
+      const exeName = process.platform === "win32" ? `${kind}.exe` : kind;
+      const directCandidate = path.join(this.tunnelsDir, kind, exeName);
+      if (fs.existsSync(directCandidate)) return directCandidate;
 
-    const pathEnv = process.env.PATH || "";
-    for (const dir of pathEnv.split(path.delimiter)) {
-      if (!dir) continue;
-      const p = path.join(dir, exeName);
-      try {
-        if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
-      } catch {
-        // Ignore inaccessible PATH entry
+      const pathEnv = process.env.PATH || "";
+      for (const dir of pathEnv.split(path.delimiter)) {
+        if (!dir) continue;
+        const p = path.join(dir, exeName);
+        try {
+          if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+        } catch {
+          // Ignore inaccessible PATH entry
+        }
       }
     }
     return null;
@@ -292,16 +327,64 @@ export class SidecarInstaller {
       throw new Error(`Refusing insecure non-HTTPS sidecar download URL: ${spec.url}`);
     }
 
-    const res = await this.fetchFn(spec.url, { signal: AbortSignal.timeout(60000) });
-    if (!res.ok) {
-      throw new Error(`Failed to download ${kind} (${res.status} ${res.statusText}).`);
+    let currentUrl = spec.url;
+    let res: Response | null = null;
+    for (let hop = 0; hop <= 5; hop += 1) {
+      let hopUrl: URL;
+      try {
+        hopUrl = new URL(currentUrl);
+      } catch {
+        throw new Error(`Invalid sidecar URL for ${kind}.`);
+      }
+      if (hopUrl.protocol !== "https:") {
+        throw new Error(`Refusing insecure non-HTTPS sidecar download URL: ${currentUrl}`);
+      }
+      const hopRes = await this.fetchFn(currentUrl, {
+        redirect: "manual",
+        signal: AbortSignal.timeout(60000),
+      });
+      if (hopRes.status >= 300 && hopRes.status < 400) {
+        const loc = hopRes.headers.get("location");
+        await hopRes.body?.cancel().catch(() => {});
+        if (!loc || hop === 5) {
+          throw new Error(`Sidecar download redirected too many times for ${kind}.`);
+        }
+        currentUrl = new URL(loc, hopUrl).href;
+        continue;
+      }
+      res = hopRes;
+      break;
+    }
+    if (!res || !res.ok) {
+      throw new Error(`Failed to download ${kind} (${res?.status ?? 0} ${res?.statusText ?? ""}).`);
     }
     const contentLength = Number(res.headers.get("content-length") || "0");
     if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`Sidecar download exceeds safe maximum size (${contentLength} bytes).`);
     }
 
-    const buf = Buffer.from(await res.arrayBuffer());
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    if (res.body) {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_DOWNLOAD_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Sidecar download exceeds safe maximum size (${totalBytes} bytes).`);
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const buf = Buffer.concat(chunks, totalBytes);
     if (buf.length > MAX_DOWNLOAD_BYTES) {
       throw new Error(`Sidecar download exceeds safe maximum size (${buf.length} bytes).`);
     }
@@ -318,14 +401,28 @@ export class SidecarInstaller {
         extractTarGzBuffer(buf, stagingDir);
       }
 
-      // Record SHA-256 attestation of extracted executables before promoting staging dir
+      // Record SHA-256 attestation of extracted executables AND sibling DLLs/transports (e.g. lyrebird.exe)
+      const normKey = (p: string) => p.replace(/\\/g, "/");
       const attestedFiles: Record<string, string> = {};
       for (const rel of spec.executableRelativePaths) {
         const stagedExe = path.join(stagingDir, rel);
         if (fs.existsSync(stagedExe)) {
-          attestedFiles[rel] = sha256Hex(fs.readFileSync(stagedExe));
+          attestedFiles[normKey(rel)] = sha256Hex(fs.readFileSync(stagedExe));
         }
       }
+      const walkAttest = (dir: string) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) walkAttest(full);
+          else if (entry.isFile() && /\.(?:exe|dll|so|dylib)$/i.test(entry.name)) {
+            const rel = normKey(path.relative(stagingDir, full));
+            if (!attestedFiles[rel]) {
+              attestedFiles[rel] = sha256Hex(fs.readFileSync(full));
+            }
+          }
+        }
+      };
+      walkAttest(stagingDir);
       if (Object.keys(attestedFiles).length === 0) {
         throw new Error(`${kind} binary not found after extracting verified archive.`);
       }
@@ -341,9 +438,19 @@ export class SidecarInstaller {
         { encoding: "utf8", mode: 0o600 },
       );
 
-      fs.rmSync(installDir, { recursive: true, force: true });
       fs.mkdirSync(path.dirname(installDir), { recursive: true });
-      fs.renameSync(stagingDir, installDir);
+      const backupDir = `${installDir}.bak-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+      const hadExisting = fs.existsSync(installDir);
+      if (hadExisting) fs.renameSync(installDir, backupDir);
+      try {
+        fs.renameSync(stagingDir, installDir);
+        if (hadExisting) fs.rmSync(backupDir, { recursive: true, force: true });
+      } catch (swapErr) {
+        if (hadExisting && !fs.existsSync(installDir) && fs.existsSync(backupDir)) {
+          fs.renameSync(backupDir, installDir);
+        }
+        throw swapErr;
+      }
     } catch (err) {
       fs.rmSync(stagingDir, { recursive: true, force: true });
       throw err;

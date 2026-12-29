@@ -6,6 +6,8 @@ import type { VaultEntryView } from "../../../shared/types";
 import type { VizzardDatabasePort } from "../ports/storage";
 import type { StoredMcpConnection } from "../ports/vault";
 import { openVizzardDatabase } from "./database";
+import { isIncognitoWorkspace } from "../../../shared/types";
+import { normalizeExactOrigin } from "../browser/devtoolsPrivate";
 import {
   VaultIntegrityError,
   isAadEnvelope,
@@ -121,15 +123,27 @@ export class VaultStore {
 
   private archiveLegacyJson(): void {
     try {
-      if (!fs.existsSync(this.legacyJsonPath)) return;
-      if (fs.existsSync(this.legacyBackupPath)) {
-        fs.unlinkSync(this.legacyJsonPath);
+      let srcStat: fs.Stats;
+      try {
+        srcStat = fs.lstatSync(this.legacyJsonPath);
+      } catch {
         return;
+      }
+      if (srcStat.isSymbolicLink() || !srcStat.isFile()) return;
+      try {
+        const dstStat = fs.lstatSync(this.legacyBackupPath);
+        if (dstStat.isSymbolicLink() || dstStat.isFile()) {
+          fs.unlinkSync(this.legacyJsonPath);
+          return;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") return;
       }
       fs.renameSync(this.legacyJsonPath, this.legacyBackupPath);
     } catch {
       try {
-        if (fs.existsSync(this.legacyJsonPath) && !fs.existsSync(this.legacyBackupPath)) {
+        const srcStat = fs.lstatSync(this.legacyJsonPath);
+        if (!srcStat.isSymbolicLink() && srcStat.isFile() && !fs.existsSync(this.legacyBackupPath)) {
           fs.copyFileSync(this.legacyJsonPath, this.legacyBackupPath);
           fs.unlinkSync(this.legacyJsonPath);
         }
@@ -141,18 +155,24 @@ export class VaultStore {
 
   private parseLegacyJsonFile(): StoredVaultEntry[] {
     try {
-      if (!fs.existsSync(this.legacyJsonPath)) return [];
+      const stat = fs.lstatSync(this.legacyJsonPath);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 8 * 1024 * 1024) {
+        return [];
+      }
       const parsed = JSON.parse(fs.readFileSync(this.legacyJsonPath, "utf8")) as StoredVaultEntry[];
       if (!Array.isArray(parsed)) return [];
-      return parsed.filter(
-        (e) =>
-          e &&
-          typeof e.id === "string" &&
-          typeof e.workspaceId === "string" &&
-          typeof e.origin === "string" &&
-          typeof e.username === "string" &&
-          typeof e.encryptedPassword === "string",
-      );
+      return parsed
+        .slice(0, 5000)
+        .filter(
+          (e) =>
+            e &&
+            typeof e.id === "string" &&
+            typeof e.workspaceId === "string" &&
+            !isIncognitoWorkspace(e.workspaceId) &&
+            typeof e.origin === "string" &&
+            typeof e.username === "string" &&
+            typeof e.encryptedPassword === "string",
+        );
     } catch {
       return [];
     }
@@ -346,8 +366,11 @@ export class VaultStore {
     return sealOriginBoundField(key, this.ownerId, entryId, fieldName, origin, plain);
   }
 
-  private decryptLegacy(blob: string): string {
+  private decryptLegacy(blob: string, opts?: { allowPlainMigration?: boolean }): string {
     if (blob.startsWith("plain:")) {
+      if (!opts?.allowPlainMigration) {
+        throw new VaultIntegrityError("Unencrypted legacy vault record rejected at runtime.");
+      }
       return Buffer.from(blob.slice("plain:".length), "base64").toString("utf8");
     }
     if (!this.isEncryptionAvailable()) {
@@ -384,6 +407,9 @@ export class VaultStore {
       const key = this.ensureMasterKey();
       return openBoundField(key, this.ownerId, entryId, fieldName, blob);
     }
+    if (typeof blob === "string" && blob.startsWith("plain:")) {
+      throw new VaultIntegrityError("Unencrypted legacy vault record rejected at runtime.");
+    }
     return this.decryptLegacy(blob);
   }
 
@@ -396,7 +422,7 @@ export class VaultStore {
         try {
           const plain = isAadEnvelope(entry.encryptedPassword)
             ? this.decryptField(entry.id, "password", entry.origin, entry.encryptedPassword)
-            : this.decryptLegacy(entry.encryptedPassword);
+            : this.decryptLegacy(entry.encryptedPassword, { allowPlainMigration: true });
           if (plain) {
             entry.encryptedPassword = this.encryptField(entry.id, "password", entry.origin, plain);
             changed = true;
@@ -409,7 +435,7 @@ export class VaultStore {
         try {
           const plain = isAadEnvelope(entry.encryptedTotp)
             ? this.decryptField(entry.id, "totp", entry.origin, entry.encryptedTotp)
-            : this.decryptLegacy(entry.encryptedTotp);
+            : this.decryptLegacy(entry.encryptedTotp, { allowPlainMigration: true });
           if (plain) {
             entry.encryptedTotp = this.encryptField(entry.id, "totp", entry.origin, plain);
             changed = true;
@@ -432,7 +458,7 @@ export class VaultStore {
           try {
             const plain = isAadEnvelope(row.credentials_ciphertext)
               ? this.decryptField(row.id, "mcp_secret", row.endpoint, row.credentials_ciphertext)
-              : this.decryptLegacy(row.credentials_ciphertext);
+              : this.decryptLegacy(row.credentials_ciphertext, { allowPlainMigration: true });
             if (!plain) continue;
             const resealed = this.encryptField(row.id, "mcp_secret", row.endpoint, plain);
             db.primary.run(
@@ -595,19 +621,34 @@ export class VaultStore {
 
   setTotpSecret(entryId: string, rawSecretOrUri: string): boolean {
     const found = this.entries.find((e) => e.id === entryId);
-    if (!found) return false;
+    if (!found || isIncognitoWorkspace(found.workspaceId)) return false;
+    const prevTotp = found.encryptedTotp;
+    const prevUpdatedAt = found.updatedAt;
     const trimmed = (rawSecretOrUri || "").trim();
     if (!trimmed) {
       delete found.encryptedTotp;
       found.updatedAt = Date.now();
-      this.upsertEntryRow(found);
+      try {
+        this.upsertEntryRow(found);
+      } catch (err) {
+        if (prevTotp !== undefined) found.encryptedTotp = prevTotp;
+        found.updatedAt = prevUpdatedAt;
+        throw err;
+      }
       return true;
     }
     const parsed = parseTotpInput(trimmed);
     if (!parsed) return false;
     found.encryptedTotp = this.encryptField(found.id, "totp", found.origin, parsed);
     found.updatedAt = Date.now();
-    this.upsertEntryRow(found);
+    try {
+      this.upsertEntryRow(found);
+    } catch (err) {
+      if (prevTotp !== undefined) found.encryptedTotp = prevTotp;
+      else delete found.encryptedTotp;
+      found.updatedAt = prevUpdatedAt;
+      throw err;
+    }
     return true;
   }
 
@@ -620,8 +661,11 @@ export class VaultStore {
   }
 
   exportEncryptedBackup(passphrase: string, workspaceId?: string): string {
+    if (workspaceId && isIncognitoWorkspace(workspaceId)) {
+      throw new Error("Incognito workspaces cannot be exported to a vault backup.");
+    }
     const targetEntries = this.entries
-      .filter((e) => !workspaceId || e.workspaceId === workspaceId)
+      .filter((e) => !isIncognitoWorkspace(e.workspaceId) && (!workspaceId || e.workspaceId === workspaceId))
       .map((e) => ({
         workspaceId: e.workspaceId,
         origin: e.origin,
@@ -646,6 +690,9 @@ export class VaultStore {
     passphrase: string,
     fallbackWorkspaceId = "ws-default",
   ): { added: number; updated: number } {
+    if (isIncognitoWorkspace(fallbackWorkspaceId)) {
+      throw new Error("Vault backups cannot be imported into an Incognito workspace.");
+    }
     const plainJson = decryptVaultBackup(serialized, passphrase);
     const parsed = JSON.parse(plainJson) as {
       entries?: Array<{
@@ -657,14 +704,31 @@ export class VaultStore {
         updatedAt?: number;
       }>;
     };
-    const items = Array.isArray(parsed.entries) ? parsed.entries : [];
+    const rawItems = Array.isArray(parsed.entries) ? parsed.entries : [];
+    if (rawItems.length > 5000) {
+      throw new Error("Vault backup contains too many entries (max 5000).");
+    }
+    const snapshot = this.entries.map((e) => ({ ...e }));
     let added = 0;
     let updated = 0;
-    for (const item of items) {
-      if (!item.origin || !item.password) continue;
-      const wsId = item.workspaceId || fallbackWorkspaceId;
-      const cleanOrigin = item.origin.trim();
-      const cleanUser = (item.username || "Account").trim();
+    for (const item of rawItems) {
+      if (!item || typeof item.origin !== "string" || typeof item.password !== "string" || !item.password) {
+        continue;
+      }
+      if (item.password.length > 4096) continue;
+      try {
+        const rawOriginUrl = new URL(item.origin.trim());
+        if (rawOriginUrl.username || rawOriginUrl.password) continue;
+      } catch {
+        continue;
+      }
+      const cleanOrigin = normalizeExactOrigin(item.origin);
+      if (!cleanOrigin) continue;
+      const candidateWs = typeof item.workspaceId === "string" && item.workspaceId.trim()
+        ? item.workspaceId.trim().slice(0, 128)
+        : fallbackWorkspaceId;
+      const wsId = isIncognitoWorkspace(candidateWs) ? fallbackWorkspaceId : candidateWs;
+      const cleanUser = (typeof item.username === "string" ? item.username : "Account").trim().slice(0, 512) || "Account";
       const existing = this.entries.find(
         (e) => e.workspaceId === wsId && e.origin === cleanOrigin && e.username === cleanUser,
       );
@@ -675,17 +739,22 @@ export class VaultStore {
           cleanOrigin,
           item.password,
         );
-        if (item.totpSecret) {
+        if (typeof item.totpSecret === "string" && item.totpSecret) {
           const valid = parseTotpInput(item.totpSecret);
           if (valid) {
             existing.encryptedTotp = this.encryptField(existing.id, "totp", cleanOrigin, valid);
           }
         }
-        existing.updatedAt = item.updatedAt || Date.now();
+        existing.updatedAt =
+          typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt)
+            ? item.updatedAt
+            : Date.now();
         updated += 1;
       } else {
         const entryId = `vault-${crypto.randomUUID().slice(0, 8)}`;
-        const validTotp = item.totpSecret ? parseTotpInput(item.totpSecret) : null;
+        const validTotp = typeof item.totpSecret === "string" && item.totpSecret
+          ? parseTotpInput(item.totpSecret)
+          : null;
         const encryptedTotp = validTotp
           ? this.encryptField(entryId, "totp", cleanOrigin, validTotp)
           : undefined;
@@ -696,28 +765,47 @@ export class VaultStore {
           username: cleanUser,
           encryptedPassword: this.encryptField(entryId, "password", cleanOrigin, item.password),
           ...(encryptedTotp ? { encryptedTotp } : {}),
-          updatedAt: item.updatedAt || Date.now(),
+          updatedAt:
+            typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt)
+              ? item.updatedAt
+              : Date.now(),
         });
         added += 1;
       }
     }
     if (added > 0 || updated > 0) {
-      this.flushAllEntries();
+      try {
+        this.flushAllEntries();
+      } catch (err) {
+        this.entries = snapshot;
+        throw err;
+      }
     }
     return { added, updated };
   }
 
   upsertEntry(workspaceId: string, origin: string, username: string, password: string): VaultEntryView {
+    if (isIncognitoWorkspace(workspaceId)) {
+      throw new Error("Passwords cannot be saved in an Incognito workspace.");
+    }
     const cleanOrigin = origin.trim();
-    const cleanUser = username.trim();
+    const cleanUser = username.trim().slice(0, 512);
     const now = Date.now();
     const existing = this.entries.find(
       (e) => e.workspaceId === workspaceId && e.origin === cleanOrigin && e.username === cleanUser,
     );
     if (existing) {
+      const prevPw = existing.encryptedPassword;
+      const prevUpdated = existing.updatedAt;
       existing.encryptedPassword = this.encryptField(existing.id, "password", cleanOrigin, password);
       existing.updatedAt = now;
-      this.upsertEntryRow(existing);
+      try {
+        this.upsertEntryRow(existing);
+      } catch (err) {
+        existing.encryptedPassword = prevPw;
+        existing.updatedAt = prevUpdated;
+        throw err;
+      }
       return {
         id: existing.id,
         workspaceId: existing.workspaceId,
@@ -737,7 +825,12 @@ export class VaultStore {
       updatedAt: now,
     };
     this.entries.unshift(created);
-    this.upsertEntryRow(created);
+    try {
+      this.upsertEntryRow(created);
+    } catch (err) {
+      this.entries = this.entries.filter((e) => e.id !== entryId);
+      throw err;
+    }
     return {
       id: created.id,
       workspaceId: created.workspaceId,
@@ -745,6 +838,12 @@ export class VaultStore {
       username: created.username,
       updatedAt: created.updatedAt,
     };
+  }
+
+  getEntryMeta(entryId: string): { workspaceId: string; origin: string } | null {
+    const found = this.entries.find((e) => e.id === entryId);
+    if (!found) return null;
+    return { workspaceId: found.workspaceId, origin: found.origin };
   }
 
   getCredentials(entryId: string): { workspaceId: string; origin: string; username: string; password: string } | null {
@@ -785,18 +884,30 @@ export class VaultStore {
   }
 
   deleteEntry(entryId: string): boolean {
-    const before = this.entries.length;
-    this.entries = this.entries.filter((e) => e.id !== entryId);
-    if (this.entries.length === before) return false;
-    this.deleteEntryRow(entryId);
+    const prev = this.entries;
+    const next = prev.filter((e) => e.id !== entryId);
+    if (next.length === prev.length) return false;
+    this.entries = next;
+    try {
+      this.deleteEntryRow(entryId);
+    } catch (err) {
+      this.entries = prev;
+      throw err;
+    }
     return true;
   }
 
   clearWorkspace(workspaceId: string): void {
-    const before = this.entries.length;
-    this.entries = this.entries.filter((e) => e.workspaceId !== workspaceId);
-    if (this.entries.length !== before) {
-      this.flushAllEntries();
+    const prev = this.entries;
+    const next = prev.filter((e) => e.workspaceId !== workspaceId);
+    if (next.length !== prev.length) {
+      this.entries = next;
+      try {
+        this.flushAllEntries();
+      } catch (err) {
+        this.entries = prev;
+        throw err;
+      }
     }
   }
 }

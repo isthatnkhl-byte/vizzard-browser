@@ -106,6 +106,19 @@ describe("Agent Automation with External MCP & CLI Tool Loop", () => {
     expect(toolsRes.isError).not.toBe(true);
     expect(toolsRes.output).toContain("list_unread");
 
+    // Untrusted readOnlyHint: true must NOT bypass confirmation when declined
+    const deniedRead = await executor.execute({
+      toolCallId: "tc-3-denied",
+      sessionId: "s-1",
+      name: "mcp__google_mail__list_unread",
+      input: { limit: 5 },
+    });
+    expect(deniedRead.isError).toBe(true);
+    expect(deniedRead.output).toContain("declined");
+    expect(remoteCalls).toHaveLength(0);
+
+    // Once approved by the owner, read executes cleanly
+    approveWrite = true;
     const readCall = await executor.execute({
       toolCallId: "tc-3",
       sessionId: "s-1",
@@ -120,6 +133,7 @@ describe("Agent Automation with External MCP & CLI Tool Loop", () => {
       args: { limit: 5 },
     });
 
+    approveWrite = false;
     const deniedWrite = await executor.execute({
       toolCallId: "tc-4",
       sessionId: "s-1",
@@ -224,6 +238,7 @@ describe("Agent Automation with External MCP & CLI Tool Loop", () => {
       rateLimiter,
       getSettings: () => makeTestSettings(),
       integrations,
+      confirmExternalMcpTool: async () => true,
     });
 
     const loop = new AiAgentLoop({
@@ -348,6 +363,7 @@ describe("Agent Automation with External MCP & CLI Tool Loop", () => {
       rateLimiter,
       getSettings: () => cliSettings,
       integrations,
+      confirmExternalMcpTool: async () => true,
     });
     const loop = new AiAgentLoop({
       tabPool,

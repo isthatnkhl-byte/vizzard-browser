@@ -21,6 +21,7 @@ import {
   flushSessionNetworkState,
   KillSwitchRegistry,
   LoopbackProxyAuthRegistry,
+  shouldUseStrictWebRtc,
 } from "./leakGuard";
 import {
   buildFingerprintShieldScript,
@@ -51,6 +52,7 @@ interface ActiveTunnelRuntime {
   controlPort?: number;
   socksUsername: string;
   socksPassword: string;
+  socksAuthEnforced?: boolean;
   runtimeDir: string;
   cookieFile?: string;
   child: ChildProcess | null;
@@ -269,6 +271,11 @@ export class VpnManager {
     return this.activeTunnels.size > 0;
   }
 
+  isWorkspaceConnected(workspaceId: string): boolean {
+    const tunnel = this.activeTunnels.get(workspaceId);
+    return Boolean(tunnel && tunnel.phase === "connected");
+  }
+
   getWorkspaceStatus(workspaceId: string): VpnWorkspaceStatus {
     const tunnel = this.activeTunnels.get(workspaceId);
     if (tunnel) {
@@ -307,7 +314,7 @@ export class VpnManager {
       phase: ses && this.killSwitch.isEngaged(ses) ? "kill-switch-blocked" : "disconnected",
       killSwitchActive: ses ? this.killSwitch.isEngaged(ses) : false,
       killSwitchBlockedCount: ses ? this.killSwitch.getBlockedCount(ses) : 0,
-      webrtcStrict: isIncognitoWorkspace(workspaceId) || netCfg?.vpnWebRtcStrict !== false,
+      webrtcStrict: shouldUseStrictWebRtc(workspaceId, netCfg),
       antiFingerprintActive: shouldEnableFingerprintShield({
         isIncognito: isIncognitoWorkspace(workspaceId),
         vpnMode: "off",
@@ -337,8 +344,20 @@ export class VpnManager {
       httpsOnlyMode: this.opts.getHttpsOnlyMode?.() ?? true,
       autoOnionRedirect: this.opts.getAutoOnionRedirect?.() ?? false,
       engines: {
-        wireproxyInstalled: Boolean(this.installer.findInstalledBinary("wireproxy")),
-        torInstalled: Boolean(this.installer.findInstalledBinary("tor")),
+        wireproxyInstalled: (() => {
+          try {
+            return Boolean(this.installer.findInstalledBinary("wireproxy"));
+          } catch {
+            return false;
+          }
+        })(),
+        torInstalled: (() => {
+          try {
+            return Boolean(this.installer.findInstalledBinary("tor"));
+          } catch {
+            return false;
+          }
+        })(),
         encryptionAvailable: this.keyStore.isEncryptionAvailable(),
       },
     };
@@ -799,17 +818,9 @@ export class VpnManager {
       warnings.push("Session proxy does not resolve to the active loopback SOCKS5 port.");
     }
 
-    const loopbackAuthActive = Boolean(
-      runtime &&
-        this.proxyAuth.resolveCredentials(
-          {
-            isProxy: true,
-            host: "127.0.0.1",
-            port: runtime.socksPort,
-          },
-          targetSession ?? undefined,
-        ),
-    );
+    // Only report loopbackAuthActive when the spawned daemon itself enforces RFC 1929 auth
+    // (Chromium's SOCKS5 client uses No-Auth 0x00, so wireproxy/tor rely on 127.0.0.1 binding).
+    const loopbackAuthActive = Boolean(runtime && runtime.socksAuthEnforced === true);
 
     // Inside Incognito, networkConfig isn't persisted to disk, so active tunnel runtime state determines isolation.
     const dnsIsolated = Boolean(
@@ -931,7 +942,7 @@ export class VpnManager {
       webrtcStrict,
       killSwitchArmed,
       loopbackAuthActive,
-      passed: proxyActive && dnsIsolated && webrtcStrict && killSwitchArmed && loopbackAuthActive && warnings.length === 0,
+      passed: proxyActive && dnsIsolated && webrtcStrict && killSwitchArmed && warnings.length === 0,
       checkedAt: Date.now(),
       warnings,
     };
@@ -952,7 +963,13 @@ export class VpnManager {
       vpnMode: "off",
     });
     await flushSessionNetworkState(this.safeResolveSession(workspaceId), { clearAuthCache: true });
-    this.opts.applyWebRtcStrictForWorkspace(workspaceId, isIncognitoWorkspace(workspaceId));
+    this.opts.applyWebRtcStrictForWorkspace(
+      workspaceId,
+      shouldUseStrictWebRtc(workspaceId, {
+        ...(netCfg ?? { proxyMode: "direct", dohPreset: "system" }),
+        vpnMode: "off",
+      }),
+    );
     const status = this.getWorkspaceStatus(workspaceId);
     this.lastStatusByWs.set(workspaceId, status);
     this.emitState();

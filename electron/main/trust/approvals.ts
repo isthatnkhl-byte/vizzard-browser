@@ -74,6 +74,12 @@ export interface ApprovalProposeInput extends Omit<ApprovalRecord, "id" | "statu
   confirmationMessageId?: string | null;
 }
 
+export interface ConfirmedExecutionHandle {
+  ok: true;
+  finish: (result?: unknown) => Promise<void>;
+  fail: (error: unknown, notRun?: boolean) => Promise<void>;
+}
+
 export interface RichApprovalService extends ApprovalPort {
   propose(record: ApprovalProposeInput): Promise<ApprovalRecord>;
   get(id: string): ApprovalRecord | undefined;
@@ -82,6 +88,18 @@ export interface RichApprovalService extends ApprovalPort {
   expireForTurn(turnId: string): Promise<number>;
   expireForTask(taskId: string, minRevision?: number): Promise<number>;
   closeSessionQuestions(sessionId: string, keepTurnId?: string): Promise<number>;
+  beginConfirmedExecution(
+    id: string,
+    opts?: {
+      signal?: AbortSignal;
+      preflight?: (
+        action: string,
+        args: Record<string, unknown>,
+        details: Record<string, unknown> | undefined,
+        expectedRevision?: number,
+      ) => Promise<void> | void;
+    },
+  ): Promise<ConfirmedExecutionHandle | ApprovalExecuteOutcome>;
   executeConfirmed(
     id: string,
     opts?: {
@@ -166,7 +184,8 @@ export function confirmedOutcomeNote(
   resumed = false,
 ): string {
   if (outcome.status === "completed") {
-    return `The exact action confirmed by the user was executed once by Vizzard. Do not repeat it.${resumed ? " Continue from its result." : ""}\n${untrustedBlock(`${action} result`, JSON.stringify(outcome.result ?? null))}`;
+    const safeResult = redactSecretText(JSON.stringify(outcome.result ?? null));
+    return `The exact action confirmed by the user was executed once by Vizzard. Do not repeat it.${resumed ? " Continue from its result." : ""}\n${untrustedBlock(`${action} result`, safeResult)}`;
   }
   const reason =
     outcome.error ??
@@ -179,7 +198,7 @@ export function confirmedOutcomeNote(
   const failure =
     reason === undefined
       ? ""
-      : `\n${untrustedBlock(`${action} error`, reason instanceof Error ? reason.message : String(reason))}`;
+      : `\n${untrustedBlock(`${action} error`, redactSecretText(reason instanceof Error ? reason.message : String(reason)))}`;
   if (outcome.status === "uncertain" || outcome.status === "executing") {
     return `${UNCERTAIN_OUTCOME_NOTE}${failure}`;
   }
@@ -266,10 +285,23 @@ export function createApprovals(options: {
     const nowIso = new Date().toISOString();
 
     database.transactionSync((tx) => {
+      let persistedTurnId: string | null = input.turnId || null;
       if (input.turnId) {
         lockKey(tx, `approval_turn:${input.turnId}`, ownerId);
+        const turnExists = tx.get<{ id: string }>(
+          `SELECT id FROM turns WHERE id = ? AND owner_id = ? LIMIT 1`,
+          input.turnId,
+          ownerId,
+        );
+        if (!turnExists) {
+          // Non-persisted (e.g. Incognito) turn: avoid FK violation while preserving approval gate.
+          persistedTurnId = null;
+          detailsObj.ephemeralTurnId = input.turnId;
+        }
         const existingPending = tx.get<{ id: string }>(
-          `SELECT id FROM approvals WHERE owner_id = ? AND turn_id = ? AND status = 'pending' LIMIT 1`,
+          persistedTurnId
+            ? `SELECT id FROM approvals WHERE owner_id = ? AND turn_id = ? AND status = 'pending' LIMIT 1`
+            : `SELECT id FROM approvals WHERE owner_id = ? AND json_extract(details_json, '$.ephemeralTurnId') = ? AND status = 'pending' LIMIT 1`,
           ownerId,
           input.turnId,
         );
@@ -289,7 +321,7 @@ export function createApprovals(options: {
         id,
         ownerId,
         threadId,
-        input.turnId || null,
+        persistedTurnId,
         input.action,
         input.argsJson,
         input.expectedRevision ?? null,
@@ -348,7 +380,7 @@ export function createApprovals(options: {
           row.turn_id,
           ownerId,
         );
-        if (turnRow && !["running", "waiting"].includes(turnRow.status)) {
+        if (!turnRow || !["running", "waiting"].includes(turnRow.status)) {
           tx.run(`UPDATE approvals SET status = 'expired' WHERE id = ? AND owner_id = ? AND status = 'pending'`, id, ownerId);
           return false;
         }
@@ -373,11 +405,23 @@ export function createApprovals(options: {
         }
       }
 
+      let persistedExecTurnId: string | null = opts.executionTurnId ?? null;
+      if (persistedExecTurnId) {
+        const execExists = tx.get<{ id: string }>(
+          `SELECT id FROM turns WHERE id = ? AND owner_id = ? LIMIT 1`,
+          persistedExecTurnId,
+          ownerId,
+        );
+        if (!execExists) {
+          // Non-persisted (e.g. Incognito) execution turn: avoid FK failure while keeping confirmed state.
+          persistedExecTurnId = null;
+        }
+      }
       const updated = tx.run(
         `UPDATE approvals
          SET status = 'confirmed', execution_turn_id = COALESCE(?, execution_turn_id)
          WHERE id = ? AND owner_id = ? AND status = 'pending'`,
-        opts.executionTurnId ?? null,
+        persistedExecTurnId,
         id,
         ownerId,
       );
@@ -397,8 +441,12 @@ export function createApprovals(options: {
 
   async function expireForTurn(turnId: string): Promise<number> {
     const result = database.primary.run(
-      `UPDATE approvals SET status = 'expired' WHERE owner_id = ? AND turn_id = ? AND status = 'pending'`,
+      `UPDATE approvals SET status = 'expired'
+       WHERE owner_id = ?
+         AND (turn_id = ? OR json_extract(details_json, '$.ephemeralTurnId') = ?)
+         AND status = 'pending'`,
       ownerId,
+      turnId,
       turnId,
     );
     return Number(result.changes ?? 0);
@@ -469,15 +517,10 @@ export function createApprovals(options: {
     return options.verifyTarget(rowToRecord(row), args, details, signal);
   }
 
-  async function executeConfirmed(
+  async function beginConfirmedExecution(
     id: string,
     opts: {
       signal?: AbortSignal;
-      executor?: (
-        action: string,
-        args: Record<string, unknown>,
-        context: ApprovalExecutionContext,
-      ) => Promise<unknown>;
       preflight?: (
         action: string,
         args: Record<string, unknown>,
@@ -485,10 +528,18 @@ export function createApprovals(options: {
         expectedRevision?: number,
       ) => Promise<void> | void;
     } = {},
-  ): Promise<ApprovalExecuteOutcome> {
-    opts.signal?.throwIfAborted();
+  ): Promise<ConfirmedExecutionHandle | ApprovalExecuteOutcome> {
+    if (opts.signal?.aborted) {
+      database.primary.run(
+        `UPDATE approvals SET status = 'expired', result_json = ? WHERE id = ? AND owner_id = ? AND status = 'confirmed'`,
+        JSON.stringify({ error: "Aborted before execution started." }),
+        id,
+        ownerId,
+      );
+      opts.signal.throwIfAborted();
+    }
 
-    // Step 1: Atomic single-use claim (`confirmed -> executing`). Double clicks / retries fail here.
+    // Atomic single-use claim (`confirmed -> executing`). Double clicks / retries fail here.
     const claimed = database.transactionSync((tx) => {
       lockKey(tx, `approval:${id}`, ownerId);
       const row = tx.get<ApprovalDbRow>(
@@ -513,8 +564,8 @@ export function createApprovals(options: {
           row.turn_id,
           ownerId,
         );
-        if (turnRow && turnRow.status === "cancelled") {
-          const msg = "This turn was cancelled before execution; the approval expired.";
+        if (!turnRow || !["running", "waiting"].includes(turnRow.status)) {
+          const msg = `This turn is no longer active (${turnRow?.status ?? "missing"}); the approval expired.`;
           tx.run(
             `UPDATE approvals SET status = 'expired', result_json = ? WHERE id = ? AND owner_id = ? AND status = 'confirmed'`,
             JSON.stringify({ error: msg }),
@@ -555,6 +606,23 @@ export function createApprovals(options: {
           }
         }
       }
+      if (row.execution_turn_id && row.execution_turn_id !== row.turn_id) {
+        const execTurnRow = tx.get<{ status: string }>(
+          `SELECT status FROM turns WHERE id = ? AND owner_id = ?`,
+          row.execution_turn_id,
+          ownerId,
+        );
+        if (!execTurnRow || !["running", "waiting"].includes(execTurnRow.status)) {
+          const msg = `Execution turn is no longer active (${execTurnRow?.status ?? "missing"}); the approval expired.`;
+          tx.run(
+            `UPDATE approvals SET status = 'expired', result_json = ? WHERE id = ? AND owner_id = ? AND status = 'confirmed'`,
+            JSON.stringify({ error: msg }),
+            id,
+            ownerId,
+          );
+          return { expiredReason: msg };
+        }
+      }
       const update = tx.run(
         `UPDATE approvals SET status = 'executing' WHERE id = ? AND owner_id = ? AND status = 'confirmed'`,
         id,
@@ -579,19 +647,8 @@ export function createApprovals(options: {
     const row = claimed.row!;
     const details = claimed.details;
     const args = JSON.parse(row.args_json) as Record<string, unknown>;
-    const runner = opts.executor ?? options.execute;
-    if (!runner) {
-      database.primary.run(
-        `UPDATE approvals SET status = 'expired', result_json = ? WHERE id = ? AND owner_id = ? AND status = 'executing'`,
-        JSON.stringify({ error: "No approval executor is configured." }),
-        id,
-        ownerId,
-      );
-      const outcome = { status: "expired" as const, error: "No approval executor is configured." };
-      return { ...outcome, note: confirmedOutcomeNote(row.action, outcome, true) };
-    }
 
-    // Step 2: Re-verify instruction revisions, custom preflight, and target binding BEFORE executing.
+    // Re-verify instruction revisions, custom preflight, and target binding BEFORE executing.
     try {
       if (row.instruction_change_json) {
         validateInstructionChange(
@@ -623,8 +680,84 @@ export function createApprovals(options: {
       return { ...outcome, note: confirmedOutcomeNote(row.action, outcome, true) };
     }
 
-    // Step 3: Execute once. Mid-flight failures become 'uncertain' (never blindly retried!).
-    let outcome: { status: "completed" | "expired" | "uncertain"; result?: unknown; error?: string };
+    let settled = false;
+    return {
+      ok: true,
+      finish: async (rawResult?: unknown) => {
+        if (settled) return;
+        settled = true;
+        const redactedJson = redactSecretText(JSON.stringify(safeSerializeResult(rawResult)));
+        database.primary.run(
+          `UPDATE approvals SET status = 'completed', result_json = ? WHERE id = ? AND owner_id = ? AND status = 'executing'`,
+          redactedJson,
+          id,
+          ownerId,
+        );
+      },
+      fail: async (error: unknown, notRun = false) => {
+        if (settled) return;
+        settled = true;
+        const status = notRun || isNotRunError(error) ? "expired" : "uncertain";
+        database.primary.run(
+          `UPDATE approvals SET status = ?, result_json = ? WHERE id = ? AND owner_id = ? AND status = 'executing'`,
+          status,
+          JSON.stringify({ error: sanitizeError(error) }),
+          id,
+          ownerId,
+        );
+      },
+    };
+  }
+
+  async function executeConfirmed(
+    id: string,
+    opts: {
+      signal?: AbortSignal;
+      executor?: (
+        action: string,
+        args: Record<string, unknown>,
+        context: ApprovalExecutionContext,
+      ) => Promise<unknown>;
+      preflight?: (
+        action: string,
+        args: Record<string, unknown>,
+        details: Record<string, unknown> | undefined,
+        expectedRevision?: number,
+      ) => Promise<void> | void;
+    } = {},
+  ): Promise<ApprovalExecuteOutcome> {
+    if (opts.signal?.aborted) {
+      database.primary.run(
+        `UPDATE approvals SET status = 'expired', result_json = ? WHERE id = ? AND owner_id = ? AND status = 'confirmed'`,
+        JSON.stringify({ error: "Aborted before execution started." }),
+        id,
+        ownerId,
+      );
+      opts.signal.throwIfAborted();
+    }
+    const runner = opts.executor ?? options.execute;
+    if (!runner) {
+      const claimed = await beginConfirmedExecution(id, { signal: opts.signal, preflight: opts.preflight });
+      if (!("ok" in claimed)) return claimed;
+      await claimed.fail(new Error("No approval executor is configured."), true);
+      const outcome = { status: "expired" as const, error: "No approval executor is configured." };
+      return { ...outcome, note: confirmedOutcomeNote("approval", outcome, true) };
+    }
+    const begun = await beginConfirmedExecution(id, { signal: opts.signal, preflight: opts.preflight });
+    if (!("ok" in begun)) return begun;
+    const row = loadRow(id)!;
+    const details = parseDetails(row.details_json);
+    const args = JSON.parse(row.args_json) as Record<string, unknown>;
+    let parsedInstructionChange: InstructionChange | undefined;
+    if (row.instruction_change_json) {
+      try {
+        parsedInstructionChange = JSON.parse(row.instruction_change_json) as InstructionChange;
+      } catch (err) {
+        await begun.fail(err, true);
+        const outcome = { status: "expired" as const, error: sanitizeError(err) };
+        return { ...outcome, note: confirmedOutcomeNote(row.action, outcome, true) };
+      }
+    }
     try {
       const rawResult = await runner(row.action, args, {
         threadId: row.thread_id ?? "",
@@ -633,33 +766,19 @@ export function createApprovals(options: {
         signal: opts.signal,
         ...(details ? { details } : {}),
         ...(row.expected_revision !== null ? { expectedRevision: row.expected_revision } : {}),
-        ...(row.instruction_change_json
-          ? { instructionChange: JSON.parse(row.instruction_change_json) as InstructionChange }
-          : {}),
+        ...(parsedInstructionChange ? { instructionChange: parsedInstructionChange } : {}),
       });
-      outcome = {
-        status: "completed",
-        result: safeSerializeResult(rawResult),
-      };
+      const safe = safeSerializeResult(rawResult);
+      await begun.finish(safe);
+      const outcome = { status: "completed" as const, result: safe };
+      return { ...outcome, note: confirmedOutcomeNote(row.action, outcome, true) };
     } catch (error) {
-      outcome = {
-        status: isNotRunError(error) ? "expired" : "uncertain",
-        error: sanitizeError(error),
-      };
+      const status = isNotRunError(error) ? ("expired" as const) : ("uncertain" as const);
+      const errText = sanitizeError(error);
+      await begun.fail(error, status === "expired");
+      const outcome = { status, error: errText };
+      return { ...outcome, note: confirmedOutcomeNote(row.action, outcome, true) };
     }
-
-    database.primary.run(
-      `UPDATE approvals SET status = ?, result_json = ? WHERE id = ? AND owner_id = ? AND status = 'executing'`,
-      outcome.status,
-      JSON.stringify(outcome.status === "completed" ? outcome.result : { error: outcome.error }),
-      id,
-      ownerId,
-    );
-
-    return {
-      ...outcome,
-      note: confirmedOutcomeNote(row.action, outcome, true),
-    };
   }
 
   function stoppedOutcomes(turnId: string): string[] {
@@ -670,10 +789,12 @@ export function createApprovals(options: {
     }>(
       `SELECT a.action, a.status, a.result_json
        FROM approvals a
-       WHERE a.owner_id = ? AND (a.turn_id = ? OR a.execution_turn_id = ?)
+       WHERE a.owner_id = ?
+         AND (a.turn_id = ? OR a.execution_turn_id = ? OR json_extract(a.details_json, '$.ephemeralTurnId') = ?)
          AND a.status IN ('executing', 'uncertain', 'expired', 'completed')
        ORDER BY a.created_at ASC, a.id ASC`,
       ownerId,
+      turnId,
       turnId,
       turnId,
     );
@@ -711,6 +832,7 @@ export function createApprovals(options: {
     expireForTurn,
     expireForTask,
     closeSessionQuestions,
+    beginConfirmedExecution,
     executeConfirmed,
     stoppedOutcomes,
   };

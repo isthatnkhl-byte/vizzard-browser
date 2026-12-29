@@ -974,6 +974,10 @@ export class AgentDomService {
     }
   }
 
+  getSecrets(): string[] {
+    return [...this.secrets];
+  }
+
   clearSecrets(): void {
     this.secrets.clear();
   }
@@ -1036,6 +1040,8 @@ export class AgentDomService {
     selector?: string;
     choices?: readonly string[];
     isSecret?: boolean;
+    requirePasswordField?: boolean;
+    requireOtpField?: boolean;
     signal?: AbortSignal;
   }): Promise<{ ok: boolean; loaderId: string; origin: string }> {
     const expectedOrigin = normalizeExactOrigin(input.origin);
@@ -1071,9 +1077,11 @@ export class AgentDomService {
         if (!tag) return { ok: false, loaderId: field.topLoaderId, origin: expectedOrigin };
         ok = await priv.choose(field, expectedOrigin, input.choices ?? [input.value], input.signal);
       } else {
-        const tag = await priv.arm(field, expectedOrigin, isSecret, input.signal);
+        const requirePassword = Boolean(input.requirePasswordField);
+        const requireOtp = Boolean(input.requireOtpField);
+        const tag = await priv.arm(field, expectedOrigin, isSecret, input.signal, requirePassword, requireOtp);
         if (!tag) return { ok: false, loaderId: field.topLoaderId, origin: expectedOrigin };
-        ok = await priv.insert(field, expectedOrigin, input.value, input.signal);
+        ok = await priv.insert(field, expectedOrigin, input.value, input.signal, requirePassword, requireOtp);
       }
 
       if (ok && isSecret && input.value) {
@@ -1252,11 +1260,15 @@ export class AgentDomService {
 
     const frames = wc.mainFrame?.framesInSubtree;
     if (Array.isArray(frames) && frames.length > 0) {
+      const topOrigin = normalizeExactOrigin(wc.getURL());
       for (const frame of frames) {
+        const fOrigin = normalizeExactOrigin((frame as { url?: string }).url);
+        if (!topOrigin || !fOrigin || fOrigin !== topOrigin) continue;
         const probed = (await frame.executeJavaScript(probeScript, true).catch(() => null)) as
           | { origin?: string; accounts?: string[]; passwords?: Array<{ val: string; idx: number }> }
           | null;
         if (!probed?.origin) continue;
+        if (normalizeExactOrigin(probed.origin) !== topOrigin) continue;
         for (const acc of probed.accounts ?? []) {
           this.recordHandoffInputField([probed.origin, acc, null]);
         }
@@ -1269,6 +1281,81 @@ export class AgentDomService {
 
     const active = await this.cdp.readActiveInputField().catch(() => null);
     if (active) this.recordHandoffInputField(active);
+  }
+
+  private buildUnsealedMaskScript(restoreKey: string, on: boolean): string {
+    return on
+      ? `(() => {
+          const store = (globalThis[${JSON.stringify(restoreKey)}] = []);
+          const isSensitive = (el) => {
+            if (!el) return false;
+            const tag = el.tagName;
+            const hasValue =
+              tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+                ? Boolean(el.value)
+                : Boolean(el.isContentEditable && (el.textContent || '').trim());
+            if (!hasValue) return false;
+            if (tag === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'password') return true;
+            const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+            if (/(?:password|one-time-code|cc-)/.test(ac)) return true;
+            const meta = [
+              el.getAttribute('name') || '',
+              el.getAttribute('id') || '',
+              el.getAttribute('aria-label') || '',
+              el.getAttribute('placeholder') || '',
+            ].join(' ');
+            const normMeta = meta.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+            return /(?:^|[^a-z0-9])(?:pwd|pw|pass|password|passwd|passcode|secret|token|api_?key|auth_?code|one_?time_?code|otp|totp|mfa|2fa|cvv|cvc|cvn|ssn|iban|card_?number|pin|verification_?code)(?:$|[^a-z0-9])/.test(normMeta);
+          };
+          const closed = Array.isArray(globalThis.__vzClosedRoots) ? globalThis.__vzClosedRoots : [];
+          const roots = [...new Set([document, ...closed])];
+          for (let i = 0; i < roots.length; i += 1) {
+            const root = roots[i];
+            if (!root || typeof root.querySelectorAll !== 'function') continue;
+            const all = root.querySelectorAll('*');
+            for (const node of all) {
+              if (node.shadowRoot && !roots.includes(node.shadowRoot)) roots.push(node.shadowRoot);
+              if (isSensitive(node)) {
+                store.push([
+                  node,
+                  node.hasAttribute('style'),
+                  node.style.getPropertyValue('transition-property'),
+                  node.style.getPropertyPriority('transition-property'),
+                  node.style.getPropertyValue('visibility'),
+                  node.style.getPropertyPriority('visibility'),
+                  node.style.getPropertyValue('color'),
+                  node.style.getPropertyPriority('color'),
+                  node.style.getPropertyValue('opacity'),
+                  node.style.getPropertyPriority('opacity'),
+                ]);
+                node.style.setProperty('transition-property', 'none', 'important');
+                node.style.setProperty('opacity', '0', 'important');
+                node.style.setProperty('visibility', 'hidden', 'important');
+                node.style.setProperty('color', 'transparent', 'important');
+              }
+            }
+          }
+          return store.length;
+        })()`
+      : `(() => {
+          const store = globalThis[${JSON.stringify(restoreKey)}];
+          if (!Array.isArray(store)) return 0;
+          for (const [node, hadStyle, tr, trPrio, vis, visPrio, col, colPrio, op, opPrio] of store.reverse()) {
+            try {
+              if (tr) node.style.setProperty('transition-property', tr, trPrio);
+              else node.style.removeProperty('transition-property');
+              if (vis) node.style.setProperty('visibility', vis, visPrio);
+              else node.style.removeProperty('visibility');
+              if (col) node.style.setProperty('color', col, colPrio);
+              else node.style.removeProperty('color');
+              if (op) node.style.setProperty('opacity', op, opPrio);
+              else node.style.removeProperty('opacity');
+              if (!hadStyle && !node.getAttribute('style')) node.removeAttribute('style');
+            } catch {}
+          }
+          delete globalThis[${JSON.stringify(restoreKey)}];
+          return 1;
+        })()`;
   }
 
   async captureHandoffFrame(
@@ -1295,50 +1382,97 @@ export class AgentDomService {
         return b.width > 0 && b.height > 0 ? ([b.width, b.height] as [number, number]) : null;
       })();
 
-    try {
-      const img = await withTimeout(wc.capturePage(), 2500, "handoffCapture");
-      const rawSize = img.getSize();
-      if (rawSize.width > 0 && rawSize.height > 0) {
-        const resized = rawSize.width > 1200 ? img.resize({ width: 1200 }) : img;
-        const size = resized.getSize();
-        // Always record logical CSS viewport size so HiDPI mouse mapping stays accurate on 125%-200% displays.
-        this.handoffPageSize = cssSize ?? [rawSize.width, rawSize.height];
-        const jpeg = resized.toJPEG(72);
-        const hash = crypto.createHash("sha1").update(jpeg).digest("hex");
-        return {
-          dataUrl: `data:image/jpeg;base64,${jpeg.toString("base64")}`,
-          width: size.width,
-          height: size.height,
-          ...(origin ? { origin } : {}),
-          hash,
-        };
+    const maskForHandoff = this.secrets.size > 0;
+    const restoreKey = `__vzHandoffMask_${crypto.randomUUID().replace(/-/g, "")}`;
+    let appliedUnsealedMask = false;
+    if (maskForHandoff) {
+      try {
+        await this.maskSecrets(true, { allFields: false, snapshot: false, signal });
+      } catch {
+        await this.maskSecrets(false).catch(() => {});
+        return null;
       }
-    } catch {
-      // Fallback to CDP captureScreenshot
     }
+    try {
+      if (!this.cdp.isAttached()) {
+        await this.cdp.ensureAttached(signal).catch(() => {});
+      }
+      if (!this.cdp.isAttached()) {
+        // Fail closed: never stream unmasked handoff pixels when CDP masking cannot attach.
+        return null;
+      }
+      const unsealedOutcome = await this.cdp.evalInOverlayWorldAllFrames(
+        this.buildUnsealedMaskScript(restoreKey, true),
+        { includeClosedRoots: true, signal },
+      );
+      if (!unsealedOutcome.ok) {
+        return null;
+      }
+      appliedUnsealedMask = true;
+      // Allow compositor frame commit so pre-mask secret pixels (including OOPIFs & closed shadow roots) are not captured.
+      if (unsealedOutcome.totalMasked > 0 || maskForHandoff) {
+        await this.cdp
+          .evalInOverlayWorldResult(
+            `new Promise((resolve) => { let done = false; const fin = () => { if (!done) { done = true; resolve(true); } }; setTimeout(fin, 80); if (typeof requestAnimationFrame === 'function') { requestAnimationFrame(() => requestAnimationFrame(fin)); } else { fin(); } })`,
+          )
+          .catch(() => {});
+      }
+      try {
+        const img = await withTimeout(wc.capturePage(), 2500, "handoffCapture");
+        const rawSize = img.getSize();
+        if (rawSize.width > 0 && rawSize.height > 0) {
+          const resized = rawSize.width > 1200 ? img.resize({ width: 1200 }) : img;
+          const size = resized.getSize();
+          // Always record logical CSS viewport size so HiDPI mouse mapping stays accurate on 125%-200% displays.
+          this.handoffPageSize = cssSize ?? [rawSize.width, rawSize.height];
+          const jpeg = resized.toJPEG(72);
+          const hash = crypto.createHash("sha1").update(jpeg).digest("hex");
+          return {
+            dataUrl: `data:image/jpeg;base64,${jpeg.toString("base64")}`,
+            width: size.width,
+            height: size.height,
+            ...(origin ? { origin } : {}),
+            hash,
+          };
+        }
+      } catch {
+        // Fallback to CDP captureScreenshot
+      }
 
-    await this.cdp.ensureAttached(signal);
-    const shot = await this.cdp
-      .send<{ data?: string }>(
-        "Page.captureScreenshot",
-        { format: "jpeg", quality: 72 },
-        undefined,
-        3_500,
-        signal,
-      )
-      .catch(() => null);
-    if (!shot?.data) return null;
-    const size = cssSize ?? (await this.cdp.getViewportSize(signal));
-    if (size) this.handoffPageSize = size;
-    const bounds = this.host.getViewportBounds();
-    const hash = crypto.createHash("sha1").update(shot.data).digest("hex");
-    return {
-      dataUrl: `data:image/jpeg;base64,${shot.data}`,
-      width: size?.[0] || bounds.width || 1280,
-      height: size?.[1] || bounds.height || 800,
-      ...(origin ? { origin } : {}),
-      hash,
-    };
+      await this.cdp.ensureAttached(signal);
+      const shot = await this.cdp
+        .send<{ data?: string }>(
+          "Page.captureScreenshot",
+          { format: "jpeg", quality: 72 },
+          undefined,
+          3_500,
+          signal,
+        )
+        .catch(() => null);
+      if (!shot?.data) return null;
+      const size = cssSize ?? (await this.cdp.getViewportSize(signal));
+      if (size) this.handoffPageSize = size;
+      const bounds = this.host.getViewportBounds();
+      const hash = crypto.createHash("sha1").update(shot.data).digest("hex");
+      return {
+        dataUrl: `data:image/jpeg;base64,${shot.data}`,
+        width: size?.[0] || bounds.width || 1280,
+        height: size?.[1] || bounds.height || 800,
+        ...(origin ? { origin } : {}),
+        hash,
+      };
+    } finally {
+      if (appliedUnsealedMask && this.cdp.isAttached()) {
+        await this.cdp
+          .evalInOverlayWorldAllFrames(this.buildUnsealedMaskScript(restoreKey, false), {
+            includeClosedRoots: true,
+          })
+          .catch(() => {});
+      }
+      if (maskForHandoff) {
+        await this.maskSecrets(false).catch(() => {});
+      }
+    }
   }
 
   getRef(refOrVersioned: string): SemanticRefEntry | undefined {
@@ -1769,11 +1903,46 @@ export class AgentDomService {
     const wc = this.host.webContents;
     if (wc.isDestroyed()) return null;
 
-    const maskForSealed = Boolean(this.sealedDocumentState && this.secrets.size > 0);
+    const hasKnownSecrets = this.secrets.size > 0;
+    const maskForSealed = Boolean(hasKnownSecrets);
+    const restoreKey = `__vzUnsealedMask_${crypto.randomUUID().replace(/-/g, "")}`;
+    let appliedUnsealedMask = false;
+    const unsealedMaskScript = (on: boolean): string => this.buildUnsealedMaskScript(restoreKey, on);
     if (maskForSealed) {
-      await this.maskSecrets(true, { allFields: false, snapshot: false, signal }).catch(() => {});
+      try {
+        await this.maskSecrets(true, { allFields: false, snapshot: false, signal });
+      } catch {
+        // Undo any partial masking applied before failure, then fail closed.
+        await this.maskSecrets(false).catch(() => {});
+        return null;
+      }
     }
     try {
+      const maskExpr = unsealedMaskScript(true);
+      if (!this.cdp.isAttached()) {
+        await this.cdp.ensureAttached(signal).catch(() => {});
+      }
+      if (!this.cdp.isAttached()) {
+        // Fail closed: never capture unmasked pixels when CDP masking cannot attach.
+        return null;
+      }
+      // Isolated overlay world across main frame, subframes, OOPIFs, and closed shadow roots.
+      const maskOutcome = await this.cdp.evalInOverlayWorldAllFrames(maskExpr, {
+        includeClosedRoots: true,
+        signal,
+      });
+      if (!maskOutcome.ok) {
+        return null;
+      }
+      appliedUnsealedMask = true;
+      // Wait up to ~80ms / 2 animation frames (with awaitPromise: true) so masked pixels commit before capturePage().
+      if (maskOutcome.totalMasked > 0 || maskForSealed) {
+        await this.cdp
+          .evalInOverlayWorldResult(
+            `new Promise((resolve) => { let done = false; const fin = () => { if (!done) { done = true; resolve(true); } }; setTimeout(fin, 80); if (typeof requestAnimationFrame === 'function') { requestAnimationFrame(() => requestAnimationFrame(fin)); } else { fin(); } })`,
+          )
+          .catch(() => {});
+      }
 
     const cssSize = await this.getCssViewportSize(signal);
     const vpW = cssSize && cssSize.width > 0 ? cssSize.width : 1280;
@@ -2047,6 +2216,11 @@ export class AgentDomService {
       await cleanupSomOverlay();
     }
     } finally {
+      if (appliedUnsealedMask && this.cdp.isAttached()) {
+        await this.cdp
+          .evalInOverlayWorldAllFrames(unsealedMaskScript(false), { includeClosedRoots: true })
+          .catch(() => {});
+      }
       if (maskForSealed) {
         await this.maskSecrets(false).catch(() => {});
       }
@@ -2088,8 +2262,11 @@ export class AgentDomService {
             signal,
           );
           masked = true;
-        } catch {
-          // CDP debugger unavailable (e.g., restricted context or pure JS fallback host)
+        } catch (maskErr) {
+          if (this.secrets.size > 0) {
+            throw new Error("Refusing to read page while known secrets cannot be masked in an isolated world.");
+          }
+          void maskErr;
         }
 
         let entries: SemanticRefEntry[] = [];
@@ -2243,7 +2420,7 @@ export class AgentDomService {
           for (const el of domSnippet.elements) {
             if (entries.length >= 520 && el.role !== "scroll_region") {
               elementsCapped = true;
-              break;
+              continue;
             }
             if (entries.length >= 560) {
               elementsCapped = true;
@@ -2302,7 +2479,10 @@ export class AgentDomService {
             if (name) attrs.push(JSON.stringify(name));
             if (val !== undefined) attrs.push(`value=${JSON.stringify(val)}`);
             if (el.selectOptions && el.selectOptions.length > 0) {
-              attrs.push(`[${el.selectOptions.join(" | ")}]`);
+              const safeOpts = el.isSensitive
+                ? el.selectOptions.map(() => "[REDACTED]")
+                : el.selectOptions.map((opt) => redactBrowserText(opt, this.secrets));
+              attrs.push(`[${safeOpts.join(" | ")}]`);
             }
             if (el.checked) attrs.push("checked");
             if (el.disabled) attrs.push("disabled");
@@ -2311,7 +2491,18 @@ export class AgentDomService {
             summaryLines.push(`[${attrs.join(" ")}]`);
           }
           if (domSnippet.focused && !focusedElement) {
-            focusedElement = domSnippet.focused;
+            const rawFocused = domSnippet.focused;
+            const isSens = Boolean(rawFocused.sensitive);
+            const safeFocused: Record<string, unknown> = { ...rawFocused };
+            for (const key of ["label", "name", "title", "placeholder", "value"] as const) {
+              if (typeof safeFocused[key] === "string") {
+                safeFocused[key] =
+                  isSens && key === "value"
+                    ? "[REDACTED]"
+                    : redactBrowserText(safeFocused[key] as string, this.secrets);
+              }
+            }
+            focusedElement = safeFocused;
           }
         }
 
@@ -3652,8 +3843,8 @@ export class AgentDomService {
           });
         }
         return res.ok
-          ? { success: true, message: `Selected ${JSON.stringify(res.selected)} on ${entry.ref}` }
-          : { success: false, message: res.error || "Select failed" };
+          ? { success: true, message: `Selected ${JSON.stringify(redactBrowserText(String(res.selected ?? ""), this.secrets))} on ${entry.ref}` }
+          : { success: false, message: redactBrowserText(res.error || "Select failed", this.secrets) };
       }
 
       if (entry.fallbackKey) {
@@ -3687,8 +3878,8 @@ export class AgentDomService {
           await this.animateCursorTo(res.x, res.y, "Select", signal);
         }
         return res.ok
-          ? { success: true, message: `Selected "${res.selected}" on ${entry.ref}` }
-          : { success: false, message: res.error || "Select failed" };
+          ? { success: true, message: `Selected "${redactBrowserText(String(res.selected ?? ""), this.secrets)}" on ${entry.ref}` }
+          : { success: false, message: redactBrowserText(res.error || "Select failed", this.secrets) };
       }
 
       throw new BrowserTargetChangedError(`Select target ${elementId} is unavailable.`);
@@ -4318,17 +4509,37 @@ export class AgentDomService {
         }
       }
 
-      if (action === "copy" || action === "cut") {
+      const wc = this.host.webContents;
+      const isElementSensitiveScript = `(() => {
+        const ae = document.activeElement;
+        if (!ae) return false;
+        const type = String(ae.type || '').toLowerCase();
+        if (type === 'password') return true;
+        const ac = String(ae.getAttribute?.('autocomplete') || '').toLowerCase();
+        if (/(?:password|one-time-code|cc-)/.test(ac)) return true;
+        const meta = [
+          ae.getAttribute?.('name') || '',
+          ae.getAttribute?.('id') || '',
+          ae.getAttribute?.('aria-label') || '',
+          ae.getAttribute?.('placeholder') || '',
+        ].join(' ').replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+        return /(?:^|[^a-z0-9])(?:pwd|pw|pass|password|passwd|passcode|secret|token|api_?key|auth_?code|one_?time_?code|otp|totp|mfa|2fa|cvv|cvc|cvn|ssn|iban|card_?number|pin|verification_?code)(?:$|[^a-z0-9])/.test(meta);
+      })()`;
+
+      if (action === "copy" || action === "cut" || action === "select_range") {
+        if (!isSensitive) {
+          const domSensitive = await wc.executeJavaScript(isElementSensitiveScript, true).catch(() => false);
+          if (domSensitive) isSensitive = true;
+        }
         if (!isSensitive) {
           const probe = await this.probeTypingTarget({ signal: opts.signal }).catch(() => ({ isPassword: false, isCodeEditor: false }));
           if (probe.isPassword) isSensitive = true;
         }
-        if (isSensitive) {
+        if (isSensitive && (action === "copy" || action === "cut")) {
           return { success: false, message: "Cannot copy or cut from a password/sensitive input." };
         }
       }
 
-      const wc = this.host.webContents;
       const mod = process.platform === "darwin" ? 4 : 2;
 
       if (action === "select_all") {
@@ -4475,7 +4686,8 @@ export class AgentDomService {
 
       // paste or replace_selection
       let pasteText = opts.text;
-      if (pasteText === undefined) {
+      const fromClipboard = pasteText === undefined;
+      if (fromClipboard) {
         try {
           const { clipboard } = await import("electron");
           pasteText = await Promise.resolve(clipboard.readText());
@@ -4485,6 +4697,16 @@ export class AgentDomService {
       }
       if (!pasteText) {
         return { success: false, message: "No text supplied or available on clipboard to paste." };
+      }
+      if (fromClipboard) {
+        // Block agent-initiated pasting of live vault secrets, Luhn cards, or API token shapes from clipboard.
+        const redactedCheck = redactBrowserText(pasteText, this.secrets);
+        if (redactedCheck !== pasteText) {
+          return {
+            success: false,
+            message: "Blocked pasting sensitive credential, token, or card value from clipboard.",
+          };
+        }
       }
       if (this.cdp.isAttached()) {
         await this.cdp.send("Input.insertText", { text: pasteText }, undefined, 4_000, opts.signal);
@@ -4588,6 +4810,68 @@ export class AgentDomService {
         identity: { backendNodeId: found.backendNodeId, x: Math.round(query.x), y: Math.round(query.y) },
         ...(submits ? { submits: { method: submits.method, to: redactBrowserUrl(submits.to, this.secrets) } } : {}),
       };
+    }
+
+    if (query.focused) {
+      try {
+        const wc = this.host.webContents;
+        const focusedInfo = (await wc.executeJavaScript(
+          `(() => {
+            const el = document.activeElement;
+            if (!el || el === document.body || el === document.documentElement) return null;
+            const role = el.getAttribute("role") || el.tagName.toLowerCase();
+            const label = (el.getAttribute("aria-label") || el.textContent || el.getAttribute("name") || el.getAttribute("placeholder") || el.value || "").toString().replace(/\\s+/g, " ").trim().slice(0, 160);
+            const form = el.closest && el.closest("form");
+            const method = form ? String(form.getAttribute("method") || "GET").toUpperCase() : "";
+            const rawAction = form ? String(form.getAttribute("action") || location.href) : "";
+            let action = "";
+            if (rawAction) {
+              try { action = new URL(rawAction, location.href).href; } catch { action = rawAction; }
+            }
+            const tag = el.tagName.toLowerCase();
+            const type = (el.getAttribute("type") || "").toLowerCase();
+            const autocomplete = (el.getAttribute("autocomplete") || "").toLowerCase();
+            const isSensitive = type === "password" || /cc-|one-time-code|current-password|new-password/i.test(autocomplete);
+            return { tag, role, label: isSensitive ? "[sensitive]" : label, id: el.id || "", name: el.getAttribute("name") || "", submits: form && action ? { method, to: action } : null, isSensitive };
+          })()`,
+          false,
+        )) as {
+          tag: string;
+          role: string;
+          label: string;
+          id: string;
+          name: string;
+          submits: { method: string; to: string } | null;
+          isSensitive: boolean;
+        } | null;
+        if (focusedInfo) {
+          return {
+            controls: [
+              {
+                role: focusedInfo.role,
+                name: redactBrowserText(focusedInfo.label, this.secrets).slice(0, 300),
+              },
+            ],
+            identity: {
+              kind: "focused",
+              tag: focusedInfo.tag,
+              ...(focusedInfo.id ? { id: focusedInfo.id } : {}),
+              ...(focusedInfo.name ? { name: focusedInfo.name } : {}),
+            },
+            ...(focusedInfo.submits
+              ? {
+                  submits: {
+                    method: focusedInfo.submits.method,
+                    to: redactBrowserUrl(focusedInfo.submits.to, this.secrets),
+                  },
+                }
+              : {}),
+            ...(focusedInfo.isSensitive ? { isSensitive: true } : {}),
+          };
+        }
+      } catch {
+        // Fall through to generic page identity
+      }
     }
 
     return { controls: [], identity: { kind: "page" } };
@@ -4854,10 +5138,23 @@ export class AgentDomService {
         throw new Error(redactBrowserText(msg, this.secrets));
       }
 
-      const serialized = JSON.stringify(res?.result?.value ?? null) ?? "null";
+      let serialized = "null";
+      try {
+        serialized = JSON.stringify(res?.result?.value ?? null) ?? "null";
+      } catch {
+        serialized = String(res?.result?.value ?? "null");
+      }
       const safe = redactBrowserText(serialized, this.secrets);
+      let safeValue: unknown = undefined;
+      if (res?.result?.value !== undefined) {
+        try {
+          safeValue = JSON.parse(safe);
+        } catch {
+          safeValue = safe;
+        }
+      }
       return {
-        value: res?.result?.value,
+        value: safeValue,
         text: `Script result (JSON):\n${safe}`,
       };
     });

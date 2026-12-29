@@ -1,4 +1,46 @@
 import crypto from "node:crypto";
+import { readResponseTextBounded } from "../mcp/safeRemoteFetch";
+import { redactSecretText } from "../security/redaction";
+
+const MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
+const DRIVE_ID_RE = /^[A-Za-z0-9_-]{1,256}$/;
+const ALLOWED_DRIVE_HOSTS = new Set(["docs.google.com", "drive.google.com"]);
+
+function escapeHtml(text: string): string {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function validateSafeDriveLaunchUrl(rawUrl: string | undefined, target: GoogleWorkspaceTarget, fileId: string | undefined): string {
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (
+        parsed.protocol === "https:" &&
+        !parsed.username &&
+        !parsed.password &&
+        ALLOWED_DRIVE_HOSTS.has(parsed.hostname.toLowerCase())
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      // Fall back to canonical Docs/Drive URL below
+    }
+  }
+  if (!fileId || !DRIVE_ID_RE.test(fileId)) {
+    return GOOGLE_NEW_URLS[target];
+  }
+  const safeId = encodeURIComponent(fileId);
+  return target === "sheets"
+    ? `https://docs.google.com/spreadsheets/d/${safeId}/edit`
+    : target === "slides"
+      ? `https://docs.google.com/presentation/d/${safeId}/edit`
+      : `https://docs.google.com/document/d/${safeId}/edit`;
+}
 
 export type GoogleWorkspaceTarget = "sheets" | "docs" | "slides";
 
@@ -30,6 +72,10 @@ export function buildMultipartDrivePayload(opts: {
   sourceMimeType: string;
   bytes: Buffer;
 }): { boundary: string; body: Buffer; contentType: string } {
+  const safeMime = String(opts.sourceMimeType || "").trim();
+  if (!MIME_TYPE_RE.test(safeMime) || /[\r\n]/.test(safeMime)) {
+    throw new Error("Invalid source MIME type for Google Drive upload.");
+  }
   const boundary = `vizzard_${crypto.randomUUID().replace(/-/g, "")}`;
   const metadataJson = JSON.stringify({
     name: opts.name,
@@ -38,7 +84,7 @@ export function buildMultipartDrivePayload(opts: {
 
   const headPart = Buffer.from(
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataJson}\r\n` +
-      `--${boundary}\r\nContent-Type: ${opts.sourceMimeType}\r\n\r\n`,
+      `--${boundary}\r\nContent-Type: ${safeMime}\r\n\r\n`,
     "utf8",
   );
   const tailPart = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
@@ -57,6 +103,10 @@ export async function uploadToGoogleDriveWorkspace(opts: {
   bytes: Buffer;
   fetchFn?: typeof fetch;
 }): Promise<DriveUploadResult> {
+  const token = String(opts.oauthToken || "").trim();
+  if (!token || /[\r\n]/.test(token)) {
+    throw new Error("Invalid OAuth token for Google Drive upload.");
+  }
   const fetcher = opts.fetchFn ?? fetch;
   const multipart = buildMultipartDrivePayload({
     name: opts.name,
@@ -65,40 +115,52 @@ export async function uploadToGoogleDriveWorkspace(opts: {
     bytes: opts.bytes,
   });
 
-  const res = await fetcher(
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink",
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${opts.oauthToken.trim()}`,
-        "Content-Type": multipart.contentType,
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  timer.unref?.();
+  let res: Response;
+  try {
+    res = await fetcher(
+      "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink",
+      {
+        method: "POST",
+        redirect: "error",
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": multipart.contentType,
+        },
+        body: new Uint8Array(multipart.body),
       },
-      body: new Uint8Array(multipart.body),
-    },
-  );
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
+    const errText = await readResponseTextBounded(res, 16_384).catch(() => "");
+    const safeErr = redactSecretText(errText.slice(0, 220), [], { includeAssignments: true });
     throw new Error(
-      `Google Drive sync failed (${res.status}): ${errText.slice(0, 220) || res.statusText}`,
+      `Google Drive sync failed (${res.status}): ${safeErr || res.statusText}`,
     );
   }
 
-  const parsed = (await res.json()) as { id?: string; webViewLink?: string; name?: string };
-  const launchUrl =
-    parsed.webViewLink ||
-    (opts.target === "sheets"
-      ? `https://docs.google.com/spreadsheets/d/${parsed.id}/edit`
-      : opts.target === "slides"
-        ? `https://docs.google.com/presentation/d/${parsed.id}/edit`
-        : `https://docs.google.com/document/d/${parsed.id}/edit`);
+  const rawJson = await readResponseTextBounded(res, 256 * 1024);
+  const parsedRaw = JSON.parse(rawJson) as unknown;
+  const parsed =
+    parsedRaw && typeof parsedRaw === "object" && !Array.isArray(parsedRaw)
+      ? (parsedRaw as { id?: string; webViewLink?: string; name?: string })
+      : {};
+  const safeFileId = parsed.id && DRIVE_ID_RE.test(parsed.id) ? parsed.id : undefined;
+  const safeName = String(parsed.name || opts.name).replace(/[\r\n\0]/g, " ").slice(0, 200);
+  const launchUrl = validateSafeDriveLaunchUrl(parsed.webViewLink, opts.target, safeFileId);
 
   return {
     mode: "drive_api",
     target: opts.target,
-    fileId: parsed.id,
+    fileId: safeFileId,
     launchUrl,
-    message: `Synced "${parsed.name || opts.name}" directly to Google ${opts.target.charAt(0).toUpperCase() + opts.target.slice(1)}.`,
+    message: `Synced "${safeName}" directly to Google ${opts.target.charAt(0).toUpperCase() + opts.target.slice(1)}.`,
   };
 }
 
@@ -115,7 +177,14 @@ export function buildClipboardHandoffForGoogle(opts: {
   if (opts.target === "sheets") {
     const first = opts.sheets?.[0];
     const tsv = (first?.rows ?? [])
-      .map((row) => row.map((cell) => String(cell ?? "").replace(/\t|\r?\n/g, " ")).join("\t"))
+      .map((row) =>
+        row
+          .map((cell) => {
+            const cleaned = String(cell ?? "").replace(/\t|\r?\n/g, " ");
+            return /^[=+\-@\t\r]/.test(cleaned) ? `'${cleaned}` : cleaned;
+          })
+          .join("\t"),
+      )
       .join("\n");
     return {
       mode: "clipboard_handoff",
@@ -151,14 +220,14 @@ export function buildClipboardHandoffForGoogle(opts: {
         const rowsHtml = b.rows
           .map(
             (r, idx) =>
-              `<tr>${r.map((c) => (idx === 0 ? `<th>${c}</th>` : `<td>${c}</td>`)).join("")}</tr>`,
+              `<tr>${r.map((c) => (idx === 0 ? `<th>${escapeHtml(c)}</th>` : `<td>${escapeHtml(c)}</td>`)).join("")}</tr>`,
           )
           .join("");
         htmlParts.push(`<table border="1" cellpadding="6">${rowsHtml}</table>`);
         textParts.push(b.rows.map((r) => r.join("\t")).join("\n"));
       } else if (b.text) {
         const tag = b.kind === "h1" || b.kind === "h2" || b.kind === "h3" ? b.kind : b.kind === "li" ? "li" : "p";
-        htmlParts.push(`<${tag}>${b.text}</${tag}>`);
+        htmlParts.push(`<${tag}>${escapeHtml(b.text)}</${tag}>`);
         textParts.push(b.kind === "li" ? `• ${b.text}` : b.text);
       }
     }
@@ -168,7 +237,7 @@ export function buildClipboardHandoffForGoogle(opts: {
     htmlParts.push(
       raw
         .split(/\r?\n\r?\n/)
-        .map((blk) => `<p>${blk.replace(/\n/g, "<br/>")}</p>`)
+        .map((blk) => `<p>${escapeHtml(blk).replace(/\n/g, "<br/>")}</p>`)
         .join(""),
     );
   }

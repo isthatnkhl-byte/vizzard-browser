@@ -207,15 +207,8 @@ const OMNIBOX_SUGGEST_HTML = `<!doctype html>
 
     function resolveFaviconSrc(item) {
       if (item.kind === "query" || item.kind === "search") return "";
-      if (item.faviconUrl && (item.faviconUrl.indexOf("data:") === 0 || item.faviconUrl.indexOf("http://") === 0 || item.faviconUrl.indexOf("https://") === 0)) {
+      if (item.faviconUrl && item.faviconUrl.indexOf("data:image/") === 0) {
         return item.faviconUrl;
-      }
-      if (item.targetUrl && (item.targetUrl.indexOf("http://") === 0 || item.targetUrl.indexOf("https://") === 0)) {
-        try {
-          return new URL(item.targetUrl).origin + "/favicon.ico";
-        } catch (e) {
-          return "";
-        }
       }
       return "";
     }

@@ -549,6 +549,15 @@ describe("Phase 12: Automated Challenge Detection, Frame-Acked Handoff Canvas & 
         if (method === "Page.getLayoutMetrics") {
           return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 800 } };
         }
+        if (method === "Page.getFrameTree") {
+          return { frameTree: { frame: { id: "main", loaderId: "l1" }, childFrames: [] } };
+        }
+        if (method === "Page.createIsolatedWorld") {
+          return { executionContextId: 1 };
+        }
+        if (method === "Runtime.evaluate") {
+          return { result: { value: 0 } };
+        }
         return {};
       }),
     };
@@ -760,8 +769,9 @@ describe("Phase 12: Automated Challenge Detection, Frame-Acked Handoff Canvas & 
       mainFrame: {
         framesInSubtree: [
           {
+            url: "https://native-tab.example/login",
             executeJavaScript: async (script: string) => {
-              if (script.includes("input.value === ''")) {
+              if (script.includes("el.value === ''")) {
                 scrubbed = true;
                 return true;
               }

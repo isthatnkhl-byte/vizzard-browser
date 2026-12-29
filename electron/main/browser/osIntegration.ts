@@ -36,11 +36,13 @@ const SUPPORTED_LOCAL_EXTS = new Set<string>([
  */
 export async function registerWindowsBrowserCapabilities(exePath: string): Promise<boolean> {
   if (process.platform !== "win32" || !exePath) return false;
-  const escapedExe = exePath.replace(/'/g, "''");
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const psExe = path.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const extArrayLiteral = WINDOWS_BROWSER_ASSOC_EXTENSIONS.map((e) => `'${e}'`).join(",");
   const script = `
 $ErrorActionPreference = 'SilentlyContinue'
-$exe = '${escapedExe}'
+$exe = $env:VIZZARD_ASSOC_EXE
+if (-not $exe) { exit 1 }
 $progId = 'VizzardHTML'
 $openCmd = '"' + $exe + '" "%1"'
 $iconVal = '"' + $exe + '",0'
@@ -93,9 +95,13 @@ Set-ItemProperty -Path 'HKCU:\\Software\\RegisteredApplications' -Name 'Vizzard'
 `;
   return new Promise((resolve) => {
     execFile(
-      "powershell.exe",
+      psExe,
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-      { timeout: 10_000, windowsHide: true },
+      {
+        timeout: 10_000,
+        windowsHide: true,
+        env: { ...process.env, VIZZARD_ASSOC_EXE: exePath },
+      },
       (err) => resolve(!err),
     );
   });
@@ -111,8 +117,12 @@ export function extractDeepLinkTargetFromArgv(argv: string[]): string | null {
   for (let i = 1; i < argv.length; i += 1) {
     const raw = (argv[i] || "").trim().replace(/^"(.*)"$/, "$1");
     if (!raw || raw.startsWith("-") || raw.startsWith("--")) continue;
-    // Skip electron main script entrypoint passed in dev mode
-    if (/electron/i.test(path.basename(raw)) || /[\\/]dist-electron[\\/]/i.test(raw) || raw === ".") {
+    // Skip electron main script entrypoint passed in dev mode (do not drop user PDFs like electron-guide.pdf)
+    if (
+      /^electron(?:\.exe)?$/i.test(path.basename(raw)) ||
+      /[\\/]dist-electron[\\/]/i.test(raw) ||
+      raw === "."
+    ) {
       continue;
     }
     if (/^(https?:\/\/|file:\/\/)/i.test(raw)) {

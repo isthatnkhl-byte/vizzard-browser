@@ -1,8 +1,10 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
 import type { ChatAttachmentKind, ChatAttachmentSummary } from "../../../shared/types";
+import { redactSecretText } from "../security/redaction";
 
 const MAX_ATTACHMENT_COUNT = 12;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -52,11 +54,47 @@ const TEXT_EXTENSIONS = new Set([
   ".sql",
   ".sh",
   ".ps1",
-  ".env",
   ".log",
   ".ini",
   ".cfg",
 ]);
+
+const SENSITIVE_FILE_NAME_RE =
+  /^(?:\.env(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?|daemon-auth\.token|vizzard\.db(?:-(?:wal|shm))?|vizzard-store\.json(?:\..+)?|vizzard-vault\.json(?:\..+)?|vizzard-vpn-profiles\.json|cookies|login data|web data|credentials(?:\..+)?|authorized_keys|known_hosts|\.npmrc|\.pypirc|\.netrc|\.git-credentials)$/i;
+
+const SENSITIVE_EXT_RE = /\.(?:pem|key|p12|pfx|kdbx|jks|keystore|ovpn|conf)$/i;
+
+const SENSITIVE_DIR_SEGMENTS = new Set([".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure"]);
+
+export function isSensitiveAttachmentPath(filePath: string): boolean {
+  const resolved = path.resolve(filePath);
+  const base = path.basename(resolved);
+  if (SENSITIVE_FILE_NAME_RE.test(base) || SENSITIVE_EXT_RE.test(base)) {
+    return true;
+  }
+  const parts = resolved.split(/[\\/]+/).map((s) => s.toLowerCase());
+  if (parts.some((seg) => SENSITIVE_DIR_SEGMENTS.has(seg))) {
+    return true;
+  }
+  const home = os.homedir().toLowerCase();
+  const lower = resolved.toLowerCase();
+  if (home && lower.startsWith(home) && /[\\/]\.(?:env|aws|ssh|gnupg)(?:[\\/]|$)/i.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+function escapeAttachmentMarkup(text: string): string {
+  return text
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, "")
+    .replace(/<(\/?)\s*(attachment|attached_resources)\b/gi, "<$1_$2");
+}
+
+function redactPreviewText(text: string): string {
+  return escapeAttachmentMarkup(
+    redactSecretText(text, [], { includeAssignments: true, includeQueryParams: true }),
+  );
+}
 
 function looksUtf8Text(buf: Buffer): boolean {
   const sample = buf.subarray(0, Math.min(buf.length, 4096));
@@ -140,9 +178,9 @@ export function inspectZipBuffer(buf: Buffer): {
       .subarray(cursor + 46, Math.min(buf.length, cursor + 46 + nameLen))
       .toString("utf8")
       .replace(/\\/g, "/");
-    // Zip-slip hardening: reject directory traversal segments
+    // Zip-slip hardening: reject directory traversal segments and sensitive filenames
     const normalized = path.posix.normalize(rawName).replace(/^\/+/, "");
-    if (!normalized.startsWith("..") && normalized !== ".") {
+    if (!normalized.startsWith("..") && normalized !== "." && !isSensitiveAttachmentPath(normalized)) {
       entries.push({
         name: normalized,
         compressionMethod,
@@ -178,14 +216,20 @@ export function inspectZipBuffer(buf: Buffer): {
       const slice = buf.subarray(dataStart, dataEnd);
       let fileBuf: Buffer | null = null;
       if (entry.compressionMethod === 0) {
+        if (slice.length > 131_072 || totalDecompressed + slice.length > MAX_ZIP_TOTAL_DECOMPRESSED_BYTES) {
+          continue;
+        }
         fileBuf = slice;
       } else if (entry.compressionMethod === 8) {
-        fileBuf = zlib.inflateRawSync(slice, { maxOutputLength: 131_072 });
+        const remaining = Math.min(131_072, MAX_ZIP_TOTAL_DECOMPRESSED_BYTES - totalDecompressed);
+        if (remaining <= 0) break;
+        fileBuf = zlib.inflateRawSync(slice, { maxOutputLength: remaining });
       }
       if (!fileBuf) continue;
       totalDecompressed += fileBuf.length;
+      if (totalDecompressed > MAX_ZIP_TOTAL_DECOMPRESSED_BYTES) break;
       if (!looksUtf8Text(fileBuf)) continue;
-      const snippet = readBoundedText(fileBuf, 3_200);
+      const snippet = redactPreviewText(readBoundedText(fileBuf, 3_200));
       const block = `--- ${entry.name} (${formatByteSize(fileBuf.length)}) ---\n${snippet}`;
       totalChars += block.length;
       previews.push(block);
@@ -229,6 +273,9 @@ function walkFolderSummary(dirPath: string): {
       }
       const fullPath = path.join(currentDir, item.name);
       const relPath = relBase ? `${relBase}/${item.name}` : item.name;
+      if (item.isSymbolicLink() || isSensitiveAttachmentPath(fullPath)) {
+        continue;
+      }
       if (item.isDirectory()) {
         treeLines.push(`${relPath}/`);
         visit(fullPath, relPath, depth + 1);
@@ -236,10 +283,12 @@ function walkFolderSummary(dirPath: string): {
         fileCount += 1;
         let statSize = 0;
         try {
-          statSize = fs.statSync(fullPath).size;
+          const st = fs.lstatSync(fullPath);
+          if (st.isSymbolicLink() || !st.isFile()) continue;
+          statSize = st.size;
           totalBytes += statSize;
         } catch {
-          // Ignore unreadable stat
+          continue;
         }
         treeLines.push(`${relPath} (${formatByteSize(statSize)})`);
         const ext = path.extname(item.name).toLowerCase();
@@ -252,7 +301,7 @@ function walkFolderSummary(dirPath: string): {
           try {
             const raw = fs.readFileSync(fullPath);
             if (looksUtf8Text(raw)) {
-              const snippet = readBoundedText(raw, 2_800);
+              const snippet = redactPreviewText(readBoundedText(raw, 2_800));
               const block = `--- ${relPath} ---\n${snippet}`;
               previewChars += block.length;
               previews.push(block);
@@ -273,14 +322,31 @@ export function ingestAttachmentPaths(paths: string[]): ChatAttachmentSummary[] 
   const results: ChatAttachmentSummary[] = [];
   for (const rawPath of paths.slice(0, MAX_ATTACHMENT_COUNT)) {
     const resolved = path.resolve(String(rawPath || "").trim());
-    if (!resolved || !fs.existsSync(resolved)) continue;
+    if (!resolved || isSensitiveAttachmentPath(resolved)) continue;
 
     let stat: fs.Stats;
+    let canonical = resolved;
     try {
-      stat = fs.statSync(resolved);
+      stat = fs.lstatSync(resolved);
+      if (stat.isSymbolicLink()) continue;
+      let parentDir = path.dirname(resolved);
+      let hasParentSymlink = false;
+      while (true) {
+        const pst = fs.lstatSync(parentDir);
+        if (pst.isSymbolicLink()) {
+          hasParentSymlink = true;
+          break;
+        }
+        const nextParent = path.dirname(parentDir);
+        if (nextParent === parentDir) break;
+        parentDir = nextParent;
+      }
+      if (hasParentSymlink) continue;
+      canonical = fs.realpathSync(resolved);
     } catch {
       continue;
     }
+    if (isSensitiveAttachmentPath(canonical)) continue;
 
     const baseName = path.basename(resolved) || resolved;
     const id = crypto.randomUUID();
@@ -301,7 +367,7 @@ export function ingestAttachmentPaths(paths: string[]): ChatAttachmentSummary[] 
         sizeBytes: folder.totalBytes,
         fileCount: folder.fileCount,
         summary: `${folder.fileCount} files`,
-        textContext: parts.join("\n\n").slice(0, MAX_TEXT_CHARS_PER_ATTACHMENT),
+        textContext: redactPreviewText(parts.join("\n\n").slice(0, MAX_TEXT_CHARS_PER_ATTACHMENT)),
       });
       continue;
     }
@@ -338,6 +404,7 @@ export function ingestAttachmentPaths(paths: string[]): ChatAttachmentSummary[] 
     }
 
     if (ext === ".zip") {
+      if (stat.size > 64 * 1024 * 1024) continue;
       try {
         const raw = fs.readFileSync(resolved);
         const zip = inspectZipBuffer(raw);
@@ -355,7 +422,7 @@ export function ingestAttachmentPaths(paths: string[]): ChatAttachmentSummary[] 
           mimeType: "application/zip",
           fileCount: zip.totalEntries,
           summary: `${zip.totalEntries} items`,
-          textContext: parts.join("\n\n").slice(0, MAX_TEXT_CHARS_PER_ATTACHMENT),
+          textContext: redactPreviewText(parts.join("\n\n").slice(0, MAX_TEXT_CHARS_PER_ATTACHMENT)),
         });
       } catch (err) {
         results.push({
@@ -378,7 +445,9 @@ export function ingestAttachmentPaths(paths: string[]): ChatAttachmentSummary[] 
       try {
         const raw = fs.readFileSync(resolved);
         if (TEXT_EXTENSIONS.has(ext) || looksUtf8Text(raw)) {
-          textContext = `File: ${resolved} (${formatByteSize(stat.size)})\n${readBoundedText(raw)}`;
+          textContext = redactPreviewText(
+            `File: ${baseName} (${formatByteSize(stat.size)})\n${readBoundedText(raw)}`,
+          );
         }
       } catch {
         // Ignore unreadable text extraction
@@ -402,15 +471,15 @@ export function ingestAttachmentPaths(paths: string[]): ChatAttachmentSummary[] 
 export function formatAttachmentsForModel(attachments?: ChatAttachmentSummary[]): string {
   if (!attachments || attachments.length === 0) return "";
   const blocks = attachments.map((att, idx) => {
+    const safeName = escapeAttachmentMarkup(att.name.replace(/["<>]/g, "'"));
     const meta = [
       `index="${idx + 1}"`,
       `kind="${att.kind}"`,
-      `name="${att.name.replace(/"/g, "'")}"`,
-      ...(att.path ? [`path="${att.path.replace(/"/g, "'")}"`] : []),
+      `name="${safeName}"`,
       `size="${att.sizeBytes}"`,
     ].join(" ");
     const body = att.textContext
-      ? att.textContext
+      ? redactPreviewText(att.textContext)
       : att.kind === "image"
         ? `Attached image (${att.mimeType ?? "image"}, ${formatByteSize(att.sizeBytes)}).`
         : `Attached binary file (${formatByteSize(att.sizeBytes)}).`;

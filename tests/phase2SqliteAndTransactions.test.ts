@@ -606,8 +606,14 @@ describe("Phase 2: SQLite WAL Hardening (busy_timeout=5000, controlDb Preemption
       "utf8",
     );
 
+    const testCipher = {
+      isAvailable: () => true,
+      encrypt: (plain: string) => `wrap:${Buffer.from(plain, "utf8").toString("base64")}`,
+      decrypt: (blob: string) => Buffer.from(blob.slice("wrap:".length), "base64").toString("utf8"),
+    };
+
     try {
-      const vault1 = new VaultStore(dir);
+      const vault1 = new VaultStore(dir, { cipher: testCipher });
       expect(vault1.isSqlBacked()).toBe(true);
       expect(vault1.hasMigratedLegacyJson()).toBe(true);
       expect(fs.existsSync(legacyVaultPath)).toBe(false);
@@ -625,10 +631,10 @@ describe("Phase 2: SQLite WAL Hardening (busy_timeout=5000, controlDb Preemption
       expect(row?.username_hint).toBe("owner@example.com");
       db.close();
 
-      const vault2 = new VaultStore(dir);
+      const vault2 = new VaultStore(dir, { cipher: testCipher });
       expect(vault2.getCredentials("vault-legacy-1")?.password).toBe("Vault!Pass#2026");
       expect(vault2.deleteEntry("vault-legacy-1")).toBe(true);
-      expect(new VaultStore(dir).listEntries("ws-general")).toHaveLength(0);
+      expect(new VaultStore(dir, { cipher: testCipher }).listEntries("ws-general")).toHaveLength(0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -572,7 +572,9 @@ describe("Phase 1-4 Privacy VPN, Anonymity & Leak Hardening", () => {
     expect(report.proxyActive).toBe(true);
     expect(report.dnsIsolated).toBe(true);
     expect(report.webrtcStrict).toBe(true);
-    expect(report.loopbackAuthActive).toBe(true);
+    // Chromium's SOCKS5 client uses No-Auth (0x00), so wireproxy/tor bind strictly to 127.0.0.1
+    // without RFC 1929 verification; loopbackAuthActive must honestly report false (no false positive).
+    expect(report.loopbackAuthActive).toBe(false);
 
     // Simulate sudden tunnel daemon crash (SIGKILL) -> Kill Switch MUST immediately block traffic!
     const runtimeMap = (vpn as unknown as { activeTunnels: Map<string, { child: { kill: (sig?: string) => void } }> }).activeTunnels;
@@ -645,7 +647,8 @@ describe("Phase 1-4 Privacy VPN, Anonymity & Leak Hardening", () => {
         'const torrc = fs.readFileSync(process.argv[process.argv.indexOf("-f") + 1], "utf8");',
         'const socksPort = Number(torrc.match(/SocksPort 127\\.0\\.0\\.1:(\\d+)/)[1]);',
         'const ctrlPort = Number(torrc.match(/ControlPort 127\\.0\\.0\\.1:(\\d+)/)[1]);',
-        'const cookieFile = torrc.match(/CookieAuthFile\\s+(.+)/)[1].trim();',
+        'const rawCookie = torrc.match(/CookieAuthFile\\s+(.+)/)[1].trim();',
+        'const cookieFile = rawCookie.startsWith("\\"") ? JSON.parse(rawCookie) : rawCookie;',
         'const cookie = crypto.randomBytes(32);',
         'fs.writeFileSync(cookieFile, cookie);',
         'const socksSrv = net.createServer((s) => s.end());',
@@ -714,20 +717,26 @@ describe("Phase 1-4 Privacy VPN, Anonymity & Leak Hardening", () => {
     });
     adblock.setKillSwitchGuard((s, d) => vpn.killSwitch.shouldBlockRequest(s, d));
 
-    const status = await vpn.connectWorkspace("__incognito__", {
-      mode: "tor",
-      exitCountry: "de",
-      killSwitch: true,
-      webrtcStrict: true,
-    });
-    expect(status.phase).toBe("connected");
-    expect(status.bootstrapProgress).toBe(100);
-    expect(status.exitLabel).toBe("Tor Onion (DE)");
-    expect(status.circuitEpoch).toBe(1);
+    const prevAllowUnattested = process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS;
+    process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS = "1";
+    try {
+      const status = await vpn.connectWorkspace("__incognito__", {
+        mode: "tor",
+        exitCountry: "de",
+        killSwitch: true,
+        webrtcStrict: true,
+      });
+      expect(status.phase).toBe("connected");
+      expect(status.bootstrapProgress).toBe(100);
+      expect(status.exitLabel).toBe("Tor Onion (DE)");
+      expect(status.circuitEpoch).toBe(1);
 
-    const rotated = await vpn.rotateIdentity("__incognito__");
-    expect(rotated.circuitEpoch).toBe(2);
-
-    await vpn.shutdownAll();
+      const rotated = await vpn.rotateIdentity("__incognito__");
+      expect(rotated.circuitEpoch).toBe(2);
+    } finally {
+      if (prevAllowUnattested === undefined) delete process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS;
+      else process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS = prevAllowUnattested;
+      await vpn.shutdownAll();
+    }
   });
 });

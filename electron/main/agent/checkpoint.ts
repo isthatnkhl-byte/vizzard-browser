@@ -271,7 +271,10 @@ export class SessionCheckpointStore {
     bytes: number;
     path: string;
   } {
-    mkdirSync(this.sessionRoot, { recursive: true });
+    if (threadId.startsWith("incognito:") || threadId === "__incognito__") {
+      return { rebased: false, bytes: 0, path: "" };
+    }
+    mkdirSync(this.sessionRoot, { recursive: true, mode: 0o700 });
     const filePath = this.fileForThread(threadId);
     const cleaned = closeInterruptedCalls(
       dropFailedInput(messages.map((m) => completeAssistantMessage(m))).messages,
@@ -295,7 +298,7 @@ export class SessionCheckpointStore {
     }
 
     const tmpPath = `${filePath}.tmp`;
-    writeFileSync(tmpPath, payload, "utf8");
+    writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
     renameSync(tmpPath, filePath);
     return {
       rebased,

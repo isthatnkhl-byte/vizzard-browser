@@ -3,7 +3,6 @@ import { isIP } from "node:net";
 import path from "node:path";
 import {
   app,
-  desktopCapturer,
   session,
   type DisplayMediaRequestHandlerHandlerRequest,
   type DownloadItem,
@@ -861,16 +860,8 @@ export function ensureSessionHooks(
         callback(streams ?? {});
         return;
       }
-      const sources = await desktopCapturer.getSources({ types: ["screen", "window"] });
-      const primary = sources[0];
-      if (!primary) {
-        callback({});
-        return;
-      }
-      callback({
-        video: primary,
-        ...(process.platform === "win32" && request.audioRequested ? { audio: "loopback" as const } : {}),
-      });
+      // Fail closed: never auto-grant screen or Windows loopback audio capture without interactive picker consent.
+      callback({});
     } catch {
       callback({});
     }
@@ -958,7 +949,7 @@ export function createAgentNetworkRequestGuard(opts: {
     try {
       parsed = new URL(rawUrl);
     } catch {
-      return false;
+      return true;
     }
     const isHttp = parsed.protocol === "http:" || parsed.protocol === "https:";
     const isWs = parsed.protocol === "ws:" || parsed.protocol === "wss:";
@@ -976,7 +967,7 @@ export function createAgentNetworkRequestGuard(opts: {
     if (isLiteralPrivateOrLocalUrl(rawUrl)) {
       return true;
     }
-    const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
     if (opts.blockedHostsRegistry?.has(cleanHost)) {
       return true;
     }
@@ -1019,7 +1010,7 @@ export function createAgentResolvedIpGuard(opts: {
     if (vpnActive) return;
     if (!isPublicAddress(ip)) {
       try {
-        const host = new URL(details.url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+        const host = new URL(details.url).hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
         if (host) opts.blockedHostsRegistry.add(host);
       } catch {
         // Ignore invalid URL

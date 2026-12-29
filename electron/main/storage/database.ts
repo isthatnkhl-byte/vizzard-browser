@@ -15,6 +15,7 @@ import type {
 } from "../ports/storage";
 import { LATEST_SCHEMA_VERSION, runDatabaseMigrations } from "./migrations";
 import {
+  acquireWriteLockKey,
   bindClientWriteLockKey,
   disposeWriteLockKey,
   registerBusyRetryObserver,
@@ -145,45 +146,18 @@ export function openVizzardDatabase(
   const busyTimeoutMs = Math.max(250, Math.floor(options.busyTimeoutMs ?? 5_000));
 
   const primaryRaw = new DatabaseSync(dbPath);
+  let controlRaw: DatabaseSync | null = null;
   let walMode = false;
-
-  if (!inMemory) {
-    primaryRaw.exec(`
-      PRAGMA busy_timeout = ${busyTimeoutMs};
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -16384;
-    `);
-    const jm = primaryRaw.prepare("PRAGMA journal_mode").get() as
-      | { journal_mode?: string }
-      | undefined;
-    walMode = String(jm?.journal_mode ?? "").toLowerCase() === "wal";
-  } else {
-    primaryRaw.exec(`
-      PRAGMA busy_timeout = ${busyTimeoutMs};
-      PRAGMA foreign_keys = ON;
-    `);
-  }
-
-  const controlRaw = inMemory ? primaryRaw : new DatabaseSync(dbPath);
-  if (!inMemory) {
-    controlRaw.exec(`
-      PRAGMA busy_timeout = ${busyTimeoutMs};
-      PRAGMA synchronous = NORMAL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA temp_store = MEMORY;
-    `);
-  }
-
-  const primaryWrap = wrapSqliteConnection(primaryRaw);
-  const controlWrap = inMemory ? primaryWrap : wrapSqliteConnection(controlRaw);
-  const lockKey = inMemory
-    ? `mem:${Date.now()}-${Math.random().toString(36).slice(2)}`
-    : `file:${dbPath}`;
-  bindClientWriteLockKey(primaryWrap.client, lockKey);
-  bindClientWriteLockKey(controlWrap.client, lockKey);
+  let lockKey = "";
+  let acquiredLockKey = false;
+  const closeQuietly = (handle: DatabaseSync | null) => {
+    if (!handle || handle === primaryRaw) return;
+    try {
+      handle.close();
+    } catch {
+      // Ignore cleanup error
+    }
+  };
 
   let busyRetries = 0;
   let primaryTransactions = 0;
@@ -193,51 +167,125 @@ export function openVizzardDatabase(
   let schemaVersion = 0;
   let fts5Enabled = false;
   let closed = false;
-
-  registerBusyRetryObserver(primaryWrap.client, () => {
-    busyRetries += 1;
-  });
-  if (!inMemory) {
-    registerBusyRetryObserver(controlWrap.client, () => {
-      busyRetries += 1;
-    });
-  }
+  let primaryWrap!: ReturnType<typeof wrapSqliteConnection>;
+  let controlWrap!: ReturnType<typeof wrapSqliteConnection>;
+  let readCurrentVersion!: () => number;
+  let migrate!: () => MigrationReport;
 
   try {
-    const ftsRow = primaryWrap.client.get<{ ok: number }>(
-      "SELECT sqlite_compileoption_used('ENABLE_FTS5') AS ok",
-    );
-    fts5Enabled = Number(ftsRow?.ok ?? 0) === 1;
-  } catch {
-    fts5Enabled = false;
-  }
-
-  const readCurrentVersion = (): number => {
-    try {
-      const hasTable = primaryWrap.client.get<{ name: string }>(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
-      );
-      if (!hasTable) return 0;
-      const row = primaryWrap.client.get<{ v: number | null }>(
-        "SELECT MAX(version) AS v FROM schema_migrations",
-      );
-      return Number(row?.v ?? 0);
-    } catch {
-      return 0;
+    if (!inMemory) {
+      primaryRaw.exec(`
+        PRAGMA busy_timeout = ${busyTimeoutMs};
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA secure_delete = ON;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -16384;
+      `);
+      if (process.platform !== "win32") {
+        for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+          try {
+            if (fs.existsSync(p)) fs.chmodSync(p, 0o600);
+          } catch {
+            // Best-effort POSIX permission clamp
+          }
+        }
+      }
+      const jm = primaryRaw.prepare("PRAGMA journal_mode").get() as
+        | { journal_mode?: string }
+        | undefined;
+      walMode = String(jm?.journal_mode ?? "").toLowerCase() === "wal";
+    } else {
+      primaryRaw.exec(`
+        PRAGMA busy_timeout = ${busyTimeoutMs};
+        PRAGMA foreign_keys = ON;
+        PRAGMA secure_delete = ON;
+      `);
     }
-  };
 
-  const migrate = (): MigrationReport => {
-    if (closed) throw new Error("Cannot migrate a closed database.");
-    const report = runDatabaseMigrations(primaryWrap.client);
-    schemaVersion = report.currentVersion || LATEST_SCHEMA_VERSION;
-    return report;
-  };
+    controlRaw = inMemory ? primaryRaw : new DatabaseSync(dbPath);
+    if (!inMemory) {
+      controlRaw.exec(`
+        PRAGMA busy_timeout = ${busyTimeoutMs};
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA secure_delete = ON;
+        PRAGMA temp_store = MEMORY;
+      `);
+    }
 
-  if (options.autoMigrate !== false) {
-    migrate();
-  } else {
-    schemaVersion = readCurrentVersion();
+    primaryWrap = wrapSqliteConnection(primaryRaw);
+    controlWrap = inMemory ? primaryWrap : wrapSqliteConnection(controlRaw);
+    const normalizedDbPath = process.platform === "win32" ? dbPath.toLowerCase() : dbPath;
+    lockKey = inMemory
+      ? `mem:${Date.now()}-${Math.random().toString(36).slice(2)}`
+      : `file:${normalizedDbPath}`;
+    acquireWriteLockKey(lockKey);
+    acquiredLockKey = true;
+    bindClientWriteLockKey(primaryWrap.client, lockKey);
+    bindClientWriteLockKey(controlWrap.client, lockKey);
+
+    registerBusyRetryObserver(primaryWrap.client, () => {
+      busyRetries += 1;
+    });
+    if (!inMemory) {
+      registerBusyRetryObserver(controlWrap.client, () => {
+        busyRetries += 1;
+      });
+    }
+
+    try {
+      const ftsRow = primaryWrap.client.get<{ ok: number }>(
+        "SELECT sqlite_compileoption_used('ENABLE_FTS5') AS ok",
+      );
+      fts5Enabled = Number(ftsRow?.ok ?? 0) === 1;
+    } catch {
+      fts5Enabled = false;
+    }
+
+    readCurrentVersion = (): number => {
+      try {
+        const hasTable = primaryWrap.client.get<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+        );
+        if (!hasTable) return 0;
+        const row = primaryWrap.client.get<{ v: number | null }>(
+          "SELECT MAX(version) AS v FROM schema_migrations",
+        );
+        return Number(row?.v ?? 0);
+      } catch {
+        return 0;
+      }
+    };
+
+    migrate = (): MigrationReport => {
+      if (closed) throw new Error("Cannot migrate a closed database.");
+      const report = runDatabaseMigrations(primaryWrap.client);
+      schemaVersion = report.currentVersion || LATEST_SCHEMA_VERSION;
+      return report;
+    };
+
+    if (options.autoMigrate !== false) {
+      migrate();
+    } else {
+      schemaVersion = readCurrentVersion();
+    }
+  } catch (err) {
+    if (acquiredLockKey && lockKey) {
+      try {
+        disposeWriteLockKey(lockKey);
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+    closeQuietly(controlRaw);
+    try {
+      primaryRaw.close();
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
   }
 
   const transaction = async <T>(

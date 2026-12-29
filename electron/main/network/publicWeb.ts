@@ -112,6 +112,7 @@ export function htmlToCleanMarkdown(html: string): { title: string; markdown: st
 async function readBoundedTextResponse(response: Response): Promise<string> {
   const declaredLen = Number(response.headers.get("content-length"));
   if (Number.isFinite(declaredLen) && declaredLen > MAX_PUBLIC_FETCH_BYTES) {
+    await response.body?.cancel().catch(() => {});
     throw new Error("Public response exceeded the 4 MiB download cap.");
   }
   const reader = response.body?.getReader();
@@ -125,6 +126,7 @@ async function readBoundedTextResponse(response: Response): Promise<string> {
       if (value) {
         total += value.byteLength;
         if (total > MAX_PUBLIC_FETCH_BYTES) {
+          await reader.cancel().catch(() => {});
           throw new Error("Public response exceeded the 4 MiB download cap.");
         }
         chunks.push(Buffer.from(value));
@@ -185,7 +187,11 @@ async function fetchPublicWithVerifiedRedirects(opts: {
       if (hop === MAX_REDIRECT_HOPS) {
         throw new Error("Exceeded maximum public fetch redirect hops.");
       }
-      currentUrl = new URL(location, validated.url).href;
+      const nextUrl = new URL(location, validated.url);
+      if (validated.url.protocol === "https:" && nextUrl.protocol !== "https:") {
+        throw new Error("HTTPS-to-HTTP redirect downgrade was blocked.");
+      }
+      currentUrl = nextUrl.href;
       continue;
     }
 
@@ -267,32 +273,37 @@ function cleanCdataAndHtml(raw: string): string {
 }
 
 function unwrapSearchResultUrl(rawHref: string): string {
-  const cleaned = decodeHtmlEntities(rawHref).trim();
-  if (!cleaned) return "";
-  try {
-    const resolved = cleaned.startsWith("//")
-      ? new URL(`https:${cleaned}`)
-      : cleaned.startsWith("/")
-        ? new URL(`https://duckduckgo.com${cleaned}`)
-        : new URL(cleaned);
-    if (
-      resolved.hostname.endsWith("duckduckgo.com") &&
-      resolved.pathname.startsWith("/l/") &&
-      resolved.searchParams.get("uddg")
-    ) {
-      return resolved.searchParams.get("uddg")!;
+  let current = decodeHtmlEntities(rawHref).trim();
+  if (!current) return "";
+  for (let pass = 0; pass < 4; pass += 1) {
+    try {
+      const resolved = current.startsWith("//")
+        ? new URL(`https:${current}`)
+        : current.startsWith("/")
+          ? new URL(`https://duckduckgo.com${current}`)
+          : new URL(current);
+      if (
+        (resolved.hostname === "duckduckgo.com" || resolved.hostname.endsWith(".duckduckgo.com")) &&
+        resolved.pathname.startsWith("/l/") &&
+        resolved.searchParams.get("uddg")
+      ) {
+        current = resolved.searchParams.get("uddg")!;
+        continue;
+      }
+      if (
+        (resolved.hostname === "bing.com" || resolved.hostname.endsWith(".bing.com")) &&
+        resolved.pathname.includes("apiclick.aspx") &&
+        resolved.searchParams.get("url")
+      ) {
+        current = resolved.searchParams.get("url")!;
+        continue;
+      }
+      return resolved.href;
+    } catch {
+      return "";
     }
-    if (
-      resolved.hostname.endsWith("bing.com") &&
-      resolved.pathname.includes("apiclick.aspx") &&
-      resolved.searchParams.get("url")
-    ) {
-      return resolved.searchParams.get("url")!;
-    }
-    return resolved.href;
-  } catch {
-    return "";
   }
+  return "";
 }
 
 function pushAllowedResult(

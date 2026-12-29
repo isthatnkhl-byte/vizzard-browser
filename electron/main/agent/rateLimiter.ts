@@ -105,7 +105,7 @@ export function classifyLinkedInFamily(rawUrl: string): {
 } | null {
   try {
     const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
     if (host !== "linkedin.com" && !host.endsWith(".linkedin.com")) {
       return null;
     }
@@ -128,7 +128,7 @@ export function classifyLinkedInFamily(rawUrl: string): {
 
 export function extractRegistrableDomain(rawUrl: string): string {
   try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, "");
     const parts = host.split(".");
     if (parts.length <= 2) return host;
     return parts.slice(-2).join(".");
@@ -538,8 +538,7 @@ export class AgentRateLimiter {
     return insertIdx;
   }
 
-  private nextDelayMs(bucket: DomainBucket): number {
-    const now = this.now();
+  private peekDelayMs(bucket: DomainBucket): number {
     if (bucket.policy.pacing === "steady") {
       if (bucket.policy.maxDelayMs <= bucket.policy.baseDelayMs || Math.random() >= 0.25) {
         return bucket.policy.baseDelayMs;
@@ -549,14 +548,27 @@ export class AgentRateLimiter {
         Math.floor(Math.random() * (bucket.policy.maxDelayMs - bucket.policy.baseDelayMs + 1))
       );
     }
+    const now = this.now();
+    const decayedHeat =
+      bucket.lastHeatUpdate > 0
+        ? Math.max(
+            0,
+            bucket.heat - (now - bucket.lastHeatUpdate) / Math.max(1, bucket.policy.heatDecayMs),
+          )
+        : bucket.heat;
+    const scale = Math.min((decayedHeat + 1) / 3, 4);
+    return Math.min(bucket.policy.baseDelayMs * (1 + scale), bucket.policy.maxDelayMs);
+  }
+
+  private recordDispatchHeat(bucket: DomainBucket): void {
+    if (bucket.policy.pacing === "steady") return;
+    const now = this.now();
     if (bucket.lastHeatUpdate > 0) {
       const decay = (now - bucket.lastHeatUpdate) / Math.max(1, bucket.policy.heatDecayMs);
       bucket.heat = Math.max(0, bucket.heat - decay);
     }
     bucket.heat += 1;
     bucket.lastHeatUpdate = now;
-    const scale = Math.min(bucket.heat / 3, 4);
-    return Math.min(bucket.policy.baseDelayMs * (1 + scale), bucket.policy.maxDelayMs);
   }
 
   private releaseLease(bucket: DomainBucket, leaseId: string): void {
@@ -623,15 +635,19 @@ export class AgentRateLimiter {
         }
 
         const now = this.now();
+        const backoffWaitMs = Math.max(0, bucket.backoffUntilMs - now);
+        if (backoffWaitMs > 0) {
+          await this.wakeableSleep(bucket, backoffWaitMs);
+          if (this.captchaQueueCount > 0 || this.paused || this.closed) break;
+          continue;
+        }
         const pacingWaitMs =
           bucket.lastRequestTime > 0
-            ? Math.max(0, this.nextDelayMs(bucket) - (now - bucket.lastRequestTime))
+            ? Math.max(0, this.peekDelayMs(bucket) - (now - bucket.lastRequestTime))
             : 0;
-        const backoffWaitMs = Math.max(0, bucket.backoffUntilMs - now);
-        const waitMs = Math.max(pacingWaitMs, backoffWaitMs);
 
-        if (waitMs > 0) {
-          await this.wakeableSleep(bucket, waitMs);
+        if (pacingWaitMs > 0) {
+          await this.wakeableSleep(bucket, pacingWaitMs);
         }
 
         if (this.captchaQueueCount > 0 || this.paused || this.closed) break;
@@ -659,6 +675,7 @@ export class AgentRateLimiter {
         if (next.signal?.aborted) continue;
 
         bucket.lastRequestTime = this.now();
+        this.recordDispatchHeat(bucket);
         const domain = extractRegistrableDomain(next.url);
         const notice = this.recordVisit(next.url, domain);
 

@@ -75,6 +75,8 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
   const [expanded, setExpanded] = useState(false);
 
   const unavailable = failures >= 3;
+  const isPayment = request.purpose === "payment";
+  const returnBlocked = request.stage.kind === "user" && Boolean(request.stage.returnBlocked);
   const busy = returning || loadingNav !== null;
 
   function clearPasteFallback() {
@@ -92,6 +94,12 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
   }
 
   useEffect(() => {
+    pendingSeqRef.current = 0;
+    setLive(false);
+    setShown(Boolean(request.screenshotDataUrl));
+    setFrameSrc(request.screenshotDataUrl ?? "");
+    setFailures(0);
+    setLocked(false);
     if (lifetimeRef.current.signal.aborted) {
       lifetimeRef.current = new AbortController();
     }
@@ -101,7 +109,7 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
 
   // Subscribe to frame-acked Electron IPC frames for this requestId + viewId
   useEffect(() => {
-    if (!api || unavailable || locked || paused) return;
+    if (!api || unavailable || locked || paused || returnBlocked) return;
     const viewId = crypto.randomUUID();
     viewIdRef.current = viewId;
     let active = true;
@@ -164,25 +172,25 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
       unsubscribe();
       void api.invoke("handoff:stop", { requestId: request.id, viewId }).catch(() => {});
     };
-  }, [api, request.id, attempt, unavailable, locked, paused]);
+  }, [api, request.id, attempt, unavailable, locked, paused, returnBlocked]);
 
   // Connect stall watchdog (15s) and automatic exponential-free 1s retry (up to 3 attempts)
   useEffect(() => {
-    if (!api || live || locked || unavailable || paused) return;
+    if (!api || live || locked || unavailable || paused || returnBlocked) return;
     const stallTimer = setTimeout(() => {
       setError((prev) => prev || "Live browser canvas stalled while connecting.");
       setFailures((v) => v + 1);
     }, 15_000);
     return () => clearTimeout(stallTimer);
-  }, [api, live, locked, unavailable, paused, attempt]);
+  }, [api, live, locked, unavailable, paused, returnBlocked, attempt]);
 
   useEffect(() => {
-    if (!api || failures <= 0 || unavailable || locked || paused) return;
+    if (!api || failures <= 0 || unavailable || locked || paused || returnBlocked) return;
     const retryTimer = setTimeout(() => {
       setAttempt((v) => v + 1);
     }, 1_000);
     return () => clearTimeout(retryTimer);
-  }, [api, failures, unavailable, locked, paused]);
+  }, [api, failures, unavailable, locked, paused, returnBlocked]);
 
   function flush(): Promise<void> {
     const signal = lifetimeRef.current.signal;
@@ -388,7 +396,7 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
   }
 
   async function navigateAction(action: "back" | "reload") {
-    if (!api || busy) return;
+    if (!api || busy || isPayment || paused) return;
     setLoadingNav(action);
     try {
       await flush();
@@ -410,7 +418,11 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
       if (res?.savableLogin?.host) {
         onSavableLogin?.({ requestId: request.id, host: res.savableLogin.host });
       }
-      stopInput();
+      if (res?.handled) {
+        stopInput();
+      } else {
+        setError("Could not safely clear private fields yet. Finish or clear the form in the main tab before handing control back.");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not hand control back.");
     } finally {
@@ -481,17 +493,19 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
 
   const statusText = locked
     ? "Locked (Private)"
-    : paused
-      ? "Paused"
-      : returning
-        ? "Returning control..."
-        : unavailable
-          ? "Disconnected"
-          : live
-            ? "Interactive Control"
-            : failures > 0
-              ? "Reconnecting..."
-              : "Connecting view...";
+    : returnBlocked
+      ? "Return blocked"
+      : paused
+        ? "Paused"
+        : returning
+          ? "Returning control..."
+          : unavailable
+            ? "Disconnected"
+            : live
+              ? "Interactive Control"
+              : failures > 0
+                ? "Reconnecting..."
+                : "Connecting view...";
 
   const panel = (
     <div className={`browser-handoff${expanded ? " browser-handoff-expanded" : ""}`}>
@@ -522,20 +536,15 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
       >
-        {!unavailable && !locked && frameSrc && (
+        {(!unavailable || returnBlocked) && !locked && frameSrc && (
           <img
             src={frameSrc}
             alt="Live browser handoff view"
             draggable={false}
             hidden={!shown}
             onLoad={(event) => {
-              if (frameLoadTimerRef.current !== null) {
-                clearTimeout(frameLoadTimerRef.current);
-                frameLoadTimerRef.current = null;
-              }
-              setLive(true);
+              const isStreamedFrame = pendingSeqRef.current > 0;
               setShown(true);
-              setFailures(0);
               const { naturalWidth, naturalHeight } = event.currentTarget;
               if (naturalWidth > 0 && naturalHeight > 0) {
                 setNaturalSize((prev) =>
@@ -544,14 +553,22 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
                     : { width: naturalWidth, height: naturalHeight },
                 );
               }
-              if (api && pendingSeqRef.current > 0) {
-                void api
-                  .invoke("handoff:frame-ack", {
-                    requestId: request.id,
-                    viewId: viewIdRef.current,
-                    seq: pendingSeqRef.current,
-                  })
-                  .catch(() => {});
+              if (isStreamedFrame) {
+                if (frameLoadTimerRef.current !== null) {
+                  clearTimeout(frameLoadTimerRef.current);
+                  frameLoadTimerRef.current = null;
+                }
+                setLive(true);
+                setFailures(0);
+                if (api) {
+                  void api
+                    .invoke("handoff:frame-ack", {
+                      requestId: request.id,
+                      viewId: viewIdRef.current,
+                      seq: pendingSeqRef.current,
+                    })
+                    .catch(() => {});
+                }
               }
             }}
             onMouseMove={(e) => handleMouse(e, "move")}
@@ -579,9 +596,9 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
         )}
       </div>
 
-      {error && (
+      {(error || returnBlocked) && (
         <div className="browser-handoff-error" role="alert">
-          {error}
+          {error || "Private fields could not be scrubbed automatically. Keep this page open, clear sensitive inputs, and retry."}
         </div>
       )}
 
@@ -590,8 +607,8 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
           <button
             type="button"
             className="icon-btn"
-            title="Back"
-            disabled={busy}
+            title={isPayment ? "Back disabled during payment" : "Back"}
+            disabled={busy || isPayment || paused}
             onClick={() => void navigateAction("back")}
           >
             <IconBack size={13} />
@@ -599,8 +616,8 @@ export const BrowserHandoff: React.FC<BrowserHandoffProps> = ({
           <button
             type="button"
             className="icon-btn"
-            title="Reload"
-            disabled={busy}
+            title={isPayment ? "Reload disabled during payment" : "Reload"}
+            disabled={busy || isPayment || paused}
             onClick={() => void navigateAction("reload")}
           >
             <IconReload size={13} />

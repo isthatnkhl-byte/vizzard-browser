@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertPublicAgentUrl, type AddressResolver } from "../network/ssrfGuard";
 import {
   parseCsvText,
   parseDocxBuffer,
@@ -134,16 +135,61 @@ export function detectReaderKind(ext: string): ReaderDocKind {
 }
 
 function resolveLocalPath(rawSource: string): string {
+  if (rawSource.replace(/\\/g, "/").startsWith("//")) {
+    throw new Error("Network UNC/SMB paths are blocked in File Reader.");
+  }
   if (/^file:\/\//i.test(rawSource)) {
     const u = new URL(rawSource);
+    if (u.hostname && u.hostname.toLowerCase() !== "localhost") {
+      throw new Error("Remote file:// hosts (UNC/SMB) are blocked in File Reader.");
+    }
     u.search = "";
     u.hash = "";
-    return fileURLToPath(u.href);
+    const resolved = fileURLToPath(u.href);
+    if (resolved.replace(/\\/g, "/").startsWith("//")) {
+      throw new Error("Network UNC/SMB paths are blocked in File Reader.");
+    }
+    return resolved;
   }
-  return path.resolve(rawSource);
+  const resolved = path.resolve(rawSource);
+  if (resolved.replace(/\\/g, "/").startsWith("//")) {
+    throw new Error("Network UNC/SMB paths are blocked in File Reader.");
+  }
+  return resolved;
 }
 
-export async function loadReaderDocument(sourceInput: string): Promise<ReaderDocumentPayload> {
+async function readReaderStreamBounded(res: Response, maxBytes: number): Promise<Buffer> {
+  const declaredLen = Number(res.headers.get("content-length") || "0");
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error("File exceeds 50 MB Reader limit.");
+  }
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength > maxBytes) throw new Error("File exceeds 50 MB Reader limit.");
+    return Buffer.from(arr);
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error("File exceeds 50 MB Reader limit.");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+export async function loadReaderDocument(
+  sourceInput: string,
+  opts?: { sessionFetch?: typeof fetch; vpnActive?: boolean; resolver?: AddressResolver },
+): Promise<ReaderDocumentPayload> {
   const rawSource = (sourceInput || "").trim();
   if (!rawSource) {
     throw new Error("No file path or URL provided.");
@@ -155,16 +201,40 @@ export async function loadReaderDocument(sourceInput: string): Promise<ReaderDoc
   let resolvedLocalPath: string | undefined;
 
   if (/^https?:\/\//i.test(rawSource)) {
-    const res = await fetch(rawSource, { redirect: "follow" });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch file (HTTP ${res.status}).`);
+    const fetcher = opts?.sessionFetch ?? fetch;
+    let currentUrl = rawSource;
+    let res: Response | null = null;
+    for (let hop = 0; hop <= 5; hop += 1) {
+      const guard = await assertPublicAgentUrl(currentUrl, {
+        vpnActive: opts?.vpnActive,
+        resolver: opts?.resolver,
+      });
+      if (!guard.ok) {
+        throw new Error(`Blocked unsafe Reader URL: ${guard.reason}`);
+      }
+      const candidate = await fetcher(guard.url.href, {
+        redirect: "manual",
+        credentials: opts?.sessionFetch && hop === 0 ? "include" : "omit",
+        signal: AbortSignal.timeout(30_000),
+      } as RequestInit);
+      if (candidate.status >= 300 && candidate.status < 400) {
+        const loc = candidate.headers.get("location");
+        await candidate.body?.cancel().catch(() => {});
+        if (!loc || hop === 5) {
+          throw new Error(!loc ? "File redirect missing Location header." : "File exceeded 5 redirect hops.");
+        }
+        currentUrl = new URL(loc, guard.url.href).href;
+        continue;
+      }
+      res = candidate;
+      break;
     }
-    const arr = await res.arrayBuffer();
-    if (arr.byteLength > MAX_READER_BYTES) {
-      throw new Error("File exceeds 50 MB Reader limit.");
+    if (!res || !res.ok) {
+      await res?.body?.cancel().catch(() => {});
+      throw new Error(`Failed to fetch file (HTTP ${res?.status ?? 0}).`);
     }
-    buf = Buffer.from(arr);
-    const parsedUrl = new URL(rawSource);
+    buf = await readReaderStreamBounded(res, MAX_READER_BYTES);
+    const parsedUrl = new URL(currentUrl);
     fileName = path.basename(decodeURIComponent(parsedUrl.pathname)) || "document";
     ext = path.extname(fileName).toLowerCase();
     if (!ext) {
@@ -179,20 +249,35 @@ export async function loadReaderDocument(sourceInput: string): Promise<ReaderDoc
     }
   } else {
     const localPath = resolveLocalPath(rawSource);
-    if (!fs.existsSync(localPath)) {
-      throw new Error(`File not found: ${localPath}`);
+    let realTarget: string;
+    try {
+      const stat = fs.lstatSync(localPath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        throw new Error(`Target must be a regular non-symlink file: ${localPath}`);
+      }
+      realTarget = fs.realpathSync(localPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new Error(`File not found: ${localPath}`);
+      }
+      throw err;
     }
-    const stat = fs.statSync(localPath);
-    if (!stat.isFile()) {
-      throw new Error(`Target is not a file: ${localPath}`);
+    const cmpA = process.platform === "win32" ? path.resolve(localPath).toLowerCase() : path.resolve(localPath);
+    const cmpB = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+    if (cmpA !== cmpB) {
+      throw new Error(`Refusing to open file through a symlinked or junction directory: ${localPath}`);
+    }
+    const stat = fs.lstatSync(realTarget);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error(`Target must be a regular non-symlink file: ${localPath}`);
     }
     if (stat.size > MAX_READER_BYTES) {
       throw new Error("File exceeds 50 MB Reader limit.");
     }
-    buf = fs.readFileSync(localPath);
-    fileName = path.basename(localPath);
-    ext = path.extname(localPath).toLowerCase();
-    resolvedLocalPath = localPath;
+    buf = fs.readFileSync(realTarget);
+    fileName = path.basename(realTarget);
+    ext = path.extname(realTarget).toLowerCase();
+    resolvedLocalPath = realTarget;
   }
 
   const kind = detectReaderKind(ext);

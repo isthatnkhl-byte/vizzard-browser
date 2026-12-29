@@ -459,15 +459,20 @@ export function toModelRequestError(
 ): ModelRequestError {
   if (error instanceof ModelRequestError && error.failure) {
     const clean = redactSecretText(error.message, secrets);
-    if (clean === error.message) return error;
-    return new ModelRequestError({ ...error.failure, message: clean });
+    const rawCause = error.cause instanceof Error ? error.cause.message : error.cause !== undefined ? String(error.cause) : undefined;
+    const cleanCause = rawCause !== undefined ? redactSecretText(rawCause, secrets) : undefined;
+    if (clean === error.message && cleanCause === rawCause) return error;
+    return new ModelRequestError(
+      { ...error.failure, message: clean },
+      cleanCause !== undefined ? { cause: new Error(cleanCause) } : undefined,
+    );
   }
   const rawMsg = error instanceof Error ? error.message : String(error);
   const msg = redactSecretText(rawMsg, secrets);
   const failure = modelFailure(msg, overflow);
   return new ModelRequestError(
     { ...failure, message: msg },
-    error instanceof Error ? { cause: error } : undefined,
+    error instanceof Error ? { cause: new Error(msg) } : undefined,
   );
 }
 
@@ -510,11 +515,13 @@ export class ModelCooldownTracker {
       failures: count,
       retryAt: now + failureWindow(count),
       reason: reason
-        ? modelFailureReason(reason)
-            .replace(/\s*\[request phase: [^\]]*\]\s*$/, "")
-            .replace(/\s+/g, " ")
-            .trim()
-            .slice(0, 300)
+        ? redactSecretText(
+            modelFailureReason(reason)
+              .replace(/\s*\[request phase: [^\]]*\]\s*$/, "")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 300),
+          )
         : undefined,
     };
     this.entries.set(key, entry);
@@ -524,7 +531,10 @@ export class ModelCooldownTracker {
   recordSuccess(provider: string, model: string, now = Date.now()): void {
     const key = ModelCooldownTracker.keyFor(provider, model);
     if (this.entries.delete(key)) {
+      const permanentRe =
+        /\b(?:invalid[_ ]api[_ ]key|credits?[_ ]depleted|zero[_ ]quota|daily[_ ]quota|insufficient(?:_|\s+)(?:quota|funds|balance|credit)|billing|unauthorized|forbidden|authentication|not found|model[_ ]not[_ ]found|401|402|403|404)\b/i;
       for (const entry of this.entries.values()) {
+        if (entry.reason && permanentRe.test(entry.reason)) continue;
         entry.retryAt = Math.min(entry.retryAt, now);
       }
     }

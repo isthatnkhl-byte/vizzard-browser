@@ -26,6 +26,7 @@ import {
 import { createContextOutput } from "../electron/main/agent/contextOutput";
 import { resolveModelSpec } from "../electron/main/agent/modelCatalog";
 import {
+  __setAllowLoopbackModelEndpointsForTests,
   collectStreamedTurn,
   streamProviderTurn,
   type ConversationTurn,
@@ -532,6 +533,7 @@ describe("Phase 5: 3-Layer Prompt Caching, Context Compaction, Image Hysteresis 
     const port = (srv.address() as AddressInfo).port;
     const srvUrl = `http://127.0.0.1:${port}`;
 
+    __setAllowLoopbackModelEndpointsForTests(true);
     try {
       const cacheKey = threadPromptCacheKey("thread-parity");
       const antRes = await collectStreamedTurn(
@@ -591,6 +593,7 @@ describe("Phase 5: 3-Layer Prompt Caching, Context Compaction, Image Hysteresis 
       expect(oaiInput[0].content[1].prompt_cache_breakpoint).toEqual({ mode: "explicit" });
       expect(oaiInput[0].content[2].prompt_cache_breakpoint).toBeUndefined();
     } finally {
+      __setAllowLoopbackModelEndpointsForTests(false);
       await new Promise<void>((r) => srv.close(() => r()));
     }
   });

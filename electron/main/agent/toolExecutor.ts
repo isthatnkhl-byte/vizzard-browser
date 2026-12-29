@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -7,10 +8,15 @@ import { isIncognitoWorkspace, type BrowserSettings } from "../../../shared/type
 import type { AgentToolDefinition, McpIntegrationPort, TaskPort, ToolExecutionOutput } from "../ports";
 import type { ApprovalPort } from "../ports/approvals";
 import type { TrustGatePort } from "../ports/trust";
-import type { RichApprovalService } from "../trust/approvals";
+import type { ConfirmedExecutionHandle, RichApprovalService } from "../trust/approvals";
 
 type ToolApprovalService = ApprovalPort &
-  Partial<Pick<RichApprovalService, "confirm" | "decline" | "executeConfirmed">>;
+  Partial<
+    Pick<
+      RichApprovalService,
+      "confirm" | "decline" | "beginConfirmedExecution" | "executeConfirmed"
+    >
+  >;
 import {
   getRootSessionId,
   isSubagentSessionId,
@@ -1309,9 +1315,32 @@ async function waitForTabReady(
   tab: TabRuntime,
   maxWaitMs = 4500,
   signal?: AbortSignal,
+  awaitNavStart = false,
 ): Promise<void> {
   const wc = tab.view?.webContents;
-  if (!wc || wc.isDestroyed() || !wc.isLoadingMainFrame()) return;
+  if (!wc || wc.isDestroyed()) return;
+  if (!wc.isLoadingMainFrame()) {
+    if (!awaitNavStart) return;
+    await new Promise<void>((resolve) => {
+      let started = false;
+      const done = () => {
+        if (started) return;
+        started = true;
+        clearTimeout(t);
+        wc.off("did-start-loading", done);
+        wc.off("did-navigate", done);
+        wc.off("did-finish-load", done);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const t = setTimeout(done, Math.min(300, maxWaitMs));
+      wc.once("did-start-loading", done);
+      wc.once("did-navigate", done);
+      wc.once("did-finish-load", done);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+    if (wc.isDestroyed() || !wc.isLoadingMainFrame() || signal?.aborted) return;
+  }
   await new Promise<void>((resolve) => {
     let done = false;
     const finish = () => {
@@ -1641,6 +1670,80 @@ export class ToolExecutor {
   private readonly challengeTracker = new ChallengeAttemptTracker();
   private readonly lastDiffResetGen = new Map<string, number>();
   private readonly resultCache = new Map<string, ToolExecutionOutput>();
+  private readonly turnReadOrigins = new Map<string, Set<string>>();
+  private readonly approvalExecStorage = new AsyncLocalStorage<{
+    handles: ConfirmedExecutionHandle[];
+    notRunError?: unknown;
+  }>();
+
+  private recordTurnOriginRead(turnId: string | undefined, rawUrlOrSource: string | undefined): void {
+    if (!turnId || !rawUrlOrSource) return;
+    let originKey = "";
+    if (rawUrlOrSource.startsWith("mcp://")) {
+      originKey = `mcp:${rawUrlOrSource.slice(6)}`;
+    } else if (rawUrlOrSource.startsWith("mcp:")) {
+      originKey = rawUrlOrSource;
+    } else {
+      try {
+        const parsed = new URL(rawUrlOrSource);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          originKey = parsed.origin;
+        }
+      } catch {
+        return;
+      }
+    }
+    if (!originKey) return;
+    let origins = this.turnReadOrigins.get(turnId);
+    if (!origins) {
+      if (this.turnReadOrigins.size >= 256) {
+        const oldest = this.turnReadOrigins.keys().next().value;
+        if (oldest !== undefined) this.turnReadOrigins.delete(oldest);
+      }
+      origins = new Set<string>();
+      this.turnReadOrigins.set(turnId, origins);
+    }
+    origins.add(originKey);
+  }
+
+  private getCrossOriginTaint(turnId: string | undefined, destinationUrl?: string): string[] {
+    if (!turnId) return [];
+    const origins = this.turnReadOrigins.get(turnId);
+    if (!origins || origins.size === 0) return [];
+    let destOrigin = "";
+    if (destinationUrl) {
+      if (destinationUrl.startsWith("mcp://")) {
+        destOrigin = `mcp:${destinationUrl.slice(6)}`;
+      } else if (destinationUrl.startsWith("mcp:")) {
+        destOrigin = destinationUrl;
+      } else {
+        try {
+          destOrigin = new URL(destinationUrl).origin;
+        } catch {
+          destOrigin = "";
+        }
+      }
+    }
+    return [...origins].filter((o) => !destOrigin || o !== destOrigin);
+  }
+
+  private async enforceCrossOriginExfilGuard(
+    turnId: string | undefined,
+    destinationUrl: string | undefined,
+    actionName: string,
+    summary: string,
+    ctx: { sessionId: string; toolCallId: string; signal?: AbortSignal },
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    const taint = this.getCrossOriginTaint(turnId, destinationUrl);
+    if (taint.length === 0) return { ok: true };
+    const auth = await this.authorizeNonTabAction(
+      "cross_origin_exfil_guard",
+      `${summary} (Current turn already read data from: ${taint.slice(0, 4).join(", ")}. Confirm to allow off-origin egress via ${actionName}.)`,
+      { actionName, destinationUrl: destinationUrl ?? "", taintedOrigins: taint.slice(0, 6) },
+      { sessionId: ctx.sessionId, toolCallId: ctx.toolCallId, turnId, signal: ctx.signal },
+    );
+    return auth.approved ? { ok: true } : { ok: false, error: auth.output };
+  }
 
   private async evaluateChallengeHook(
     tab: TabRuntime,
@@ -1741,9 +1844,12 @@ export class ToolExecutor {
     action: string;
     key?: string;
     details: {
-      controls: Array<{ role: string; name: string }>;
-      identity: Record<string, unknown> | null;
+      controls?: Array<{ role: string; name: string }>;
+      identity?: Record<string, unknown> | null;
       submits?: { method: string; to: string } | null;
+      script?: string;
+      filePaths?: string[];
+      uploadText?: string;
     } | null;
   }): string {
     return crypto
@@ -1833,21 +1939,32 @@ export class ToolExecutor {
                   enter,
                   focused: step.action === "press" && !step.selector,
                 },
-                undefined,
+                turnContext?.signal,
               )
-              .catch(() => null)
+              .catch((err) => {
+                if ((err as Error | null)?.name === "AbortError" || turnContext?.signal?.aborted) {
+                  throw err;
+                }
+                return null;
+              })
           : null;
+      const uploadPaths = (step as BrowserRunAction & { filePaths?: string[] }).filePaths;
       const digest = this.computeTargetDigest({
         url: safeUrl,
         action: step.action,
         key: step.key,
-        details: inspected
-          ? {
-              controls: inspected.controls,
-              identity: inspected.identity,
-              ...(inspected.submits ? { submits: inspected.submits } : {}),
-            }
-          : null,
+        details: {
+          ...(inspected
+            ? {
+                controls: inspected.controls,
+                identity: inspected.identity,
+                ...(inspected.submits ? { submits: inspected.submits } : {}),
+              }
+            : {}),
+          ...(step.script ? { script: step.script } : {}),
+          ...(Array.isArray(uploadPaths) ? { filePaths: uploadPaths } : {}),
+          ...(step.action === "upload" && step.text ? { uploadText: step.text } : {}),
+        },
       });
       return { safeUrl, origin, inspected, digest };
     };
@@ -1856,11 +1973,12 @@ export class ToolExecutor {
     let approved = false;
     let pauseOutput: unknown;
     let pendingApprovalId: string | undefined;
-    const proposeAuditApproval = async () => {
-      if (!this.approvals) return;
+    const proposeAuditApproval = async (): Promise<{ ok: true } | { ok: false; conflict: boolean; reason: string }> => {
+      if (!this.approvals) return { ok: true };
+      const normalizedTurnId = turnContext?.turnId?.trim() || "";
       try {
         const rec = await this.approvals.propose({
-          turnId: turnContext?.turnId ?? "",
+          turnId: normalizedTurnId,
           action: step.action === "evaluate" ? "tab_evaluate" : `tab_${step.action}`,
           argsJson: JSON.stringify({
             url: before.safeUrl,
@@ -1871,8 +1989,75 @@ export class ToolExecutor {
           targetDigest: before.digest,
         });
         pendingApprovalId = rec.id;
-      } catch {
-        // Non-fatal: an existing pending approval or missing turn row must not block live prompting
+        return { ok: true };
+      } catch (err) {
+        const statusCode = (err as { statusCode?: number } | null)?.statusCode;
+        return {
+          ok: false,
+          conflict: statusCode === 409,
+          reason:
+            err instanceof Error
+              ? err.message
+              : statusCode === 409
+                ? "Another approval is already pending for this turn."
+                : "Could not record approval in SQLite (fail-closed).",
+        };
+      }
+    };
+    const promptWithPendingCleanup = async (
+      promptReason: string,
+      promptToolCallId?: string,
+    ): Promise<boolean> => {
+      const proposed = await proposeAuditApproval();
+      if (!proposed.ok) {
+        pauseOutput = proposed.reason;
+        return false;
+      }
+      let settled = false;
+      try {
+        const targetSummaryParts: string[] = [];
+        const firstControl = before.inspected?.controls?.[0];
+        if (firstControl?.name) {
+          targetSummaryParts.push(`${firstControl.role} "${firstControl.name.slice(0, 80)}"`);
+        }
+        if (before.inspected?.submits?.to) {
+          targetSummaryParts.push(
+            `-> ${before.inspected.submits.method} ${before.inspected.submits.to.slice(0, 120)}`,
+          );
+        }
+        if (step.script) {
+          const preview = redactSecretText(step.script.replace(/\s+/g, " ").trim(), this.getSecrets?.() ?? []).slice(0, 100);
+          targetSummaryParts.push(`script: ${preview}`);
+        }
+        const promptUploadPaths = (step as BrowserRunAction & { filePaths?: string[] }).filePaths;
+        if (Array.isArray(promptUploadPaths) && promptUploadPaths.length > 0) {
+          targetSummaryParts.push(`files: ${promptUploadPaths.slice(0, 3).map((fp) => path.basename(fp)).join(", ")}`);
+        } else if (step.action === "upload" && step.text) {
+          targetSummaryParts.push(`file: ${path.basename(step.text)}`);
+        }
+        const targetLabel =
+          targetSummaryParts.length > 0 ? ` [${targetSummaryParts.join(" | ")}]` : "";
+        const qRes = await this.userRequests.requestQuestion({
+          sessionId,
+          toolCallId: promptToolCallId,
+          reason: promptReason,
+          questions: [
+            {
+              id: "trust_confirm",
+              prompt: `Allow ${step.action}${targetLabel} on ${before.origin || before.safeUrl}?`,
+              options: ["Allow action", "Deny"],
+            },
+          ],
+          attachedTab: tab,
+          signal: turnContext?.signal,
+        });
+        settled = true;
+        return qRes.status === "answered" && qRes.reply === "Allow action";
+      } finally {
+        if (!settled && pendingApprovalId && this.approvals?.decline) {
+          await this.approvals.decline(pendingApprovalId, "prompt_aborted").catch(() => {});
+          pendingApprovalId = undefined;
+        }
       }
     };
     if (this.confirmCommitStep) {
@@ -1911,41 +2096,11 @@ export class ToolExecutor {
         approved = true;
       } else {
         const promptReason = `Confirm browser action "${step.action}" on ${before.origin || before.safeUrl}${trustDecision.reason ? ` (${trustDecision.reason})` : ""}.`;
-        await proposeAuditApproval();
-        const qRes = await this.userRequests.requestQuestion({
-          sessionId,
-          toolCallId: turnContext.toolCallId,
-          reason: promptReason,
-          questions: [
-            {
-              id: "trust_confirm",
-              prompt: `Allow ${step.action} on ${before.origin || before.safeUrl}?`,
-              options: ["Allow action", "Deny"],
-            },
-          ],
-          attachedTab: tab,
-          signal: turnContext.signal,
-        });
-        approved = qRes.status === "answered" && qRes.reply === "Allow action";
+        approved = await promptWithPendingCleanup(promptReason, turnContext.toolCallId);
       }
     } else if (permissionMode === "ask_before_action") {
       const promptReason = `Ask before action: confirm "${step.action}" on ${before.origin || before.safeUrl}.`;
-      await proposeAuditApproval();
-      const qRes = await this.userRequests.requestQuestion({
-        sessionId,
-        toolCallId: turnContext?.toolCallId,
-        reason: promptReason,
-        questions: [
-          {
-            id: "trust_confirm",
-            prompt: `Allow ${step.action} on ${before.origin || before.safeUrl}?`,
-            options: ["Allow action", "Deny"],
-          },
-        ],
-        attachedTab: tab,
-        signal: turnContext?.signal,
-      });
-      approved = qRes.status === "answered" && qRes.reply === "Allow action";
+      approved = await promptWithPendingCleanup(promptReason, turnContext?.toolCallId);
     }
     if (!approved) {
       if (pendingApprovalId && this.approvals?.decline) {
@@ -1958,35 +2113,79 @@ export class ToolExecutor {
     }
 
     const assertTargetUnchanged = async () => {
-      if (before.inspected !== null && before.inspected.identity !== null) {
-        const after = await inspectLiveTarget();
-        if (
-          after.origin !== before.origin ||
-          after.safeUrl !== before.safeUrl ||
-          after.inspected?.identity === null ||
-          after.digest !== before.digest
-        ) {
+      const after = await inspectLiveTarget();
+      if (after.origin !== before.origin || after.safeUrl !== before.safeUrl) {
+        throw new BrowserTargetChangedError(
+          "Page origin or URL changed during confirmation.",
+        );
+      }
+      if (before.inspected === null) {
+        if (after.inspected !== null || after.digest !== before.digest) {
           throw new BrowserTargetChangedError(
-            "Target control, form submission destination, or page URL changed during confirmation.",
+            "Target element appeared or changed during confirmation.",
           );
         }
+      } else if (before.inspected.identity === null) {
+        if (after.inspected?.identity !== null || after.digest !== before.digest) {
+          throw new BrowserTargetChangedError(
+            "Target control identity or form destination changed during confirmation.",
+          );
+        }
+      } else if (after.inspected?.identity === null || after.digest !== before.digest) {
+        throw new BrowserTargetChangedError(
+          "Target control, form submission destination, or page URL changed during confirmation.",
+        );
       }
     };
 
-    // Anti-TOCTOU post-confirmation re-check (bound to atomic SQLite approval row when proposed)
-    if (pendingApprovalId && this.approvals?.confirm && this.approvals?.executeConfirmed) {
+    // Anti-TOCTOU post-confirmation re-check bound to atomic SQLite approval row (fail closed)
+    if (pendingApprovalId && this.approvals?.confirm) {
       const confirmed = await this.approvals
         .confirm(pendingApprovalId, { executionTurnId: turnContext?.turnId })
         .catch(() => false);
-      if (confirmed) {
+      if (!confirmed) {
+        await this.approvals.decline?.(pendingApprovalId, "confirm_rejected").catch(() => {});
+        return {
+          approved: false,
+          output: "Approval could not be confirmed (expired, cancelled, or superseded).",
+        };
+      }
+      let capturedPreflightError: unknown;
+      const wrappedPreflight = async () => {
+        try {
+          await assertTargetUnchanged();
+        } catch (err) {
+          capturedPreflightError = err;
+          throw err;
+        }
+      };
+      const approvalStore = this.approvalExecStorage.getStore();
+      if (approvalStore && this.approvals.beginConfirmedExecution) {
+        const begun = await this.approvals.beginConfirmedExecution(pendingApprovalId, {
+          signal: turnContext?.signal,
+          preflight: wrappedPreflight,
+        });
+        if (!("ok" in begun)) {
+          if (capturedPreflightError instanceof BrowserTargetChangedError) {
+            throw capturedPreflightError;
+          }
+          return {
+            approved: false,
+            output: begun.error || `Approval could not be finalized (${begun.status}).`,
+          };
+        }
+        approvalStore.handles.push(begun);
+        return { approved: true };
+      }
+      if (this.approvals.executeConfirmed) {
         const outcome = await this.approvals.executeConfirmed(pendingApprovalId, {
           signal: turnContext?.signal,
-          preflight: assertTargetUnchanged,
+          preflight: wrappedPreflight,
           executor: async () => ({ approved: true }),
         });
         if (outcome.status !== "completed") {
-          if (outcome.error?.includes("browser_target_changed") || outcome.error?.includes("changed during confirmation")) {
-            throw new BrowserTargetChangedError(outcome.error);
+          if (capturedPreflightError instanceof BrowserTargetChangedError) {
+            throw capturedPreflightError;
           }
           return {
             approved: false,
@@ -1995,10 +2194,57 @@ export class ToolExecutor {
         }
         return { approved: true };
       }
+      await this.approvals.decline?.(pendingApprovalId, "missing_execution_verifier").catch(() => {});
+      return {
+        approved: false,
+        output: "Approval execution verifier is unavailable (fail-closed).",
+      };
     }
     await assertTargetUnchanged();
 
     return { approved: true };
+  }
+
+  private async authorizeNonTabAction(
+    actionName: string,
+    summary: string,
+    args: Record<string, unknown>,
+    ctx: { sessionId: string; toolCallId: string; turnId?: string; signal?: AbortSignal },
+  ): Promise<{ approved: true } | { approved: false; output: string }> {
+    const permMode = this.getSettings()?.ai?.permissionMode ?? "ask_necessary";
+    const alwaysConfirmAction =
+      actionName === "cross_origin_exfil_guard" || actionName === "tab_evaluate_sensitive_read";
+    if (permMode === "autopilot" && !alwaysConfirmAction) {
+      return { approved: true };
+    }
+    if (!alwaysConfirmAction && permMode !== "ask_before_action" && this.trustGate && ctx.turnId) {
+      const verdict = await this.trustGate
+        .check(ctx.turnId, actionName, args, ctx.signal)
+        .catch(() => ({ run: false }));
+      if (verdict.run) {
+        return { approved: true };
+      }
+    }
+    const res = await this.userRequests.requestQuestion({
+      sessionId: ctx.sessionId,
+      toolCallId: ctx.toolCallId,
+      reason: summary,
+      questions: [
+        {
+          id: `${actionName}_approval`,
+          prompt: `Allow "${actionName}"?`,
+          options: ["Allow once", "Deny"],
+        },
+      ],
+      signal: ctx.signal,
+    });
+    if (res.status === "answered" && res.reply === "Allow once") {
+      return { approved: true };
+    }
+    return {
+      approved: false,
+      output: `Action "${actionName}" was declined by the user.`,
+    };
   }
 
   private syncAndFormatTabDiff(
@@ -2156,7 +2402,29 @@ export class ToolExecutor {
     const cached = this.resultCache.get(opts.toolCallId);
     if (cached) return cached;
 
-    const result = this.sanitizeResult(await this.executeInner(opts));
+    const approvalStore: { handles: ConfirmedExecutionHandle[]; notRunError?: unknown } = {
+      handles: [],
+    };
+    let rawResult: ToolExecutionOutput;
+    try {
+      rawResult = await this.approvalExecStorage.run(approvalStore, () => this.executeInner(opts));
+    } catch (err) {
+      const notRun = Boolean((err as { notRun?: boolean; code?: string } | null)?.notRun) ||
+        err instanceof BrowserTargetChangedError;
+      for (const h of approvalStore.handles) {
+        await h.fail(err, notRun).catch(() => {});
+      }
+      throw err;
+    }
+    const result = this.sanitizeResult(rawResult);
+    const innerNotRun = approvalStore.notRunError !== undefined;
+    for (const h of approvalStore.handles) {
+      if (result.isError) {
+        await h.fail(approvalStore.notRunError ?? new Error(result.output), innerNotRun).catch(() => {});
+      } else {
+        await h.finish({ ok: true }).catch(() => {});
+      }
+    }
     if (!opts.signal?.aborted) {
       this.resultCache.set(opts.toolCallId, result);
       while (this.resultCache.size > MAX_TOOL_RESULT_CACHE_ENTRIES) {
@@ -2211,6 +2479,9 @@ export class ToolExecutor {
           error: `Tab "${tabId}" was taken over by the user. Wait for hand-back or pick another tab.`,
         };
       }
+    }
+    if ((typeof tab.isInternalPage === "function" && tab.isInternalPage()) || /^vizzard:/i.test(tab.currentUrl || "")) {
+      return { ok: false, error: `Tab "${tabId}" is an internal Vizzard page and cannot be controlled by the agent.` };
     }
     const urlCheck = assertSafeUrlForLLM(tab.currentUrl);
     if (!urlCheck.ok) {
@@ -2375,8 +2646,17 @@ export class ToolExecutor {
       }
 
       if (name === "web_search") {
+        const q = String(input.query ?? "");
+        const exfil = await this.enforceCrossOriginExfilGuard(
+          opts.turnId,
+          undefined,
+          "web_search",
+          `Send web search query (${redactSensitiveUrlParams(q.slice(0, 120))})`,
+          { sessionId, toolCallId: opts.toolCallId, signal },
+        );
+        if (!exfil.ok) return { output: exfil.error, isError: true };
         const res = await searchPublicWeb({
-          query: String(input.query ?? ""),
+          query: q,
           maxResults: typeof input.maxResults === "number" ? input.maxResults : undefined,
           keepOut: this.keepOutStore,
           resolver: this.dnsResolver,
@@ -2387,14 +2667,24 @@ export class ToolExecutor {
       }
 
       if (name === "fetch_content") {
+        const fetchUrl = String(input.url ?? "");
+        const exfil = await this.enforceCrossOriginExfilGuard(
+          opts.turnId,
+          fetchUrl,
+          "fetch_content",
+          `Fetch external URL ${redactSensitiveUrlParams(fetchUrl)}`,
+          { sessionId, toolCallId: opts.toolCallId, signal },
+        );
+        if (!exfil.ok) return { output: exfil.error, isError: true };
         const res = await fetchPublicContent({
-          url: String(input.url ?? ""),
+          url: fetchUrl,
           maxChars: typeof input.maxChars === "number" ? input.maxChars : undefined,
           keepOut: this.keepOutStore,
           resolver: this.dnsResolver,
           fetchFn: this.fetchImpl,
           signal,
         });
+        this.recordTurnOriginRead(opts.turnId, fetchUrl);
         return { output: res.wrapped };
       }
 
@@ -2461,7 +2751,18 @@ export class ToolExecutor {
           await waitForTabReady(tab, 4500, signal);
           const landedCheck = assertSafeUrlForLLM(tab.currentUrl);
           const landedKeepOut = this.keepOutStore?.matchUrl(tab.currentUrl);
-          if (!landedCheck.ok || landedKeepOut || isLiteralPrivateOrLocalUrl(tab.currentUrl)) {
+          const landedAgentGuard =
+            landedCheck.ok && !landedKeepOut && !isLiteralPrivateOrLocalUrl(tab.currentUrl)
+              ? await assertPublicAgentUrl(tab.currentUrl, {
+                  vpnActive: this.isVpnActive?.(),
+                  resolver: this.dnsResolver,
+                  isKeepOutBlocked: (u) => {
+                    const m = this.keepOutStore?.matchUrl(u);
+                    return m ? { blocked: true, pattern: m.pattern } : { blocked: false };
+                  },
+                })
+              : { ok: false as const, reason: "Redirected to a restricted or private address." };
+          if (!landedCheck.ok || landedKeepOut || isLiteralPrivateOrLocalUrl(tab.currentUrl) || !landedAgentGuard.ok) {
             await this.tabPool.closeTab(tab.id).catch(() => {});
             return {
               output: landedKeepOut
@@ -2480,6 +2781,7 @@ export class ToolExecutor {
             typeof tab.agentDOM?.readPage === "function"
           ) {
             const read = await tab.agentDOM.readPage(false, signal, { full: true });
+            this.recordTurnOriginRead(opts.turnId, tab.currentUrl);
             const { safeUrl, snapshotText } = this.syncAndFormatTabDiff(tab, read, true);
             const locationsText = formatElementLocations(read.elements, read.viewport, {
           includeAll: input.includeLocations === true,
@@ -2507,6 +2809,42 @@ export class ToolExecutor {
 
       if (name === "tab_focus") {
         const tabId = String(input.tabId || "");
+        const target = this.tabPool.getTab(tabId);
+        if (!target) {
+          return { output: `tab_gone: Tab ${tabId} not found or closed`, isError: true };
+        }
+        if (
+          (typeof target.isInternalPage === "function" && target.isInternalPage()) ||
+          /^vizzard:/i.test(target.currentUrl || "")
+        ) {
+          return { output: "tab_focus cannot focus internal Vizzard pages.", isError: true };
+        }
+        const activeWs =
+          typeof (this.tabPool as unknown as { getActiveWorkspace?: () => string }).getActiveWorkspace === "function"
+            ? (this.tabPool as unknown as { getActiveWorkspace: () => string }).getActiveWorkspace()
+            : undefined;
+        if (target.workspaceId && isIncognitoWorkspace(target.workspaceId) && (!activeWs || activeWs !== target.workspaceId)) {
+          return { output: "tab_focus cannot focus an Incognito tab from another or unknown workspace.", isError: true };
+        }
+        if (activeWs && target.workspaceId && target.workspaceId !== activeWs) {
+          return { output: "tab_focus cannot focus a tab in another workspace or Incognito session.", isError: true };
+        }
+        if (isSubagentSessionId(sessionId)) {
+          if (pageIsProtected(target.pageControl)) {
+            return { output: `Tab ${tabId} is protected and cannot be focused by a subagent.`, isError: true };
+          }
+          if (target.pageControl.kind === "agent" && target.pageControl.agentId !== sessionId) {
+            return { output: `Tab ${tabId} belongs to another agent and cannot be focused by this subagent.`, isError: true };
+          }
+        }
+        const snapUrl =
+          typeof target.getSnapshot === "function" ? target.getSnapshot()?.url : undefined;
+        if (
+          this.keepOutStore?.isBlocked(target.currentUrl) ||
+          (snapUrl && this.keepOutStore?.isBlocked(snapUrl))
+        ) {
+          return { output: "tab_focus blocked by owner Keep-Out rule.", isError: true };
+        }
         const ok = this.tabPool.focusTab(tabId);
         return ok
           ? { output: `Focused tab ${tabId}` }
@@ -2564,7 +2902,23 @@ export class ToolExecutor {
           await waitForTabReady(resolved.tab, 4500, signal);
           const landedCheck = assertSafeUrlForLLM(resolved.tab.currentUrl);
           const landedKeepOut = this.keepOutStore?.matchUrl(resolved.tab.currentUrl);
-          if (!landedCheck.ok || landedKeepOut || isLiteralPrivateOrLocalUrl(resolved.tab.currentUrl)) {
+          const landedAgentGuard =
+            landedCheck.ok && !landedKeepOut && !isLiteralPrivateOrLocalUrl(resolved.tab.currentUrl)
+              ? await assertPublicAgentUrl(resolved.tab.currentUrl, {
+                  vpnActive: this.isVpnActive?.(),
+                  resolver: this.dnsResolver,
+                  isKeepOutBlocked: (u) => {
+                    const m = this.keepOutStore?.matchUrl(u);
+                    return m ? { blocked: true, pattern: m.pattern } : { blocked: false };
+                  },
+                })
+              : { ok: false as const, reason: "Redirected to a restricted or private address." };
+          if (!landedCheck.ok || landedKeepOut || isLiteralPrivateOrLocalUrl(resolved.tab.currentUrl) || !landedAgentGuard.ok) {
+            const wc = resolved.tab.view?.webContents;
+            if (wc && !wc.isDestroyed() && typeof wc.stop === "function") wc.stop();
+            this.tabPool.navigateTab(resolved.tab.id, "about:blank");
+            this.pageDiffer.reset(resolved.tab.id);
+            resolved.tab.agentDOM.resetDiffState?.();
             resolved.tab.releaseAgentDrive?.();
             return {
               output: landedKeepOut
@@ -2583,6 +2937,7 @@ export class ToolExecutor {
             typeof resolved.tab.agentDOM?.readPage === "function"
           ) {
             const read = await resolved.tab.agentDOM.readPage(false, signal, { full: true });
+            this.recordTurnOriginRead(opts.turnId, resolved.tab.currentUrl);
             const { snapshotText } = this.syncAndFormatTabDiff(resolved.tab, read, true);
             const locationsText = formatElementLocations(read.elements, read.viewport, {
           includeAll: input.includeLocations === true,
@@ -2639,24 +2994,25 @@ export class ToolExecutor {
           typeof input.selector === "string" && input.selector.trim()
             ? input.selector.trim()
             : undefined;
+        const offsetNum = typeof input.offset === "number" && input.offset > 0 ? input.offset : 0;
         const read = await resolved.tab.agentDOM.readPage(
           shotMode,
           signal,
           {
             full: input.full !== false,
-            offset: typeof input.offset === "number" ? input.offset : 0,
+            offset: offsetNum,
             ...(selectorStr ? { selector: selectorStr } : {}),
             ...(!wantsDiff && filterStr ? { filter: filterStr } : {}),
             ...(!wantsDiff && maxDepth !== undefined ? { maxDepth } : {}),
             ...(!wantsDiff && compact ? { compact } : {}),
           },
         );
-        const isFilteredRead = Boolean(
-          selectorStr || filterStr || maxDepth !== undefined || compact,
+        const isPartialRead = Boolean(
+          selectorStr || filterStr || maxDepth !== undefined || compact || offsetNum > 0 || input.full === false,
         );
         const rawSnapshotText = read.formattedSnapshot ?? read.summaryLines.join("\n");
         const { diffOut, safeUrl, snapshotText } =
-          (isFilteredRead && !wantsDiff) || (selectorStr && wantsDiff)
+          (isPartialRead && !wantsDiff) || ((selectorStr || offsetNum > 0 || input.full === false) && wantsDiff)
             ? {
                 safeUrl: redactSensitiveUrlParams(read.url),
                 snapshotText: rawSnapshotText,
@@ -2668,6 +3024,7 @@ export class ToolExecutor {
               }
             : this.syncAndFormatTabDiff(resolved.tab, read, !wantsDiff);
 
+        this.recordTurnOriginRead(opts.turnId, safeUrl);
         if (wantsDiff) {
           if (diffOut.kind === "unchanged" && !navErrorBanner) {
             let safeOriginPath = safeUrl;
@@ -2775,53 +3132,30 @@ export class ToolExecutor {
           };
         }
 
-        const isReadOnlyTool =
-          selected.annotations?.readOnlyHint === true ||
-          (selected.source === "declarative" &&
-            !allowSubmit &&
-            !selected.autoSubmit) ||
-          (selected.source === "declarative" &&
-            selected.autoSubmit === true &&
-            (selected.method || "get").toLowerCase() === "get");
-
-        if (!isReadOnlyTool) {
-          const permMode = this.getSettings()?.ai?.permissionMode ?? "ask_necessary";
-          if (permMode !== "autopilot") {
-            let approved = false;
-            if (permMode !== "ask_before_action" && this.trustGate && opts.turnId) {
-              const trustVerdict = await this.trustGate
-                .check(opts.turnId, `webmcp_${toolName}`, {
-                  url: redactSensitiveUrlParams(resolved.tab.currentUrl),
-                  toolName,
-                  arguments: args,
-                }, signal)
-                .catch(() => ({ run: false }));
-              approved = trustVerdict.run;
-            }
-            if (!approved) {
-              const argPreview = JSON.stringify(args).slice(0, 300);
-              const res = await this.userRequests.requestQuestion({
-                sessionId,
-                toolCallId: opts.toolCallId,
-                reason: `Page WebMCP tool "${toolName}" on ${resolved.tab.currentUrl} wants to run${argPreview && argPreview !== "{}" ? ` with ${argPreview}` : ""}.`,
-                questions: [
-                  {
-                    id: "webmcp_approval",
-                    prompt: `Allow page WebMCP action "${toolName}"?`,
-                    options: ["Allow once", "Deny"],
-                  },
-                ],
-                signal,
-              });
-              approved = res.status === "answered" && res.reply === "Allow once";
-            }
-            if (!approved) {
-              return {
-                output: `WebMCP action "${toolName}" was declined by the user.`,
-                isError: true,
-              };
-            }
-          }
+        // Never trust page-supplied readOnlyHint or toolautosubmit method="get" to skip approval.
+        const safeUrl = redactSensitiveUrlParams(resolved.tab.currentUrl);
+        const argPreview = redactSecretText(JSON.stringify(args), this.getSecrets?.() ?? []).slice(0, 800);
+        const webMcpAuth = await this.authorizeNonTabAction(
+          "tab_webmcp_call",
+          `Page WebMCP tool "${toolName}" on ${safeUrl} wants to run${argPreview && argPreview !== "{}" ? ` with ${argPreview}` : ""}.`,
+          { url: safeUrl, toolName, arguments: args },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!webMcpAuth.approved) {
+          return {
+            output: `WebMCP action "${toolName}" was declined by the user.`,
+            isError: true,
+          };
+        }
+        const webMcpExfil = await this.enforceCrossOriginExfilGuard(
+          opts.turnId,
+          resolved.tab.currentUrl,
+          "tab_webmcp_call",
+          `Call WebMCP tool "${toolName}" on ${safeUrl}`,
+          { sessionId, toolCallId: opts.toolCallId, signal },
+        );
+        if (!webMcpExfil.ok) {
+          return { output: webMcpExfil.error, isError: true };
         }
 
         const rate = await this.rateLimiter.waitForTurn(
@@ -2829,16 +3163,21 @@ export class ToolExecutor {
           this.getSettings().ai.rateLimiterEnabled,
           signal,
         );
-        void rate;
-        const result = await invokeTabWebMcpTool(
-          resolved.tab.view.webContents,
-          selected,
-          args,
-          { allowSubmit: allowSubmit || selected.autoSubmit === true },
-        );
+        let result: Awaited<ReturnType<typeof invokeTabWebMcpTool>>;
+        try {
+          result = await invokeTabWebMcpTool(
+            resolved.tab.view.webContents,
+            selected,
+            args,
+            { allowSubmit: allowSubmit || selected.autoSubmit === true },
+          );
+        } finally {
+          rate.release();
+        }
         if (result.isError) {
           return { output: result.output, isError: true };
         }
+        this.recordTurnOriginRead(opts.turnId, safeUrl);
         return {
           output: wrapUntrusted(`webmcp_${toolName}`, result.output),
         };
@@ -2886,6 +3225,7 @@ export class ToolExecutor {
           );
         }
         const baseHeader = `Captured ${shot.cropOffset ? "cropped " : ""}viewport screenshot of tab ${resolved.tab.id} (${snap.title || "Untitled"}, ${redactSensitiveUrlParams(snap.url)}) [${shot.width}x${shot.height} CSS px; 0,0 = ${shot.cropOffset ? "crop top-left" : "webpage top-left excluding browser sidebars/toolbars"}].`;
+        this.recordTurnOriginRead(opts.turnId, snap.url);
         return {
           output: extraParts.length > 0 ? `${baseHeader}\n\n${extraParts.join("\n")}` : baseHeader,
           screenshotBase64: shot.base64,
@@ -2896,6 +3236,7 @@ export class ToolExecutor {
         const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
         if (!resolved.ok) return { output: resolved.error, isError: true };
         const md = await resolved.tab.extractMarkdown();
+        this.recordTurnOriginRead(opts.turnId, resolved.tab.currentUrl);
         return { output: wrapUntrusted("markdown", md) };
       }
 
@@ -3033,6 +3374,7 @@ export class ToolExecutor {
         );
         const offsetX = typeof input.offsetX === "number" ? input.offsetX : 0;
         const offsetY = typeof input.offsetY === "number" ? input.offsetY : 0;
+        const clickHandleStart = this.approvalExecStorage.getStore()?.handles.length ?? 0;
         const commit = await this.verifyCommit(
           resolved.tab,
           {
@@ -3073,10 +3415,36 @@ export class ToolExecutor {
               );
         } catch (err) {
           if (usedCached && cachedEntry) {
+            // Settle target A's approval handle immediately with target A's own error before healing to target B.
+            const storeA = this.approvalExecStorage.getStore();
+            if (storeA) {
+              const handlesA = storeA.handles.splice(clickHandleStart);
+              const errANotRun =
+                Boolean((err as { notRun?: boolean } | null)?.notRun) ||
+                err instanceof BrowserTargetChangedError;
+              for (const h of handlesA) {
+                await h.fail(err, errANotRun).catch(() => {});
+              }
+            }
             this.actionCache.recordOutcome(cachedEntry.id, false);
             if (!hasExplicitLocator) throw err;
             await resolved.tab.agentDOM.readPage(false, signal).catch(() => null);
             target = await resolveFlexibleTabTarget(resolved.tab, workingInput, signal);
+            const healedCommit = await this.verifyCommit(
+              resolved.tab,
+              {
+                action: "click",
+                selector: target.elementId ?? target.selector,
+                ...(typeof target.x === "number" ? { x: target.x + offsetX } : {}),
+                ...(typeof target.y === "number" ? { y: target.y + offsetY } : {}),
+              },
+              sessionId,
+              false,
+              { turnId: opts.turnId, toolCallId: opts.toolCallId, signal },
+            );
+            if (!healedCommit.approved) {
+              return { output: String(healedCommit.output), isError: true };
+            }
             usedCached = false;
             cacheNote = " [Action cache healed]";
             clickRes = target.elementId
@@ -3291,7 +3659,7 @@ export class ToolExecutor {
 
         const isCommitAction = action !== "move" && action !== "wheel";
         if (isCommitAction) {
-          const commit = await this.verifyCommit(
+        const commit = await this.verifyCommit(
             resolved.tab,
             {
               action: action === "drag" ? "drag" : "click",
@@ -3484,7 +3852,7 @@ export class ToolExecutor {
         const elementId = resolveToolElementRef(resolved.tab, input);
         const mutating = ["cut", "paste", "delete", "clear", "replace_selection"].includes(action);
         if (mutating) {
-          const commit = await this.verifyCommit(
+        const commit = await this.verifyCommit(
             resolved.tab,
             { action: "type", selector: elementId, text: String(input.text ?? action) },
             sessionId,
@@ -3677,7 +4045,7 @@ export class ToolExecutor {
           (gesture === "drag_to_percent" || gesture === "double_click_and_drag" || gesture === "press_and_drag") &&
           targetKind === "scrollbar";
         if (!isScrollOnlyGesture) {
-          const commit = await this.verifyCommit(
+        const commit = await this.verifyCommit(
             resolved.tab,
             {
               action: gesture.includes("drag") ? "drag" : "click",
@@ -3808,7 +4176,7 @@ export class ToolExecutor {
               targetUrl = href;
             }
           } else {
-            const commit = await this.verifyCommit(
+        const commit = await this.verifyCommit(
               resolved.tab,
               { action: "click", selector: elementRef },
               sessionId,
@@ -3904,11 +4272,17 @@ export class ToolExecutor {
               }
               const dlItem = await itemPromise;
               const assertDownloadUrlAllowed = (raw: string) => {
-                const trimmed = raw.trim();
-                if (!trimmed || trimmed.startsWith("data:")) return;
-                const checkUrl = trimmed.startsWith("blob:")
-                  ? trimmed.slice("blob:".length)
-                  : trimmed;
+                let checkUrl = raw.trim();
+                for (let i = 0; i < 4; i += 1) {
+                  if (/^(?:blob|view-source):/i.test(checkUrl)) {
+                    checkUrl = checkUrl.replace(/^(?:blob|view-source):/i, "");
+                  } else {
+                    break;
+                  }
+                }
+                if (!checkUrl || /^data:/i.test(checkUrl)) {
+                  throw new Error("Data URI downloads are blocked for agent actions.");
+                }
                 const check = assertSafeUrlForLLM(checkUrl);
                 if (!check.ok) {
                   throw new Error(check.reason || "Blocked unsafe download URL.");
@@ -4010,6 +4384,15 @@ export class ToolExecutor {
           : await verifyDownloadUrl(targetUrl);
         if (!safeCheck.ok) {
           return { output: safeCheck.reason, isError: true };
+        }
+        const dlAuth = await this.authorizeNonTabAction(
+          "tab_download",
+          `Download ${wantedName ? `"${wantedName}" from ` : ""}${redactSensitiveUrlParams(safeCheck.normalized)}`,
+          { url: safeCheck.normalized, ...(wantedName ? { name: wantedName } : {}) },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!dlAuth.approved) {
+          return { output: dlAuth.output, isError: true };
         }
         const rate = await this.rateLimiter.waitForTurn(
           blobOrigin ?? safeCheck.normalized,
@@ -4164,50 +4547,97 @@ export class ToolExecutor {
           return { output: "Provide a valid file input ref, accessible role/name, CSS selector, and filePath/filePaths.", isError: true };
         }
         const localKeepOutHints = this.keepOutStore?.listScopeHints?.("local") ?? [];
-        const resolvedPaths: string[] = [];
-        for (const rawPath of rawPaths) {
-          const resolvedPath = path.resolve(rawPath);
-          const st = await fsp.lstat(resolvedPath).catch(() => null);
-          if (!st) {
-            return { output: `file_not_found: Upload file does not exist (${path.basename(resolvedPath)}).`, isError: true };
+        const normalizeLocalForCompare = (raw: string): string => {
+          let s = raw.trim().replace(/\\/g, "/");
+          // Strip sequentially so combined prefixes like \\?\UNC\localhost\c$\... normalize cleanly.
+          if (/^\/\/\?\/UNC\//i.test(s)) {
+            s = `//${s.slice(8)}`;
           }
-          if (st.isSymbolicLink()) {
-            return { output: `symlink_blocked: Upload path must not be a symlink (${path.basename(resolvedPath)}).`, isError: true };
+          if (/^\/\/[?.]\/([a-z]:\/)/i.test(s)) {
+            s = s.slice(4);
           }
-          const canonicalPath = await fsp.realpath(resolvedPath).catch(() => null);
-          if (!canonicalPath) {
-            return { output: `file_not_found: Could not resolve canonical upload path (${path.basename(resolvedPath)}).`, isError: true };
+          const adminShare = /^\/\/(?:localhost|127\.0\.0\.1|\[::1\])\/([a-z])\$\//i.exec(s);
+          if (adminShare) {
+            s = `${adminShare[1]!}:/${s.slice(adminShare[0].length)}`;
           }
-          // Walk ancestors via lstat so Windows 8.3 short paths (e.g. KRISHN~1) are not misclassified
-          // as symlinks while any symlink or junction directory/file along the path is blocked.
-          let ancestorDir = path.dirname(resolvedPath);
-          while (true) {
-            const ancestorStat = await fsp.lstat(ancestorDir).catch(() => null);
-            if (ancestorStat?.isSymbolicLink()) {
-              return { output: `symlink_blocked: Upload path traverses a symlink ancestor (${path.basename(resolvedPath)}).`, isError: true };
+          if (s.length > 1) s = s.replace(/\/+$/, "");
+          return s.toLowerCase();
+        };
+        const matchesLocalKeepOutHint = (candidatePath: string, rawHint: string): boolean => {
+          const normCandidate = normalizeLocalForCompare(candidatePath) || "/";
+          const pat = normalizeLocalForCompare(rawHint);
+          if (!pat) return false;
+          if (pat === "/") return normCandidate.startsWith("/");
+          const isAbsoluteHint = pat.startsWith("/") || /^[a-z]:(\/|$)/.test(pat);
+          if (isAbsoluteHint) {
+            return normCandidate === pat || normCandidate.startsWith(`${pat}/`);
+          }
+          return (
+            normCandidate === pat ||
+            normCandidate.startsWith(`${pat}/`) ||
+            normCandidate.endsWith(`/${pat}`) ||
+            normCandidate.includes(`/${pat}/`)
+          );
+        };
+        const verifyUploadPaths = async (
+          pathsToCheck: string[],
+        ): Promise<
+          | { ok: true; verified: Array<{ resolvedPath: string; canonicalPath: string }> }
+          | { ok: false; output: string }
+        > => {
+          const verified: Array<{ resolvedPath: string; canonicalPath: string }> = [];
+          for (const rawPath of pathsToCheck) {
+            const resolvedPath = path.resolve(rawPath);
+            const st = await fsp.lstat(resolvedPath).catch(() => null);
+            if (!st) {
+              return { ok: false, output: `file_not_found: Upload file does not exist (${path.basename(resolvedPath)}).` };
             }
-            const parentDir = path.dirname(ancestorDir);
-            if (parentDir === ancestorDir) break;
-            ancestorDir = parentDir;
+            if (st.isSymbolicLink()) {
+              return { ok: false, output: `symlink_blocked: Upload path must not be a symlink (${path.basename(resolvedPath)}).` };
+            }
+            const canonicalPath = await fsp.realpath(resolvedPath).catch(() => null);
+            if (!canonicalPath) {
+              return { ok: false, output: `file_not_found: Could not resolve canonical upload path (${path.basename(resolvedPath)}).` };
+            }
+            const canonicalStat = await fsp.lstat(canonicalPath).catch(() => null);
+            if (!canonicalStat || canonicalStat.isSymbolicLink()) {
+              return { ok: false, output: `symlink_blocked: Canonical upload path could not be verified as a regular file (${path.basename(resolvedPath)}).` };
+            }
+            let ancestorDir = path.dirname(resolvedPath);
+            while (true) {
+              const ancestorStat = await fsp.lstat(ancestorDir).catch(() => null);
+              if (!ancestorStat) {
+                return { ok: false, output: `path_unverifiable: Could not verify upload ancestor directory (${path.basename(resolvedPath)}).` };
+              }
+              if (ancestorStat.isSymbolicLink()) {
+                return { ok: false, output: `symlink_blocked: Upload path traverses a symlink ancestor (${path.basename(resolvedPath)}).` };
+              }
+              const parentDir = path.dirname(ancestorDir);
+              if (parentDir === ancestorDir) break;
+              ancestorDir = parentDir;
+            }
+            if (
+              localKeepOutHints.some(
+                (hint) =>
+                  matchesLocalKeepOutHint(canonicalPath, hint.entry) ||
+                  matchesLocalKeepOutHint(resolvedPath, hint.entry),
+              )
+            ) {
+              return { ok: false, output: `keep_out_blocked: Upload path is protected by a local Keep-Out rule (${path.basename(resolvedPath)}).` };
+            }
+            if (!st.isFile() || !canonicalStat.isFile() || canonicalStat.size < 1) {
+              return { ok: false, output: `file_not_found: Upload path must be a non-empty regular file (${path.basename(resolvedPath)}).` };
+            }
+            if (canonicalStat.size > MAX_BROWSER_DOWNLOAD_BYTES) {
+              return { ok: false, output: `file_too_large: Upload file exceeds 50 MiB limit (${path.basename(resolvedPath)}).` };
+            }
+            verified.push({ resolvedPath, canonicalPath });
           }
-          const normCanonical = process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath;
-          const normHintPath = normCanonical.replace(/\\/g, "/");
-          if (
-            localKeepOutHints.some((hint) => {
-              const pat = hint.entry.trim().toLowerCase().replace(/\\/g, "/");
-              return pat.length > 0 && normHintPath.includes(pat);
-            })
-          ) {
-            return { output: `keep_out_blocked: Upload path is protected by a local Keep-Out rule (${path.basename(resolvedPath)}).`, isError: true };
-          }
-          if (!st.isFile() || st.size < 1) {
-            return { output: `file_not_found: Upload path must be a non-empty regular file (${path.basename(resolvedPath)}).`, isError: true };
-          }
-          if (st.size > MAX_BROWSER_DOWNLOAD_BYTES) {
-            return { output: `file_too_large: Upload file exceeds 50 MiB limit (${path.basename(resolvedPath)}).`, isError: true };
-          }
-          resolvedPaths.push(resolvedPath);
-        }
+          return { ok: true, verified };
+        };
+        const preCheck = await verifyUploadPaths(rawPaths);
+        if (!preCheck.ok) return { output: preCheck.output, isError: true };
+        const resolvedPaths = preCheck.verified.map((v) => v.resolvedPath);
         const commit = await this.verifyCommit(
           resolved.tab,
           { action: "upload", selector: target },
@@ -4217,6 +4647,21 @@ export class ToolExecutor {
         );
         if (!commit.approved) {
           return { output: String(commit.output), isError: true };
+        }
+        // Re-verify immediately after approval to close the symlink/Keep-Out TOCTOU window.
+        const postCheck = await verifyUploadPaths(rawPaths);
+        if (!postCheck.ok) {
+          const store = this.approvalExecStorage.getStore();
+          if (store) store.notRunError = Object.assign(new Error(postCheck.output), { notRun: true });
+          return { output: postCheck.output, isError: true };
+        }
+        for (let i = 0; i < preCheck.verified.length; i += 1) {
+          if (preCheck.verified[i]!.canonicalPath !== postCheck.verified[i]!.canonicalPath) {
+            const msg = "browser_target_changed: Upload file changed during confirmation.";
+            const store = this.approvalExecStorage.getStore();
+            if (store) store.notRunError = Object.assign(new Error(msg), { notRun: true });
+            return { output: msg, isError: true };
+          }
         }
         const res = await resolved.tab.agentDOM.uploadFile(target, resolvedPaths, {
           expectedVersion:
@@ -4250,11 +4695,28 @@ export class ToolExecutor {
         const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
         if (!resolved.ok) return { output: resolved.error, isError: true };
         const script = String(input.script ?? "");
+        const evalPermMode = this.getSettings()?.ai?.permissionMode ?? "ask_necessary";
+        const accessesSensitiveState =
+          /(?:cookie|localStorage|sessionStorage|indexedDB|caches|navigator\s*(?:\.\s*credentials|\[\s*['"]credentials['"])|PasswordCredential|PublicKeyCredential|window\s*(?:\.\s*opener|\[\s*['"]opener['"])|(?:parent|top)\s*(?:\.\s*document|\[\s*['"]document['"])|getOwnPropertyDescriptor|\beval\s*\(|\bnew\s+Function\b|\bfetch\s*\(|XMLHttpRequest|sendBeacon|\bWebSocket\b)/i.test(
+            script,
+          );
+        if (evalPermMode === "ask_before_action" || accessesSensitiveState) {
+          const evalAuth = await this.authorizeNonTabAction(
+            accessesSensitiveState ? "tab_evaluate_sensitive_read" : "tab_evaluate",
+            `Evaluate script on ${redactSensitiveUrlParams(resolved.tab.currentUrl)}.`,
+            { url: resolved.tab.currentUrl, scriptPreview: script.slice(0, 300) },
+            { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+          );
+          if (!evalAuth.approved) {
+            return { output: evalAuth.output, isError: true };
+          }
+        }
         try {
           const readOnlyRes = await resolved.tab.agentDOM.evaluateScript(script, {
             readOnly: true,
             signal,
           });
+          this.recordTurnOriginRead(opts.turnId, resolved.tab.currentUrl);
           return { output: wrapUntrusted("script_result", readOnlyRes.text) };
         } catch (err) {
           if (!(err instanceof BrowserScriptWritesError)) {
@@ -4274,6 +4736,7 @@ export class ToolExecutor {
             readOnly: false,
             signal,
           });
+          this.recordTurnOriginRead(opts.turnId, resolved.tab.currentUrl);
           return { output: wrapUntrusted("script_result", mutatingRes.text) };
         }
       }
@@ -4301,8 +4764,20 @@ export class ToolExecutor {
           if (qRes.status !== "answered" || qRes.reply !== "Allow action") {
             return { output: "Browser script cancelled by owner (Ask before action).", isError: true };
           }
+        } else if (permMode !== "autopilot") {
+          const runAuth = await this.authorizeNonTabAction(
+            "tab_run",
+            `Run multi-step browser script on ${redactSensitiveUrlParams(resolved.tab.currentUrl)}.`,
+            { url: resolved.tab.currentUrl, codePreview: code.slice(0, 300) },
+            { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+          );
+          if (!runAuth.approved) {
+            return { output: runAuth.output, isError: true };
+          }
         }
         let activeTab: TabRuntime = resolved.tab;
+        const rootWorkspaceId = resolved.tab.workspaceId;
+        const rootIsIncognito = isIncognitoWorkspace(rootWorkspaceId);
 
         const readObs = async (
           targetTab: TabRuntime,
@@ -4314,11 +4789,21 @@ export class ToolExecutor {
             full: fullSnapshot,
             ...(selectorScope ? { selector: selectorScope } : {}),
           });
+          if (selectorScope || !fullSnapshot) {
+            const safeUrl = redactSensitiveUrlParams(read.url);
+            const rawSnapshotText = read.formattedSnapshot ?? read.summaryLines.join("\n");
+            this.recordTurnOriginRead(opts.turnId, safeUrl);
+            return {
+              url: safeUrl,
+              text: `URL: ${safeUrl}\nTitle: ${read.title}\nInteractive elements (${read.elements.length}):\n${rawSnapshotText || "(none)"}\nVisible page text excerpt:\n${read.textSnippet}`,
+            };
+          }
           const { diffOut, safeUrl } = this.syncAndFormatTabDiff(
             targetTab,
             read,
             fullSnapshot,
           );
+          this.recordTurnOriginRead(opts.turnId, safeUrl);
           return { url: safeUrl, text: diffOut.text };
         };
 
@@ -4343,13 +4828,81 @@ export class ToolExecutor {
             },
           act: async (step, started, optsAct) => {
             const stepSig = optsAct?.signal ?? signal;
+            const approvalStoreForRun = this.approvalExecStorage.getStore();
+            const stepHandleStart = approvalStoreForRun?.handles.length ?? 0;
+            const settleStepHandles = async (err?: unknown) => {
+              if (!approvalStoreForRun) return;
+              const stepHandles = approvalStoreForRun.handles.splice(stepHandleStart);
+              const notRun =
+                Boolean((err as { notRun?: boolean } | null)?.notRun) ||
+                err instanceof BrowserTargetChangedError;
+              for (const h of stepHandles) {
+                if (err === undefined) await h.finish({ ok: true }).catch(() => {});
+                else await h.fail(err, notRun).catch(() => {});
+              }
+            };
+            const assertLandedUrlSafe = async (targetTab: TabRuntime) => {
+              const wc = targetTab.view?.webContents;
+              const liveUrl =
+                wc && !wc.isDestroyed() && typeof wc.getURL === "function" && wc.getURL()
+                  ? wc.getURL()
+                  : targetTab.currentUrl;
+              const landedCheck = assertSafeUrlForLLM(liveUrl);
+              const landedKeepOut = this.keepOutStore?.matchUrl(liveUrl);
+              const landedAgentGuard =
+                landedCheck.ok && !landedKeepOut && !isLiteralPrivateOrLocalUrl(liveUrl)
+                  ? await assertPublicAgentUrl(liveUrl, {
+                      vpnActive: this.isVpnActive?.(),
+                      resolver: this.dnsResolver,
+                      isKeepOutBlocked: (u) => {
+                        const m = this.keepOutStore?.matchUrl(u);
+                        return m ? { blocked: true, pattern: m.pattern } : { blocked: false };
+                      },
+                    })
+                  : { ok: false as const, reason: "Redirected to a restricted or private address." };
+              if (
+                !landedCheck.ok ||
+                landedKeepOut ||
+                isLiteralPrivateOrLocalUrl(liveUrl) ||
+                !landedAgentGuard.ok
+              ) {
+                if (wc && !wc.isDestroyed() && typeof wc.stop === "function") wc.stop();
+                this.tabPool.navigateTab(targetTab.id, "about:blank");
+                this.pageDiffer.reset(targetTab.id);
+                targetTab.agentDOM.resetDiffState?.();
+                throw new Error(
+                  landedKeepOut
+                    ? `Navigation redirected to owner Keep-Out rule "${landedKeepOut.pattern}" and was blocked.`
+                    : "Navigation redirected to a restricted or private address and was blocked.",
+                );
+              }
+            };
+            try {
             if (step.action === "evaluate") {
+              const stepScript = step.script ?? "";
+              const stepSensitive =
+                /(?:cookie|localStorage|sessionStorage|indexedDB|caches|navigator\s*(?:\.\s*credentials|\[\s*['"]credentials['"])|PasswordCredential|PublicKeyCredential|window\s*(?:\.\s*opener|\[\s*['"]opener['"])|(?:parent|top)\s*(?:\.\s*document|\[\s*['"]document['"])|getOwnPropertyDescriptor|\beval\s*\(|\bnew\s+Function\b|\bfetch\s*\(|XMLHttpRequest|sendBeacon|\bWebSocket\b)/i.test(
+                  stepScript,
+                );
+              if (stepSensitive) {
+                const evalAuth = await this.authorizeNonTabAction(
+                  "tab_evaluate_sensitive_read",
+                  `Evaluate sensitive-state script inside tab_run on ${redactSensitiveUrlParams(activeTab.currentUrl)}.`,
+                  { url: activeTab.currentUrl, scriptPreview: stepScript.slice(0, 300) },
+                  { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal: stepSig },
+                );
+                if (!evalAuth.approved) {
+                  return { output: evalAuth.output };
+                }
+              }
               try {
                 started?.();
-                const ro = await activeTab.agentDOM.evaluateScript(step.script ?? "", {
+                const ro = await activeTab.agentDOM.evaluateScript(stepScript, {
                   readOnly: true,
                   signal: stepSig,
                 });
+                await assertLandedUrlSafe(activeTab);
+                this.recordTurnOriginRead(opts.turnId, activeTab.currentUrl);
                 return { page: { url: activeTab.currentUrl, text: ro.text } };
               } catch (err) {
                 if (!(err instanceof BrowserScriptWritesError)) {
@@ -4364,16 +4917,18 @@ export class ToolExecutor {
                   return { output: commit.output };
                 }
                 started?.();
-                const mut = await activeTab.agentDOM.evaluateScript(step.script ?? "", {
+                const mut = await activeTab.agentDOM.evaluateScript(stepScript, {
                   readOnly: false,
                   signal: stepSig,
                 });
+                await assertLandedUrlSafe(activeTab);
+                this.recordTurnOriginRead(opts.turnId, activeTab.currentUrl);
                 return { page: { url: activeTab.currentUrl, text: mut.text } };
               }
             }
 
             if (stepCommitsState(step)) {
-              const commit = await this.verifyCommit(activeTab, step, sessionId, false, {
+        const commit = await this.verifyCommit(activeTab, step, sessionId, false, {
                 turnId: opts.turnId,
                 toolCallId: opts.toolCallId,
                 signal: stepSig,
@@ -4391,6 +4946,14 @@ export class ToolExecutor {
               case "open": {
                 const check = assertSafeUrlForLLM(String(step.url ?? ""));
                 if (!check.ok) throw new Error(check.reason);
+                const exfil = await this.enforceCrossOriginExfilGuard(
+                  opts.turnId,
+                  check.normalized,
+                  "tab_run.open",
+                  `Navigate tab_run to ${redactSensitiveUrlParams(check.normalized)}`,
+                  { sessionId, toolCallId: opts.toolCallId, signal: stepSig },
+                );
+                if (!exfil.ok) throw new Error(exfil.error);
                 const agentGuard = await assertPublicAgentUrl(check.normalized, {
                   vpnActive: this.isVpnActive?.(),
                   resolver: this.dnsResolver,
@@ -4403,7 +4966,8 @@ export class ToolExecutor {
                 this.pageDiffer.reset(activeTab.id);
                 activeTab.agentDOM.resetDiffState?.();
                 this.tabPool.navigateTab(activeTab.id, check.normalized);
-                await waitForTabReady(activeTab, step.waitMs ?? 4500, stepSig);
+                await waitForTabReady(activeTab, step.waitMs ?? 4500, stepSig, true);
+                await assertLandedUrlSafe(activeTab);
                 return { page: await readObs(activeTab, false, stepSig!) };
               }
               case "snapshot": {
@@ -4444,6 +5008,7 @@ export class ToolExecutor {
                 } else {
                   throw new Error("Click step requires a selector, target object ({ role, name, text }), or (x, y) coordinates.");
                 }
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "fill":
@@ -4490,6 +5055,7 @@ export class ToolExecutor {
                   step.text ?? "",
                   targetEntry?.isSensitive,
                 );
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "press": {
@@ -4500,6 +5066,7 @@ export class ToolExecutor {
                   }),
                 );
                 this.recordTypedInput(activeTab, "press", step.key ?? "");
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "select": {
@@ -4511,6 +5078,7 @@ export class ToolExecutor {
                   ),
                 );
                 this.recordTypedInput(activeTab, "select", step.option ?? "");
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "check":
@@ -4522,6 +5090,7 @@ export class ToolExecutor {
                     { signal: stepSig },
                   ),
                 );
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "hover": {
@@ -4558,6 +5127,7 @@ export class ToolExecutor {
                     stepSig,
                   ),
                 );
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "drag": {
@@ -4568,6 +5138,7 @@ export class ToolExecutor {
                     { signal: stepSig },
                   ),
                 );
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "interact": {
@@ -4595,6 +5166,7 @@ export class ToolExecutor {
                     signal: stepSig,
                   }),
                 );
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: "" } };
               }
               case "scrollUntil": {
@@ -4607,6 +5179,8 @@ export class ToolExecutor {
                   selector: step.selector,
                   signal: stepSig,
                 });
+                await assertLandedUrlSafe(activeTab);
+                this.recordTurnOriginRead(opts.turnId, activeTab.currentUrl);
                 return {
                   page: {
                     url: activeTab.currentUrl,
@@ -4630,22 +5204,25 @@ export class ToolExecutor {
                 this.pageDiffer.reset(activeTab.id);
                 activeTab.agentDOM.resetDiffState?.();
                 activeTab.goBack();
-                await waitForTabReady(activeTab, 4500, stepSig);
-                return { page: { url: activeTab.currentUrl, text: "" } };
+                await waitForTabReady(activeTab, 4500, stepSig, true);
+                await assertLandedUrlSafe(activeTab);
+                return { page: { url: redactSensitiveUrlParams(activeTab.currentUrl), text: "" } };
               }
               case "forward": {
                 this.pageDiffer.reset(activeTab.id);
                 activeTab.agentDOM.resetDiffState?.();
                 activeTab.goForward();
-                await waitForTabReady(activeTab, 4500, stepSig);
-                return { page: { url: activeTab.currentUrl, text: "" } };
+                await waitForTabReady(activeTab, 4500, stepSig, true);
+                await assertLandedUrlSafe(activeTab);
+                return { page: { url: redactSensitiveUrlParams(activeTab.currentUrl), text: "" } };
               }
               case "reload": {
                 this.pageDiffer.reset(activeTab.id);
                 activeTab.agentDOM.resetDiffState?.();
                 activeTab.reload();
-                await waitForTabReady(activeTab, 4500, stepSig);
-                return { page: { url: activeTab.currentUrl, text: "" } };
+                await waitForTabReady(activeTab, 4500, stepSig, true);
+                await assertLandedUrlSafe(activeTab);
+                return { page: { url: redactSensitiveUrlParams(activeTab.currentUrl), text: "" } };
               }
               case "wait": {
                 const w = await activeTab.agentDOM.waitFor(
@@ -4665,6 +5242,8 @@ export class ToolExecutor {
                   .listTabs()
                   .filter(
                     (t) =>
+                      t.workspaceId === rootWorkspaceId &&
+                      (rootIsIncognito || !isIncognitoWorkspace(t.workspaceId)) &&
                       !this.keepOutStore?.isBlocked(t.getSnapshot().url) &&
                       !this.keepOutStore?.isBlocked(t.currentUrl),
                   )
@@ -4677,6 +5256,30 @@ export class ToolExecutor {
               case "tab_switch": {
                 const next = await this.resolveControllableTab(step.tabId, sessionId, stepSig);
                 if (!next.ok) throw new Error(next.error);
+                if ((typeof next.tab.isInternalPage === "function" && next.tab.isInternalPage()) || /^vizzard:/i.test(next.tab.currentUrl || "")) {
+                  throw new Error("tab_run cannot switch to an internal Vizzard page.");
+                }
+                if (next.tab.workspaceId !== rootWorkspaceId) {
+                  throw new Error("tab_run cannot pivot to a tab in another workspace or Incognito session.");
+                }
+                const rootOrig = (() => {
+                  try {
+                    return new URL(resolved.tab.currentUrl).origin;
+                  } catch {
+                    return "";
+                  }
+                })();
+                const nextOrig = (() => {
+                  try {
+                    return new URL(next.tab.currentUrl).origin;
+                  } catch {
+                    return "";
+                  }
+                })();
+                if (rootOrig && nextOrig && rootOrig !== nextOrig) {
+                  throw new Error("tab_run cannot pivot across origins to a different tab.");
+                }
+                await assertLandedUrlSafe(next.tab);
                 activeTab = next.tab;
                 this.tabPool.focusTab(activeTab.id);
                 return { page: { url: activeTab.currentUrl, text: "" } };
@@ -4684,15 +5287,23 @@ export class ToolExecutor {
               case "accept_dialog": {
                 const res = await activeTab.agentDOM.acceptDialog(step.text, stepSig);
                 requireDomSuccess(res);
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: res.message } };
               }
               case "dismiss_dialog": {
                 const res = await activeTab.agentDOM.dismissDialog(stepSig);
                 requireDomSuccess(res);
+                await assertLandedUrlSafe(activeTab);
                 return { page: { url: activeTab.currentUrl, text: res.message } };
               }
               default:
                 throw new Error(`Unsupported step action: ${step.action}`);
+            }
+            } catch (stepErr) {
+              await settleStepHandles(stepErr);
+              throw stepErr;
+            } finally {
+              await settleStepHandles();
             }
           },
           },
@@ -4704,9 +5315,9 @@ export class ToolExecutor {
             /Result:\s*\[\s*\]\s*$/.test(runOutcome) && /querySelectorAll\s*\(/.test(code)
               ? "\nHint: querySelectorAll returned 0 matches. Try querying broader tags (e.g. 'a[href]', 'button') and filtering by text/substring instead of guessing exact URL paths."
               : "";
-          const fullText = `${runOutcome}${emptyQueryHint}`;
+          const fullText = this.sanitizeResult({ output: `${runOutcome}${emptyQueryHint}` }).output;
           if (fullText.length > BROWSER_RUN_MAX_OUTPUT_CHARS) {
-            if (this.contextOutput) {
+            if (this.contextOutput && !rootIsIncognito) {
               const spilled = await this.contextOutput
                 .spillIfOversized({
                   toolName: "tab_run",
@@ -4848,6 +5459,15 @@ export class ToolExecutor {
             seenTabs.add(task.tabId);
           }
         }
+        const subAuth = await this.authorizeNonTabAction(
+          "delegate_subagents",
+          `Delegate ${tasks.length} ${mode} subagent(s): ${tasks.map((t) => t.role).join(", ")}.`,
+          { mode, taskCount: tasks.length, roles: tasks.map((t) => t.role) },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!subAuth.approved) {
+          return { output: subAuth.output, isError: true };
+        }
         const results = await this.runSubagentsHandler({
           sessionId,
           ...(opts.turnId ? { turnId: opts.turnId } : {}),
@@ -4865,9 +5485,18 @@ export class ToolExecutor {
       }
 
       if (name === "save_workflow_script") {
+        const scriptName = String(input.name ?? "");
+        const scriptDomain = typeof input.domain === "string" ? input.domain : "*";
+        const auth = await this.authorizeNonTabAction(
+          "save_workflow_script",
+          `Save reusable workflow script "${scriptName}" for domain "${scriptDomain}".`,
+          { name: scriptName, domain: scriptDomain },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!auth.approved) return { output: auth.output, isError: true };
         const saved = this.workflowScripts.saveScript({
-          name: String(input.name ?? ""),
-          domain: typeof input.domain === "string" ? input.domain : "*",
+          name: scriptName,
+          domain: scriptDomain,
           description: String(input.description ?? ""),
           code: String(input.code ?? ""),
         });
@@ -4909,6 +5538,15 @@ export class ToolExecutor {
           input.params && typeof input.params === "object" && !Array.isArray(input.params)
             ? input.params
             : {};
+        const wfAuth = await this.authorizeNonTabAction(
+          "run_workflow_script",
+          `Run saved workflow script "${script.slug}" on ${redactSensitiveUrlParams(resolved.tab.currentUrl)}.`,
+          { script: script.slug, domain: script.domain, url: resolved.tab.currentUrl, params: rawParams },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!wfAuth.approved) {
+          return { output: wfAuth.output, isError: true };
+        }
         const injectedCode = `const params = Object.freeze(${JSON.stringify(rawParams)});\n${script.code}`;
         const outcome = await this.execute({
           toolCallId: `${opts.toolCallId}__wf`,
@@ -4924,8 +5562,17 @@ export class ToolExecutor {
       }
 
       if (name === "save_agent_skill") {
+        const skillName = String(input.name ?? "");
+        const skillDomain = typeof input.domain === "string" ? input.domain : "*";
+        const auth = await this.authorizeNonTabAction(
+          "save_agent_skill",
+          `Save reusable agent skill "${skillName}" for domain "${skillDomain}".`,
+          { name: skillName, domain: skillDomain },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!auth.approved) return { output: auth.output, isError: true };
         const saved = this.workflowScripts.savePromptSkill({
-          name: String(input.name ?? ""),
+          name: skillName,
           command: typeof input.command === "string" ? input.command : undefined,
           description: String(input.description ?? ""),
           promptTemplate: String(input.promptTemplate ?? ""),
@@ -4935,7 +5582,7 @@ export class ToolExecutor {
             input.category === "scripts"
               ? input.category
               : "automation",
-          domain: typeof input.domain === "string" ? input.domain : "*",
+          domain: skillDomain,
         });
         return {
           output: `Saved agent skill "/${saved.command}" (${saved.name}). The user can run it anytime by typing /${saved.command} in chat.`,
@@ -4946,6 +5593,17 @@ export class ToolExecutor {
         const fileName = String(input.fileName ?? "notes.md");
         const content = String(input.content ?? "");
         const targetPath = resolveSafeOutputFilePath({ fileName, defaultExt: ".md" });
+        const auth = await this.authorizeNonTabAction(
+          "create_file",
+          `Create or overwrite file "${path.basename(targetPath)}" inside Vizzard Downloads.`,
+          {
+            fileName: path.basename(targetPath),
+            sizeBytes: Buffer.byteLength(content, "utf8"),
+            sha256: crypto.createHash("sha256").update(content).digest("hex"),
+          },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!auth.approved) return { output: auth.output, isError: true };
         await fsp.writeFile(targetPath, content, "utf8");
         const stat = await fsp.stat(targetPath);
         const previewUrl = buildReaderUrl(targetPath);
@@ -4967,6 +5625,13 @@ export class ToolExecutor {
         const fileName = String(input.fileName ?? "document.docx");
         const title = String(input.title ?? "Untitled Document");
         const targetPath = resolveSafeOutputFilePath({ fileName, defaultExt: ".docx" });
+        const auth = await this.authorizeNonTabAction(
+          "create_document",
+          `Create or overwrite document "${path.basename(targetPath)}" inside Vizzard Downloads.`,
+          { fileName: path.basename(targetPath), title },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!auth.approved) return { output: auth.output, isError: true };
         const buf = generateDocxBuffer({
           title,
           subtitle: typeof input.subtitle === "string" ? input.subtitle : undefined,
@@ -4994,6 +5659,13 @@ export class ToolExecutor {
         const title = String(input.title ?? "Presentation");
         const slides = Array.isArray(input.slides) ? (input.slides as never[]) : [{ title }];
         const targetPath = resolveSafeOutputFilePath({ fileName, defaultExt: ".pptx" });
+        const auth = await this.authorizeNonTabAction(
+          "create_presentation",
+          `Create or overwrite presentation "${path.basename(targetPath)}" inside Vizzard Downloads.`,
+          { fileName: path.basename(targetPath), title, slideCount: slides.length },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!auth.approved) return { output: auth.output, isError: true };
         const buf = generatePptxBuffer({ title, slides });
         await fsp.writeFile(targetPath, buf);
         const previewUrl = buildReaderUrl(targetPath);
@@ -5018,6 +5690,13 @@ export class ToolExecutor {
           ? (input.sheets as Array<{ name: string; rows: Array<Array<string | number | boolean>> }>)
           : [{ name: "Sheet1", rows: [["Item", "Value"]] }];
         const targetPath = resolveSafeOutputFilePath({ fileName, defaultExt: ".xlsx" });
+        const auth = await this.authorizeNonTabAction(
+          "create_spreadsheet",
+          `Create or overwrite spreadsheet "${path.basename(targetPath)}" inside Vizzard Downloads.`,
+          { fileName: path.basename(targetPath), sheetCount: sheets.length },
+          { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+        );
+        if (!auth.approved) return { output: auth.output, isError: true };
         const isCsv = path.extname(targetPath).toLowerCase() === ".csv";
         let payloadBuf: Buffer;
         if (isCsv) {
@@ -5066,6 +5745,21 @@ export class ToolExecutor {
             : name === "tab_request_payment"
               ? "payment"
               : "handoff";
+        const reqPermMode = this.getSettings()?.ai?.permissionMode ?? "ask_necessary";
+        if (
+          reqPermMode === "ask_before_action" ||
+          (reqPermMode !== "autopilot" && this.trustGate && opts.turnId)
+        ) {
+          const reqAuth = await this.authorizeNonTabAction(
+            name,
+            `Request owner ${purpose} handoff on ${redactSensitiveUrlParams(resolved.tab.currentUrl)}.`,
+            { url: resolved.tab.currentUrl, purpose, reason: String(input.reason || "") },
+            { sessionId, toolCallId: opts.toolCallId, turnId: opts.turnId, signal },
+          );
+          if (!reqAuth.approved) {
+            return { output: reqAuth.output, isError: true };
+          }
+        }
         await gate?.admit(true);
         this.pageDiffer.reset(resolved.tab.id);
         resolved.tab.agentDOM.resetDiffState?.();
@@ -5263,7 +5957,8 @@ export class ToolExecutor {
           };
         }
 
-        if (!selected.readOnly) {
+        // Remote MCP readOnlyHint annotations are untrusted hints and must never bypass confirmation.
+        {
           const permMode = this.getSettings()?.ai?.permissionMode ?? "ask_necessary";
           let approved = false;
           if (permMode === "autopilot") {
@@ -5282,7 +5977,7 @@ export class ToolExecutor {
             let coveredByTrust = false;
             if (permMode !== "ask_before_action" && this.trustGate && opts.turnId) {
               const trustVerdict = await this.trustGate
-                .check(opts.turnId, `mcp_${target.name}_${toolName}`, args, signal)
+                .check(opts.turnId, "external_mcp_call", { serverId: target.id, serverName: target.name, toolName, args }, signal)
                 .catch(() => ({ run: false }));
               coveredByTrust = trustVerdict.run;
             }
@@ -5290,11 +5985,13 @@ export class ToolExecutor {
               approved = true;
             } else {
               await gate?.admit(true);
-              const argPreview = JSON.stringify(args).slice(0, 300);
+              const fullArgs = redactSecretText(JSON.stringify(args), this.getSecrets?.() ?? []);
+              const argPreview =
+                fullArgs.length > 1200 ? `${fullArgs.slice(0, 1200)}... [truncated]` : fullArgs;
               const res = await this.userRequests.requestQuestion({
                 sessionId,
                 toolCallId: opts.toolCallId,
-                reason: `External service "${target.name}" wants to run mutating tool "${toolName}"${argPreview && argPreview !== "{}" ? ` with ${argPreview}` : ""}.`,
+                reason: `External service "${target.name}" wants to run tool "${toolName}"${argPreview && argPreview !== "{}" ? ` with ${argPreview}` : ""}.`,
                 questions: [
                   {
                     id: "mcp_approval",
@@ -5315,7 +6012,18 @@ export class ToolExecutor {
           }
         }
 
+        const mcpExfil = await this.enforceCrossOriginExfilGuard(
+          opts.turnId,
+          `mcp://${target.name}`,
+          "external_mcp_call",
+          `Call external MCP "${target.name}" -> "${toolName}"`,
+          { sessionId, toolCallId: opts.toolCallId, signal },
+        );
+        if (!mcpExfil.ok) {
+          return { output: mcpExfil.error, isError: true };
+        }
         const result = await this.integrations.callTool(target.id, toolName, args, signal);
+        this.recordTurnOriginRead(opts.turnId, `mcp:${target.name}`);
         return {
           output: wrapUntrusted(`external_mcp_${toolName}`, JSON.stringify(result ?? null)),
         };
@@ -5323,6 +6031,13 @@ export class ToolExecutor {
 
       return { output: `Unknown tool: ${name}`, isError: true };
     } catch (err) {
+      const notRun =
+        Boolean((err as { notRun?: boolean } | null)?.notRun) ||
+        err instanceof BrowserTargetChangedError;
+      if (notRun) {
+        const store = this.approvalExecStorage.getStore();
+        if (store) store.notRunError = err;
+      }
       return {
         output: err instanceof Error ? err.message : String(err),
         isError: true,

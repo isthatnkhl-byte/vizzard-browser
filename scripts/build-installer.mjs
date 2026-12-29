@@ -51,6 +51,7 @@ execFileSync(
     "/r:System.dll",
     "/r:System.Drawing.dll",
     "/r:System.Windows.Forms.dll",
+    "/r:System.IO.Compression.dll",
     "/r:System.IO.Compression.FileSystem.dll",
     "/r:System.Web.Extensions.dll",
     `/out:${setupOut}`,

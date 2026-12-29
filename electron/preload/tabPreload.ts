@@ -122,13 +122,21 @@ function classifyAutofillInput(el: HTMLInputElement): "username" | "password" | 
   return null;
 }
 
+function isUsableVisibleInput(el: HTMLInputElement): boolean {
+  if (el.disabled || el.readOnly || el.offsetParent === null) return false;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return false;
+  const style = window.getComputedStyle(el);
+  return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0";
+}
+
 function findLoginInputs(root: ParentNode = document): {
   userInput: HTMLInputElement | null;
   passInput: HTMLInputElement | null;
 } {
   const passInputs = Array.from(
     root.querySelectorAll<HTMLInputElement>('input[type="password"]'),
-  ).filter((el) => !el.disabled && el.offsetParent !== null);
+  ).filter(isUsableVisibleInput);
   const passInput = passInputs[0] ?? null;
   if (!passInput) {
     const userOnly = Array.from(
@@ -267,27 +275,43 @@ window.addEventListener(
   true,
 );
 
-ipcRenderer.on("vizzard:vault-fill", (_event, payload: { username: string; password: string }) => {
-  const scope = lastFocusedInput?.form ?? document;
-  const { userInput, passInput } = findLoginInputs(scope);
-  if (userInput && payload.username) {
-    setNativeInputValue(userInput, payload.username);
-  }
-  if (passInput && payload.password) {
-    setNativeInputValue(passInput, payload.password);
-  }
-});
+ipcRenderer.on(
+  "vizzard:vault-fill",
+  (
+    _event,
+    payload: { username: string; password: string; focusPassword?: boolean; expectedOrigin?: string },
+  ) => {
+    if (payload.expectedOrigin && window.location.origin !== payload.expectedOrigin) return;
+    const scope =
+      lastFocusedInput && document.contains(lastFocusedInput) && lastFocusedInput.form
+        ? lastFocusedInput.form
+        : document;
+    const { userInput, passInput } = findLoginInputs(scope);
+    if (userInput && payload.username) {
+      setNativeInputValue(userInput, payload.username);
+    }
+    if (passInput && payload.password) {
+      setNativeInputValue(passInput, payload.password);
+    } else if (passInput && payload.focusPassword) {
+      passInput.focus();
+    }
+  },
+);
 
-ipcRenderer.on("vizzard:otp-fill", (_event, payload: { code: string }) => {
-  if (!payload?.code) return;
-  const target =
-    lastFocusedInput && document.contains(lastFocusedInput)
-      ? lastFocusedInput
-      : (document.activeElement as HTMLInputElement | null);
-  if (target && target.tagName === "INPUT" && !target.disabled && !target.readOnly) {
-    setNativeInputValue(target, payload.code);
-  }
-});
+ipcRenderer.on(
+  "vizzard:otp-fill",
+  (_event, payload: { code: string; expectedOrigin?: string }) => {
+    if (!payload?.code) return;
+    if (payload.expectedOrigin && window.location.origin !== payload.expectedOrigin) return;
+    const target =
+      lastFocusedInput && document.contains(lastFocusedInput)
+        ? lastFocusedInput
+        : (document.activeElement as HTMLInputElement | null);
+    if (target && target.tagName === "INPUT" && isUsableVisibleInput(target)) {
+      setNativeInputValue(target, payload.code);
+    }
+  },
+);
 
 // Lightweight form-dirty signal so Smart Memory Saver avoids hibernating active unsaved forms.
 let formDirtySent = false;
@@ -383,23 +407,30 @@ window.addEventListener(
   true,
 );
 
-ipcRenderer.on("vizzard:vault-fill-generated", (_event, payload: { password: string }) => {
-  if (!payload?.password) return;
-  const scope = lastFocusedInput?.form ?? document;
-  const passInputs = Array.from(
-    scope.querySelectorAll<HTMLInputElement>('input[type="password"]'),
-  ).filter((el) => !el.disabled && el.offsetParent !== null);
-  const targets =
-    lastFocusedInput && lastFocusedInput.type === "password"
-      ? passInputs.length > 0
-        ? passInputs
-        : [lastFocusedInput]
-      : passInputs;
-  for (const el of targets) {
-    setNativeInputValue(el, payload.password);
-  }
-  emitCaptureFromScope(scope);
-});
+ipcRenderer.on(
+  "vizzard:vault-fill-generated",
+  (_event, payload: { password: string; expectedOrigin?: string }) => {
+    if (!payload?.password) return;
+    if (payload.expectedOrigin && window.location.origin !== payload.expectedOrigin) return;
+    const scope =
+      lastFocusedInput && document.contains(lastFocusedInput) && lastFocusedInput.form
+        ? lastFocusedInput.form
+        : document;
+    const passInputs = Array.from(
+      scope.querySelectorAll<HTMLInputElement>('input[type="password"]'),
+    ).filter(isUsableVisibleInput);
+    const targets =
+      lastFocusedInput && lastFocusedInput.type === "password" && isUsableVisibleInput(lastFocusedInput)
+        ? passInputs.length > 0
+          ? passInputs
+          : [lastFocusedInput]
+        : passInputs;
+    for (const el of targets) {
+      setNativeInputValue(el, payload.password);
+    }
+    emitCaptureFromScope(scope);
+  },
+);
 
 // 3. Per-Tab Volume Mixer
 let tabVolume = 1.0;
@@ -462,19 +493,31 @@ function isVisibleElement(el: HTMLElement | null): boolean {
   return r.width > 8 && r.height > 8;
 }
 
+function isExactGoogleSsoUrl(rawHref: string): boolean {
+  try {
+    const parsed = new URL(rawHref, window.location.href);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.toLowerCase() === "accounts.google.com" &&
+      (parsed.pathname.startsWith("/o/oauth2") ||
+        parsed.pathname.startsWith("/signin") ||
+        parsed.pathname.startsWith("/gsi"))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function findGoogleSsoTrigger(): HTMLElement | null {
   const candidates = Array.from(
     document.querySelectorAll<HTMLElement>(
-      'a[href*="accounts.google.com/o/oauth2"], a[href*="accounts.google.com/signin"], button, [role="button"], [data-provider="google"], [data-client_id]',
+      'a[href], button, [role="button"], [data-provider="google"], [data-client_id]',
     ),
   );
   for (const el of candidates) {
     if (!isVisibleElement(el)) continue;
-    const href = (el.getAttribute("href") || "").toLowerCase();
-    if (
-      href.includes("accounts.google.com/o/oauth2") ||
-      href.includes("accounts.google.com/signin")
-    ) {
+    const rawHref = el.getAttribute("href") || "";
+    if (rawHref && isExactGoogleSsoUrl(rawHref)) {
       return el;
     }
     const label = `${el.innerText || ""} ${el.getAttribute("aria-label") || ""} ${el.getAttribute("title") || ""}`
@@ -483,16 +526,17 @@ function findGoogleSsoTrigger(): HTMLElement | null {
       .toLowerCase();
     if (
       /(?:continue|sign\s*in|log\s*in|login|signup|sign\s*up|connect|auth)\s+with\s+google/.test(label) ||
-      label === "google" ||
       (el.dataset?.provider || "").toLowerCase() === "google"
     ) {
       return el;
     }
   }
-  const gsiFrame = document.querySelector<HTMLElement>(
-    'iframe[src*="accounts.google.com/gsi"], [id*="g_id_onload"], .g_id_signin',
+  const gsiFrame = Array.from(document.querySelectorAll<HTMLIFrameElement>("iframe[src]")).find(
+    (f) => isExactGoogleSsoUrl(f.getAttribute("src") || "") && isVisibleElement(f),
   );
-  return gsiFrame && isVisibleElement(gsiFrame) ? gsiFrame : null;
+  if (gsiFrame) return gsiFrame;
+  const gsiDiv = document.querySelector<HTMLElement>('[id*="g_id_onload"], .g_id_signin');
+  return gsiDiv && isVisibleElement(gsiDiv) ? gsiDiv : null;
 }
 
 let lastLoginSignalSig = "";
@@ -557,9 +601,11 @@ try {
 
 ipcRenderer.on(
   "vizzard:trigger-google-continue",
-  (_event, payload: { email: string; password?: string }) => {
+  (_event, payload: { email: string; expectedOrigin?: string }) => {
     const email = (payload?.email || "").trim();
-    if (!email) return;
+    if (!email || !payload?.expectedOrigin) return;
+    if (window.location.protocol !== "https:") return;
+    if (window.location.origin !== payload.expectedOrigin) return;
     const host = window.location.hostname.toLowerCase();
 
     if (host === "accounts.google.com") {
@@ -596,12 +642,10 @@ ipcRenderer.on(
       return;
     }
 
-    const { userInput, passInput } = findLoginInputs(document);
-    if (userInput) {
+    // Never auto-fill passwords over plaintext IPC or non-Google origins.
+    const { userInput } = findLoginInputs(document);
+    if (userInput && host === "accounts.google.com") {
       setNativeInputValue(userInput, email);
-    }
-    if (passInput && payload.password) {
-      setNativeInputValue(passInput, payload.password);
     }
   },
 );

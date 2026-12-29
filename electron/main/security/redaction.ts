@@ -1,4 +1,5 @@
 // Portions adapted from n8n-io/nod (Copyright 2026 n8n GmbH, Apache-2.0).
+// Modified for Vizzard Browser (SQLite / Electron WebContentsView runtime). See NOTICE.
 // Multi-layer secret, token, URL, card-run, and structured object redaction engine.
 
 export interface RedactionSpan {
@@ -22,7 +23,7 @@ const PAYLOAD_DEFAULT_BYTES = 16_384;
 const HIDDEN = "[redacted]";
 
 const SECRET_NAMES =
-  "password|passwd|pwd|passphrase|secret|clientsecret|authorization|proxyauthorization|cookie|setcookie|apikey|xapikey|xauthtoken|xcsrftoken|csrftoken|sessiontoken|accesskey|privatekey|signingkey|masterkey|vaultkey|token|accesstoken|refreshtoken|idtoken|bottoken|credential|credentials|otp|otpcode|verificationcode|totp|totpsecret|cvv|cvc|pan|cardnumber";
+  "password|passwd|pwd|passphrase|pin|passcode|securitycode|secret|clientsecret|authorization|proxyauthorization|cookie|setcookie|apikey|xapikey|xauthtoken|xcsrftoken|csrftoken|sessiontoken|accesskey|privatekey|signingkey|masterkey|vaultkey|token|accesstoken|refreshtoken|idtoken|bottoken|credential|credentials|otp|otpcode|verificationcode|totp|totpsecret|cvv|cvc|pan|cardnumber";
 
 const SECRET_KEY_RE = new RegExp(`^(?:${SECRET_NAMES})$`, "i");
 const SECRET_SUFFIX_RE = new RegExp(
@@ -44,16 +45,22 @@ const PRIVATE_KEY_START = "-----BEGIN [^-]*PRIVATE KEY-----";
 const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9+/_.=:~-]+/gi;
 const BASIC_TOKEN_RE = /\bBasic\s+([A-Za-z0-9+/_.=:-]+)/gi;
 const PRIVATE_HEADER_RE =
-  /\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+/gi;
+  /\b(?:authorization|proxy-authorization|cookie2?|set-cookie|x-api-key|x-goog-api-key|x-auth-token|x-access-token|x-session-token|x-csrf-token|x-xsrf-token|private-token|ocp-apim-subscription-key|x-amz-security-token)\s*:\s*[^\r\n]+/gi;
+const PRIVATE_JSON_SECRET_RE =
+  /("(?:authorization|proxy-authorization|cookie2?|set-cookie|x-api-key|x-goog-api-key|x-auth-token|x-access-token|x-session-token|x-csrf-token|x-xsrf-token|private-token|ocp-apim-subscription-key|x-amz-security-token|password|passwd|passphrase|client_?secret|access_?token|refresh_?token|id_?token|oauth_?token|api_?key|apikey|secret|session_?id|sessionid|token|totp_?secret|private_?key|otp|pin|passcode|security_?code|totp|cvv|cvc)"\s*:\s*)(?:"(?:\\.|[^"\\])*"|\d{3,10})/gi;
+const PRIVATE_XML_SECRET_RE =
+  /(<(?:[a-z0-9_-]+:)?(?:password|passwd|passphrase|pin|passcode|security_?code|client_?secret|access_?token|refresh_?token|id_?token|api_?key|apikey|secret|private_?key|totp|otp|cvv|cvc)\b[^>]*>)((?:<!\[CDATA\[[\s\S]*?\]\]>|[^<]+))(<\/(?:[a-z0-9_-]+:)?(?:password|passwd|passphrase|pin|passcode|security_?code|client_?secret|access_?token|refresh_?token|id_?token|api_?key|apikey|secret|private_?key|totp|otp|cvv|cvc)\s*>)/gi;
+const PRIVATE_MULTIPART_SECRET_RE =
+  /(Content-Disposition:\s*form-data;\s*name=["'](?:password|passwd|passphrase|pin|passcode|security_?code|client_?secret|access_?token|refresh_?token|id_?token|api_?key|apikey|secret|token|otp|totp|cvv|cvc)["'][^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n)([^\r\n]+)/gi;
 const PRIVATE_ROUTE_RE =
   /((?:https?:\/\/[^\s/"'<>]+)?\/(?:vault|credentials)\/)[^\s"'<>]+/gi;
 const PRIVATE_QUERY_RE =
-  /([?&#](?:access[-_]?token|refresh[-_]?token|id[-_]?token|oauth[-_]?token|token|code|state|key|api[-_]?key|apikey|client[-_]?secret|secret|password|otp|session|signature|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|nonce|jwt|bearer|auth)=)[^\s&"'<>]*/gi;
-const PRIVATE_USER_INFO_RE = /(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi;
+  /([?&#;/!](?:access[-_]?token|refresh[-_]?token|id[-_]?token|oauth[-_]?token|user[-_]?token|auth[-_]?token|csrf[-_]?token|jwt[-_]?token|reset[-_]?token|token|code|state|key|api[-_]?key|apikey|client[-_]?secret|secret|password|passwd|passphrase|private[-_]?key|otp|totp|cvv|cvc|pin|passcode|security[-_]?code|session|session[-_]?id|sessionid|sess|signature|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|nonce|jwt|bearer|auth)(?:=|%3d|%253d))[^\s&#"'<>]*/gi;
+const PRIVATE_USER_INFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/gi;
 const BASE64_DATA_RE = /\bdata:[^,\s]+;base64,[A-Za-z0-9+/=]+/g;
 const CARD_CANDIDATE_RE = /(?<![\p{N}\p{L}.-])\d(?:[ -]?\d){12,18}(?![\p{N}\p{L}-])/gu;
 
-const TOKEN_SHAPES = String.raw`\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b|${PRIVATE_KEY_START}`;
+const TOKEN_SHAPES = String.raw`\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|shpat_[A-Fa-f0-9]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|ntn_[A-Za-z0-9]{20,}|secret_[A-Za-z0-9]{20,}|dop_v1_[a-f0-9]{40,}|lin_api_[A-Za-z0-9]{24,}|xox[baprs]-[A-Za-z0-9-]{12,}|xapp-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b|${PRIVATE_KEY_START}`;
 
 export function addRedactionSpan(
   spans: RedactionSpan[],
@@ -248,6 +255,23 @@ export function secretTextSpans(
     true,
   );
   whole(PRIVATE_HEADER_RE);
+  redactionMatches(input, PRIVATE_JSON_SECRET_RE, (match) => {
+    const prefix = match[1] ?? "";
+    if (!prefix) return;
+    addRedactionSpan(spans, match.index + prefix.length, match.index + match[0].length, `"${HIDDEN}"`);
+  });
+  redactionMatches(input, PRIVATE_XML_SECRET_RE, (match) => {
+    const open = match[1] ?? "";
+    const val = match[2] ?? "";
+    if (!open || !val) return;
+    addRedactionSpan(spans, match.index + open.length, match.index + open.length + val.length, HIDDEN);
+  });
+  redactionMatches(input, PRIVATE_MULTIPART_SECRET_RE, (match) => {
+    const prefix = match[1] ?? "";
+    const val = match[2] ?? "";
+    if (!prefix || !val) return;
+    addRedactionSpan(spans, match.index + prefix.length, match.index + prefix.length + val.length, HIDDEN);
+  });
   whole(new RegExp(TOKEN_SHAPES, "g"));
   suffix(PRIVATE_ROUTE_RE);
   if (includeQueryParams) suffix(PRIVATE_QUERY_RE);
@@ -349,6 +373,61 @@ export function redactKnownSecrets(
   return parts.map((part) => part ?? HIDDEN).join("");
 }
 
+function compactRedactionSpans(spans: RedactionSpan[]): RedactionSpan[] {
+  if (spans.length <= 1) return spans;
+  const compacted: RedactionSpan[] = [];
+  for (const s of [...spans].sort((a, b) => a.start - b.start || b.end - a.end)) {
+    const prev = compacted[compacted.length - 1];
+    if (!prev || s.start >= prev.end) compacted.push({ ...s });
+    else {
+      prev.end = Math.max(prev.end, s.end);
+      if (prev.replacement !== s.replacement) prev.replacement = HIDDEN;
+    }
+  }
+  return compacted;
+}
+
+function knownSecretSpans(
+  text: string,
+  secrets: Iterable<string>,
+  minimumSecretLength: number,
+  spans: RedactionSpan[],
+): { text: string; spans: RedactionSpan[]; saturated: boolean } {
+  const { variants, digitSecrets } = expandSecretVariants(secrets, minimumSecretLength);
+  let workSpans = spans;
+  let saturated = false;
+  const pushSpan = (start: number, end: number) => {
+    if (end <= start) return;
+    if (workSpans.length >= MAX_SPANS) {
+      workSpans = compactRedactionSpans(workSpans);
+      if (workSpans.length >= MAX_SPANS) {
+        saturated = true;
+        return;
+      }
+    }
+    workSpans.push({ start, end, replacement: HIDDEN });
+  };
+  let out = text;
+  for (const digits of digitSecrets) {
+    const spaced = new RegExp(digits.split("").join("\\D{0,3}"), "g");
+    out = out.replace(spaced, (match, offset: number) => {
+      pushSpan(offset, offset + match.length);
+      return match;
+    });
+  }
+  if (variants.length === 0) return { text: out, spans: workSpans, saturated };
+  const literalRe = new RegExp(variants.map(escapeRegExp).join("|"), "g");
+  for (let match = literalRe.exec(out); match; match = literalRe.exec(out)) {
+    if (match[0].length > 0) {
+      pushSpan(match.index, match.index + match[0].length);
+      if (saturated) break;
+    } else {
+      literalRe.lastIndex += 1;
+    }
+  }
+  return { text: out, spans: workSpans, saturated };
+}
+
 /**
  * Redacts built-in secret patterns (PEM keys, Bearer/Basic auth, API token shapes, JWTs,
  * userinfo, sensitive URL params/routes, assignments, Luhn card numbers, data URIs) plus
@@ -361,13 +440,22 @@ export function redactSecretText(
 ): string {
   if (!value) return value;
   const minLen = options.minimumSecretLength ?? 4;
-  const withLiterals = redactKnownSecrets(value, secrets, minLen);
-  return renderRedactionSpans(withLiterals, secretTextSpans(withLiterals, options));
+  // Collect structural spans FIRST so a 4-char secret colliding with a param name (e.g. "auth")
+  // cannot rewrite `?auth=SECRET` before PRIVATE_QUERY_RE masks `SECRET`.
+  let baseSpans: RedactionSpan[];
+  try {
+    baseSpans = secretTextSpans(value, options);
+  } catch {
+    return HIDDEN;
+  }
+  const applied = knownSecretSpans(value, secrets, minLen, baseSpans);
+  if (applied.saturated) return HIDDEN;
+  return renderRedactionSpans(applied.text, applied.spans);
 }
 
 function compileSecretTextFn(
   secrets: string[],
-  minimumSecretLength = 8,
+  minimumSecretLength = 4,
   spanOptions: SecretTextSpanOptions = {},
 ): (value: string) => string {
   const { variants, digitSecrets } = expandSecretVariants(secrets, minimumSecretLength);
@@ -378,22 +466,40 @@ function compileSecretTextFn(
 
   return (value: string): string => {
     if (!value) return value;
-    const spans = secretTextSpans(value, spanOptions);
+    let spans: RedactionSpan[] = [];
+    try {
+      spans = secretTextSpans(value, spanOptions);
+    } catch {
+      return HIDDEN;
+    }
+    let saturated = false;
+    const pushBounded = (start: number, end: number) => {
+      if (end <= start) return;
+      if (spans.length >= MAX_SPANS) {
+        // Merge existing spans before adding to prevent repeated 4-char matches from throwing DoS.
+        spans = compactRedactionSpans(spans);
+        if (spans.length >= MAX_SPANS) {
+          saturated = true;
+          return;
+        }
+      }
+      spans.push({ start, end, replacement: HIDDEN });
+    };
     if (literalPattern) {
-      redactionMatches(
-        value,
-        literalPattern,
-        (match) => addRedactionSpan(spans, match.index, match.index + match[0].length, HIDDEN),
-        true,
-      );
+      literalPattern.lastIndex = 0;
+      for (let match = literalPattern.exec(value); match; match = literalPattern.exec(value)) {
+        if (match[0].length > 0) pushBounded(match.index, match.index + match[0].length);
+        else literalPattern.lastIndex += 1;
+        if (saturated) return HIDDEN;
+      }
     }
     for (const pattern of digitPatterns) {
-      redactionMatches(
-        value,
-        pattern,
-        (match) => addRedactionSpan(spans, match.index, match.index + match[0].length, HIDDEN),
-        true,
-      );
+      pattern.lastIndex = 0;
+      for (let match = pattern.exec(value); match; match = pattern.exec(value)) {
+        if (match[0].length > 0) pushBounded(match.index, match.index + match[0].length);
+        else pattern.lastIndex += 1;
+        if (saturated) return HIDDEN;
+      }
     }
     return renderRedactionSpans(value, spans);
   };
@@ -561,11 +667,16 @@ export function createTextRedactor(
 }
 
 export function createErrorRedactor(secrets: string[] = []) {
-  const redact = createRedactor(secrets, { string: 64_000, payload: 160_000 });
+  const redact = createRedactor(secrets, { string: 64_000, payload: 160_000, minimumSecretLength: 4 });
   return (text: string): string => {
     const safe = redact(text);
     return typeof safe === "string" ? safe : JSON.stringify(safe);
   };
+}
+
+export function redactErrorValue(err: unknown, secrets: string[] = []): string {
+  const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  return createErrorRedactor(secrets)(raw);
 }
 
 /**

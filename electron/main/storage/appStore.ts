@@ -209,7 +209,7 @@ export function encryptSecretField(
   options: { requireEncryption?: boolean } = {},
 ): string {
   if (!plain || plain.startsWith(DPAPI_PREFIX)) return plain;
-  const ss = customStorage ?? getSafeStorageApi();
+  const ss = customStorage === undefined ? getSafeStorageApi() : customStorage;
   try {
     if (ss && ss.isEncryptionAvailable()) {
       return `${DPAPI_PREFIX}${ss.encryptString(plain).toString("base64")}`;
@@ -236,7 +236,7 @@ export function encryptSecretField(
 
 export function decryptSecretField(stored: string, customStorage?: SafeStorageLike | null): string {
   if (!stored || !stored.startsWith(DPAPI_PREFIX)) return stored;
-  const ss = customStorage ?? getSafeStorageApi();
+  const ss = customStorage === undefined ? getSafeStorageApi() : customStorage;
   try {
     if (ss && ss.isEncryptionAvailable()) {
       const buf = Buffer.from(stored.slice(DPAPI_PREFIX.length), "base64");
@@ -1008,7 +1008,11 @@ export class AppStore {
     return this.data.workspaceSettings[wsId];
   }
 
-  updateSettings(patch: Partial<BrowserSettings>, workspaceId?: string): BrowserSettings {
+  updateSettings(
+    patch: Partial<BrowserSettings>,
+    workspaceId?: string,
+    opts?: { persist?: boolean },
+  ): BrowserSettings {
     const wsId = this.resolveWorkspaceId(workspaceId);
     const current = this.getSettings(wsId);
     const updated: BrowserSettings = {
@@ -1027,7 +1031,9 @@ export class AppStore {
     if (wsId === this.data.activeWorkspaceId) {
       this.data.settings = updated;
     }
-    this.scheduleFlush("settings");
+    if (opts?.persist !== false) {
+      this.scheduleFlush("settings");
+    }
     return updated;
   }
 

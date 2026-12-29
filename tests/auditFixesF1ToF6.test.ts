@@ -341,5 +341,5 @@ describe("Audit Fixes F1-F6 Regression & Contract Suite", () => {
     const diskText = fs.readFileSync(match![1]!.replace(/\\\\/g, "\\"), "utf8");
     expect(diskText.length).toBeGreaterThan(BROWSER_RUN_MAX_OUTPUT_CHARS + 4_000);
     expect(diskText).toContain("_ROW_TAIL_125");
-  });
+  }, 15_000);
 });

@@ -301,6 +301,8 @@ describe("Phase 2 Deep Security Audit & Benchmarks (WireGuard, KeyStore, Sidecar
     fs.mkdirSync(path.join(tunnelsDir, "wireproxy"), { recursive: true });
     const exeName = process.platform === "win32" ? "wireproxy.exe" : "wireproxy";
     fs.writeFileSync(path.join(tunnelsDir, "wireproxy", exeName), "placeholder");
+    const prevAllowUnattested = process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS;
+    process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS = "1";
 
     // 1. Quantitative Benchmark: 500x WireGuard parse + X25519 key derivation + renderWireproxyConfig
     const benchKeys = generateWireGuardKeyPair();
@@ -483,6 +485,8 @@ describe("Phase 2 Deep Security Audit & Benchmarks (WireGuard, KeyStore, Sidecar
       expect(echoed.equals(twoMbPayload)).toBe(true);
       expect(netMs).toBeLessThan(2000);
     } finally {
+      if (prevAllowUnattested === undefined) delete process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS;
+      else process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS = prevAllowUnattested;
       await vpn.shutdownAll();
       echoServer.close();
     }

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import https from "node:https";
 import path from "node:path";
@@ -40,15 +41,131 @@ export function extractExtensionIdFromInput(rawInput: string): string | null {
   return null;
 }
 
+function extensionIdFromPublicKey(derPubKey: Buffer): string {
+  const hash = crypto.createHash("sha256").update(derPubKey).digest().subarray(0, 16);
+  let out = "";
+  for (const byte of hash) {
+    out += String.fromCharCode(97 + ((byte >> 4) & 0x0f));
+    out += String.fromCharCode(97 + (byte & 0x0f));
+  }
+  return out;
+}
+
+function readProtobufVarint(buf: Buffer, pos: number): { value: number; next: number } {
+  let result = 0;
+  let shift = 0;
+  let cursor = pos;
+  while (cursor < buf.length && shift <= 35) {
+    const b = buf[cursor++]!;
+    result += (b & 0x7f) * 2 ** shift;
+    if ((b & 0x80) === 0) return { value: result, next: cursor };
+    shift += 7;
+  }
+  throw new Error("Malformed CRX3 protobuf varint.");
+}
+
+function verifyCrx3Signature(
+  headerBytes: Buffer,
+  zipBytes: Buffer,
+  expectedExtId?: string,
+): void {
+  const rsaProofs: Array<{ publicKey: Buffer; signature: Buffer }> = [];
+  const ecdsaProofs: Array<{ publicKey: Buffer; signature: Buffer }> = [];
+  let signedHeaderData: Buffer | null = null;
+
+  let cursor = 0;
+  while (cursor < headerBytes.length) {
+    const tagInfo = readProtobufVarint(headerBytes, cursor);
+    cursor = tagInfo.next;
+    const fieldNum = Math.floor(tagInfo.value / 8);
+    const wireType = tagInfo.value & 7;
+    if (wireType === 2) {
+      const lenInfo = readProtobufVarint(headerBytes, cursor);
+      cursor = lenInfo.next;
+      const end = cursor + lenInfo.value;
+      if (end > headerBytes.length) throw new Error("Truncated CRX3 protobuf field.");
+      const slice = headerBytes.subarray(cursor, end);
+      cursor = end;
+      if (fieldNum === 2 || fieldNum === 3) {
+        let pk: Buffer | null = null;
+        let sig: Buffer | null = null;
+        let pc = 0;
+        while (pc < slice.length) {
+          const pTag = readProtobufVarint(slice, pc);
+          pc = pTag.next;
+          const pField = Math.floor(pTag.value / 8);
+          const pWire = pTag.value & 7;
+          if (pWire !== 2) throw new Error("Unexpected CRX3 AsymmetricKeyProof wire type.");
+          const pLen = readProtobufVarint(slice, pc);
+          pc = pLen.next;
+          if (pc + pLen.value > slice.length) throw new Error("Truncated CRX3 proof field.");
+          const val = slice.subarray(pc, pc + pLen.value);
+          pc += pLen.value;
+          if (pField === 1) pk = val;
+          else if (pField === 2) sig = val;
+        }
+        if (pk && sig) {
+          (fieldNum === 2 ? rsaProofs : ecdsaProofs).push({ publicKey: pk, signature: sig });
+        }
+      } else if (fieldNum === 10000) {
+        signedHeaderData = slice;
+      }
+    } else if (wireType === 0) {
+      cursor = readProtobufVarint(headerBytes, cursor).next;
+    } else {
+      throw new Error("Unsupported CRX3 protobuf wire type.");
+    }
+  }
+
+  if (!signedHeaderData) {
+    throw new Error("CRX3 package is missing signed_header_data.");
+  }
+  const sizeBuf = Buffer.alloc(4);
+  sizeBuf.writeUInt32LE(signedHeaderData.length, 0);
+  const signedPayload = Buffer.concat([
+    Buffer.from("CRX3 SignedData\0", "ascii"),
+    sizeBuf,
+    signedHeaderData,
+    zipBytes,
+  ]);
+
+  let matchedProof = false;
+  const allProofs = [
+    ...rsaProofs.map((p) => ({ ...p, kind: "rsa" as const })),
+    ...ecdsaProofs.map((p) => ({ ...p, kind: "ecdsa" as const })),
+  ];
+  for (const proof of allProofs) {
+    const derivedId = extensionIdFromPublicKey(proof.publicKey);
+    if (expectedExtId && derivedId !== expectedExtId.toLowerCase()) {
+      continue;
+    }
+    try {
+      const pubKey = crypto.createPublicKey({ key: proof.publicKey, format: "der", type: "spki" });
+      if (crypto.verify("sha256", signedPayload, pubKey, proof.signature)) {
+        matchedProof = true;
+        break;
+      }
+    } catch {
+      // Try next proof if multiple keys are present
+    }
+  }
+  if (!matchedProof) {
+    throw new Error("CRX3 signature or extension ID verification failed.");
+  }
+}
+
 /**
- * Strips CRX2 or CRX3 envelope headers and returns the embedded ZIP archive Buffer.
+ * Parses and cryptographically verifies CRX2/CRX3 envelope headers and returns the embedded ZIP Buffer.
  */
-export function parseCrxBufferToZip(crxBuf: Buffer): Buffer {
+export function parseCrxBufferToZip(crxBuf: Buffer, expectedExtId?: string): Buffer {
   if (crxBuf.length < 4) {
     throw new Error("Invalid CRX payload: buffer too small.");
   }
-  // Already a raw ZIP
+  // Allow raw ZIP only when no expected Web Store extension ID is asserted.
   if (crxBuf[0] === 0x50 && crxBuf[1] === 0x4b && crxBuf[2] === 0x03 && crxBuf[3] === 0x04) {
+    if (expectedExtId) {
+      throw new Error("Expected signed CRX package for Web Store extension install.");
+    }
     return crxBuf;
   }
   if (crxBuf.toString("ascii", 0, 4) !== "Cr24") {
@@ -60,7 +177,10 @@ export function parseCrxBufferToZip(crxBuf: Buffer): Buffer {
     const headerSize = crxBuf.readUInt32LE(8);
     const zipOffset = 12 + headerSize;
     if (zipOffset >= crxBuf.length) throw new Error("Corrupt CRX3 zip offset.");
-    return crxBuf.subarray(zipOffset);
+    const headerBytes = crxBuf.subarray(12, zipOffset);
+    const zipBytes = crxBuf.subarray(zipOffset);
+    verifyCrx3Signature(headerBytes, zipBytes, expectedExtId);
+    return zipBytes;
   }
   if (version === 2) {
     if (crxBuf.length < 16) throw new Error("Corrupt CRX2 header.");
@@ -68,7 +188,17 @@ export function parseCrxBufferToZip(crxBuf: Buffer): Buffer {
     const sigLen = crxBuf.readUInt32LE(12);
     const zipOffset = 16 + pubKeyLen + sigLen;
     if (zipOffset >= crxBuf.length) throw new Error("Corrupt CRX2 zip offset.");
-    return crxBuf.subarray(zipOffset);
+    const pubKeyDer = crxBuf.subarray(16, 16 + pubKeyLen);
+    const sigBytes = crxBuf.subarray(16 + pubKeyLen, zipOffset);
+    const zipBytes = crxBuf.subarray(zipOffset);
+    if (expectedExtId && extensionIdFromPublicKey(pubKeyDer) !== expectedExtId.toLowerCase()) {
+      throw new Error("CRX2 public key does not match requested extension ID.");
+    }
+    const pubKey = crypto.createPublicKey({ key: pubKeyDer, format: "der", type: "spki" });
+    if (!crypto.verify("sha1", zipBytes, pubKey, sigBytes)) {
+      throw new Error("CRX2 signature verification failed.");
+    }
+    return zipBytes;
   }
   throw new Error(`Unsupported CRX version: ${version}`);
 }
@@ -128,6 +258,15 @@ export function extractZipBuffer(zipBuf: Buffer, destDir: string): void {
     cursor += 46 + fileNameLen + extraLen + commentLen;
 
     const normalizedRel = rawName.replace(/\\/g, "/").replace(/^\/+/, "");
+    const relSegments = normalizedRel.split("/").filter(Boolean);
+    const winReservedRe = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+    if (
+      normalizedRel.includes("\0") ||
+      normalizedRel.includes(":") ||
+      relSegments.some((seg) => seg === ".." || winReservedRe.test(seg))
+    ) {
+      throw new Error(`Blocked unsafe path in archive: ${rawName}`);
+    }
     if (!normalizedRel || normalizedRel.endsWith("/")) {
       const dirTarget = path.resolve(resolvedDest, normalizedRel);
       if (dirTarget.startsWith(resolvedDest + path.sep) || dirTarget === resolvedDest) {
@@ -153,15 +292,40 @@ export function extractZipBuffer(zipBuf: Buffer, destDir: string): void {
     const slice = zipBuf.subarray(dataStart, dataStart + compressedSize);
 
     let fileData: Buffer;
+    const remainingBudget = MAX_UNCOMPRESSED_BYTES - totalUncompressedBytes + uncompressedSize;
+    const entryMaxBytes = Math.min(64 * 1024 * 1024, Math.max(0, remainingBudget));
     if (method === 0) {
+      if (slice.length > entryMaxBytes) {
+        throw new Error("Extension ZIP entry exceeds safe extracted size limit.");
+      }
       fileData = slice;
     } else if (method === 8) {
-      fileData = zlib.inflateRawSync(slice, { maxOutputLength: 64 * 1024 * 1024 });
+      fileData = zlib.inflateRawSync(slice, { maxOutputLength: entryMaxBytes });
     } else {
       throw new Error(`Unsupported ZIP compression method ${method} for ${rawName}`);
     }
+    // Enforce budget on ACTUAL decompressed bytes rather than untrusted central directory metadata.
+    totalUncompressedBytes = totalUncompressedBytes - uncompressedSize + fileData.length;
+    if (totalUncompressedBytes > MAX_UNCOMPRESSED_BYTES) {
+      throw new Error("Extension ZIP exceeds safe extracted size limit.");
+    }
 
-    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    const parentDir = path.dirname(outPath);
+    fs.mkdirSync(parentDir, { recursive: true });
+    const realDest = fs.realpathSync(resolvedDest);
+    const realParent = fs.realpathSync(parentDir);
+    const cmpDest = process.platform === "win32" ? realDest.toLowerCase() : realDest;
+    const cmpParent = process.platform === "win32" ? realParent.toLowerCase() : realParent;
+    if (cmpParent !== cmpDest && !cmpParent.startsWith(cmpDest + path.sep)) {
+      throw new Error(`Blocked symlink parent directory in archive: ${rawName}`);
+    }
+    try {
+      if (fs.lstatSync(outPath).isSymbolicLink()) {
+        throw new Error(`Blocked symlink target in archive: ${rawName}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
     fs.writeFileSync(outPath, fileData);
   }
 }
@@ -181,9 +345,9 @@ function isTrustedExtensionHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
   return (
     h === "clients2.google.com" ||
-    h.endsWith(".googleusercontent.com") ||
-    h.endsWith(".gvt1.com") ||
-    h.endsWith(".googleapis.com")
+    h === "clients2.googleusercontent.com" ||
+    h === "update.googleapis.com" ||
+    h.endsWith(".gvt1.com")
   );
 }
 
@@ -280,12 +444,31 @@ export function readExtensionManifestMetadata(extPath: string): ExtensionManifes
     let iconDataUrl: string | undefined;
     if (iconRel) {
       const cleanRel = iconRel.replace(/^\/+/, "");
-      const absIcon = path.resolve(extPath, cleanRel);
-      if (absIcon.startsWith(path.resolve(extPath) + path.sep) && fs.existsSync(absIcon)) {
-        const ext = path.extname(absIcon).toLowerCase();
-        const mime = MIME_BY_EXT[ext] ?? "image/png";
-        const b64 = fs.readFileSync(absIcon).toString("base64");
-        iconDataUrl = `data:${mime};base64,${b64}`;
+      const absExtRoot = path.resolve(extPath);
+      const absIcon = path.resolve(absExtRoot, cleanRel);
+      const ext = path.extname(absIcon).toLowerCase();
+      const cmpRoot = process.platform === "win32" ? absExtRoot.toLowerCase() : absExtRoot;
+      const cmpIcon = process.platform === "win32" ? absIcon.toLowerCase() : absIcon;
+      if (
+        ext !== ".svg" &&
+        MIME_BY_EXT[ext] &&
+        cmpIcon.startsWith(cmpRoot + path.sep)
+      ) {
+        try {
+          const st = fs.lstatSync(absIcon);
+          if (st.isFile() && !st.isSymbolicLink() && st.size > 0 && st.size <= 512 * 1024) {
+            const realRoot = fs.realpathSync(absExtRoot);
+            const realIcon = fs.realpathSync(absIcon);
+            const cmpRealRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+            const cmpRealIcon = process.platform === "win32" ? realIcon.toLowerCase() : realIcon;
+            if (cmpRealIcon.startsWith(cmpRealRoot + path.sep)) {
+              const b64 = fs.readFileSync(realIcon).toString("base64");
+              iconDataUrl = `data:${MIME_BY_EXT[ext]};base64,${b64}`;
+            }
+          }
+        } catch {
+          // Skip unreadable or symlinked extension icons
+        }
       }
     }
 
@@ -332,7 +515,7 @@ export class ExtensionPopupController {
         session: ses,
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: true,
       },
     });
     if (typeof view.webContents?.setWindowOpenHandler === "function") {

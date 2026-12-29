@@ -9,6 +9,106 @@ import { applyStableRequestCache } from "./contextBudget";
 import { toModelRequestError } from "./failureTaxonomy";
 import { ClaudeAcpHost, formatVizzardCliToolsSection } from "./claudeAcpHost";
 import type { CatalogModelSpec } from "./modelCatalog";
+import { assertPublicAgentUrl } from "../network/ssrfGuard";
+import { isLoopbackHostname } from "../security/settingsSecurity";
+
+async function readErrorTextBounded(res: Response, maxBytes = 8192): Promise<string> {
+  try {
+    const reader = res.body?.getReader();
+    if (!reader) {
+      return (await res.text()).slice(0, maxBytes);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const take = Math.min(value.byteLength, maxBytes - total);
+      chunks.push(Buffer.from(value.subarray(0, take)));
+      total += take;
+      if (take < value.byteLength) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
+function formatSecretList(apiKey: string | undefined): string[] {
+  if (!apiKey) return [];
+  const out = [apiKey];
+  try {
+    const enc = encodeURIComponent(apiKey);
+    if (enc !== apiKey) out.push(enc);
+  } catch {
+    // Ignore
+  }
+  return out;
+}
+
+const BUILTIN_MODEL_API_ORIGINS = new Set([
+  "https://api.anthropic.com",
+  "https://api.openai.com",
+  "https://generativelanguage.googleapis.com",
+  "https://openrouter.ai",
+  "https://api.groq.com",
+]);
+
+let allowLoopbackModelEndpointsForTests = false;
+
+/**
+ * Test-only toggle allowing local Vitest mock HTTP SSE servers on loopback (127.0.0.1/localhost).
+ * Strictly ignored outside Vitest so production builds never relax loopback restrictions.
+ */
+export function __setAllowLoopbackModelEndpointsForTests(enabled: boolean): void {
+  if (process.env.VITEST) {
+    allowLoopbackModelEndpointsForTests = enabled;
+  }
+}
+
+export async function assertSafeModelEndpoint(
+  provider: string,
+  endpointUrl: string,
+  hasCustomBaseUrl: boolean,
+): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpointUrl);
+  } catch {
+    throw new Error("Invalid model endpoint URL.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Model endpoint URL must not contain embedded credentials.");
+  }
+  const loopback = isLoopbackHostname(parsed.hostname);
+  const localProvider = provider === "ollama" || provider === "compatible";
+  const allowLoopback = localProvider || (Boolean(process.env.VITEST) && allowLoopbackModelEndpointsForTests);
+  if (parsed.protocol === "http:") {
+    if (!loopback || !allowLoopback) {
+      throw new Error("Plaintext http:// model endpoints are restricted to loopback local providers.");
+    }
+    return;
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Unsupported model endpoint scheme: ${parsed.protocol}`);
+  }
+  if (loopback) {
+    if (!allowLoopback) {
+      throw new Error("Loopback model endpoints are restricted to ollama/compatible providers.");
+    }
+    return;
+  }
+  if (!hasCustomBaseUrl && BUILTIN_MODEL_API_ORIGINS.has(parsed.origin)) {
+    return;
+  }
+  const checked = await assertPublicAgentUrl(parsed.href);
+  if (!checked.ok) {
+    throw new Error(`Blocked unsafe model endpoint: ${checked.reason}`);
+  }
+}
 
 export const localModelSilenceMs = 30 * 60_000;
 export const modelFirstEventMs = 90_000;
@@ -940,6 +1040,7 @@ export async function* streamAnthropicTurn(opts: {
   const requestBody = enforceAnthropicCacheBreakpointLimit(stagedBody, 4);
 
   try {
+    await assertSafeModelEndpoint(opts.ai.provider, endpoint, Boolean(opts.ai.baseUrl?.trim()));
     watchdog.arm(false);
     const cloudDispatcher = getCloudKeepAliveDispatcher();
     const res = await fetchImpl(endpoint, {
@@ -962,9 +1063,9 @@ export async function* streamAnthropicTurn(opts: {
 
     if (!res.ok) {
       throw toModelRequestError(
-        `Anthropic API HTTP ${res.status}: ${await res.text()} [request phase: ${phase}]`,
+        `Anthropic API HTTP ${res.status}: ${await readErrorTextBounded(res)} [request phase: ${phase}]`,
         false,
-        secrets,
+        formatSecretList(opts.ai.apiKey),
       );
     }
     if (!res.body) {
@@ -998,7 +1099,7 @@ export async function* streamAnthropicTurn(opts: {
       const eventType = String(parsed.type ?? frame.event ?? "");
       if (eventType === "error") {
         const errPayload = JSON.stringify(parsed.error ?? parsed);
-        throw toModelRequestError(`Anthropic stream error: ${errPayload} [request phase: stream]`);
+        throw toModelRequestError(`Anthropic stream error: ${errPayload} [request phase: stream]`, false, secrets);
       }
       if (eventType === "message_start") {
         const msg = parsed.message as { usage?: Record<string, number> } | undefined;
@@ -1175,9 +1276,12 @@ export async function* streamOpenAiChatTurn(opts: {
     (!opts.ai.effort || opts.ai.effort === "off")
       ? "minimal"
       : opts.ai.effort;
+  const chatThinkingMap = opts.spec.compat?.thinkingLevelMap;
   const mappedEffort =
-    effectiveEffort && opts.spec.compat?.thinkingLevelMap
-      ? (opts.spec.compat.thinkingLevelMap[effectiveEffort] ?? effectiveEffort)
+    effectiveEffort &&
+    chatThinkingMap &&
+    Object.prototype.hasOwnProperty.call(chatThinkingMap, effectiveEffort)
+      ? chatThinkingMap[effectiveEffort]
       : effectiveEffort;
 
   const body: Record<string, unknown> = {
@@ -1215,6 +1319,7 @@ export async function* streamOpenAiChatTurn(opts: {
   let phase: "request" | "response" | "stream" = "request";
 
   try {
+    await assertSafeModelEndpoint(opts.ai.provider, endpoint, Boolean(opts.ai.baseUrl?.trim()));
     watchdog.arm(false);
     const res = await fetchImpl(endpoint, {
       method: "POST",
@@ -1235,9 +1340,9 @@ export async function* streamOpenAiChatTurn(opts: {
 
     if (!res.ok) {
       throw toModelRequestError(
-        `OpenAI/Compatible API HTTP ${res.status}: ${await res.text()} [request phase: ${phase}]`,
+        `OpenAI/Compatible API HTTP ${res.status}: ${await readErrorTextBounded(res)} [request phase: ${phase}]`,
         false,
-        opts.ai.apiKey ? [opts.ai.apiKey] : [],
+        formatSecretList(opts.ai.apiKey),
       );
     }
     if (!res.body) {
@@ -1478,6 +1583,7 @@ export async function* streamGeminiTurn(opts: {
     });
 
   try {
+    await assertSafeModelEndpoint(opts.ai.provider, endpoint, Boolean(opts.ai.baseUrl?.trim()));
     watchdog.arm(false);
     const sentThinking = Boolean(buildGeminiThinkingConfig(opts.spec.id, opts.ai.effort));
     let res = await sendGeminiRequest(true);
@@ -1485,7 +1591,7 @@ export async function* streamGeminiTurn(opts: {
     responseStatus = res.status;
 
     if (!res.ok) {
-      let errText = await res.text();
+      let errText = await readErrorTextBounded(res);
       if (
         res.status === 400 &&
         sentThinking &&
@@ -1495,7 +1601,7 @@ export async function* streamGeminiTurn(opts: {
         res = await sendGeminiRequest(false);
         responseStatus = res.status;
         if (!res.ok) {
-          errText = await res.text();
+          errText = await readErrorTextBounded(res);
         }
       }
       if (!res.ok) {
@@ -1543,7 +1649,7 @@ export async function* streamGeminiTurn(opts: {
       }
 
       if (parsed.error) {
-        throw toModelRequestError(`Gemini stream error: ${JSON.stringify(parsed.error)} [request phase: stream]`);
+        throw toModelRequestError(`Gemini stream error: ${JSON.stringify(parsed.error)} [request phase: stream]`, false, secrets);
       }
 
       if (parsed.usageMetadata) {
@@ -1752,12 +1858,16 @@ export async function* streamOpenAiResponsesTurn(opts: {
     }
   }
 
+  const responsesThinkingMap = opts.spec.compat?.thinkingLevelMap;
   const effectiveEffort =
-    opts.ai.effort && opts.spec.compat?.thinkingLevelMap
-      ? (opts.spec.compat.thinkingLevelMap[opts.ai.effort] ?? opts.ai.effort)
+    opts.ai.effort &&
+    responsesThinkingMap &&
+    Object.prototype.hasOwnProperty.call(responsesThinkingMap, opts.ai.effort)
+      ? responsesThinkingMap[opts.ai.effort]
       : opts.ai.effort;
 
   try {
+    await assertSafeModelEndpoint(opts.ai.provider, endpoint, Boolean(opts.ai.baseUrl?.trim()));
     watchdog.arm(false);
     const responsesDispatcher = getCloudKeepAliveDispatcher();
     const res = await fetchImpl(endpoint, {
@@ -1794,9 +1904,9 @@ export async function* streamOpenAiResponsesTurn(opts: {
 
     if (!res.ok) {
       throw toModelRequestError(
-        `OpenAI Responses API HTTP ${res.status}: ${await res.text()} [request phase: ${phase}]`,
+        `OpenAI Responses API HTTP ${res.status}: ${await readErrorTextBounded(res)} [request phase: ${phase}]`,
         false,
-        secrets,
+        formatSecretList(opts.ai.apiKey),
       );
     }
     if (!res.body) {
@@ -1824,7 +1934,7 @@ export async function* streamOpenAiResponsesTurn(opts: {
       }
       const evType = String(parsed.type ?? frame.event ?? "");
       if (evType === "response.failed" || evType === "error") {
-        throw toModelRequestError(`OpenAI Responses stream error: ${JSON.stringify(parsed.error ?? parsed)} [request phase: stream]`);
+        throw toModelRequestError(`OpenAI Responses stream error: ${JSON.stringify(parsed.error ?? parsed)} [request phase: stream]`, false, secrets);
       }
       if (evType === "response.output_text.delta" && typeof parsed.delta === "string") {
         yield { type: "text_delta", textDelta: parsed.delta };

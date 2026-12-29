@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -30,10 +30,11 @@ import {
   type PermissionDecision,
   type QuickGoogleLoginPrompt,
   type SitePermissionKind,
+  type SmtcState,
 } from "../../shared/types";
 import { createVizzardApplication, createDesktopShellState, type DesktopShellState } from "./composition";
 import { VizzardSpeechProvider } from "./providers/speechProvider";
-import { ingestAttachmentPaths } from "./agent/attachments";
+import { ingestAttachmentPaths, isSensitiveAttachmentPath } from "./agent/attachments";
 import {
   disposeAllPersistentCliSessions,
   disposeStandbyCliSession,
@@ -42,6 +43,7 @@ import {
   resolveCliPreset,
 } from "./agent/claudeAcpHost";
 import { AdblockEngine, KNOWN_ADBLOCK_EXTENSIONS } from "./browser/adblockEngine";
+import { normalizeExactOrigin } from "./browser/devtoolsPrivate";
 import { AppUpdater } from "./browser/appUpdater";
 import { AutofillPopoverController, generateStrongPassword } from "./browser/autofillPopover";
 import { CommandPaletteController, type PaletteItem } from "./browser/commandPalette";
@@ -97,6 +99,11 @@ import {
   type ToolsNotchState,
 } from "./browser/topNotchOverlays";
 import { buildCombinedSuggestions } from "../../shared/searchSuggestions";
+import {
+  buildSafeSettingsPatch,
+  isLoopbackHostname,
+  sanitizeSettingsForClient,
+} from "./security/settingsSecurity";
 import { TabPoolManager, resolveTabPreloadPath, type TabRuntime } from "./browser/tabManager";
 import { TabHoverPreviewController } from "./browser/tabHoverPreview";
 import {
@@ -326,7 +333,8 @@ function createAppWindow(shellState: DesktopShellState): void {
   let ytMusicView: WebContentsView | null = null;
   let ytMusicOpen = false;
   const dataDir = path.join(app.getPath("userData"), "vizzard-data");
-  const ipc = new IpcGatekeeper();
+  const shellCapabilityToken = crypto.randomBytes(32).toString("base64url");
+  const ipc = new IpcGatekeeper({ shellCapabilityToken });
   ipc.registerHandlers();
   let runtimeVault: import("./ports/vault").VaultPort | null = null;
   let isVpnActiveRef: () => boolean = () => false;
@@ -358,6 +366,9 @@ function createAppWindow(shellState: DesktopShellState): void {
             .catch(() => {});
         },
       });
+  let runtimeGoogleDriveTokensRef: Map<string, string> | null = null;
+  let tabPoolSecretsRef: (() => string[]) | null = null;
+  let sanitizeSmtcStateRef = (s: SmtcState): SmtcState => s;
   const appRuntime = createVizzardApplication({
     dataDir,
     ephemeral: IS_INCOGNITO_PROCESS,
@@ -365,7 +376,22 @@ function createAppWindow(shellState: DesktopShellState): void {
     adapters: {
       ...(mcpManager ? { integrations: mcpManager } : {}),
       isVpnActive: () => isVpnActiveRef(),
-    },
+      collectExtraSecrets: () => {
+        const out: string[] = [];
+        if (runtimeGoogleDriveTokensRef) {
+          for (const tok of runtimeGoogleDriveTokensRef.values()) {
+            if (tok) out.push(tok);
+          }
+        }
+        const sp = store.getSpotifyTokens?.();
+        if (sp?.accessToken) out.push(sp.accessToken);
+        if (sp?.refreshToken) out.push(sp.refreshToken);
+        const mcpTok = browserControlMcpServer?.getStatus?.().token;
+        if (mcpTok) out.push(mcpTok);
+        if (tabPoolSecretsRef) out.push(...tabPoolSecretsRef());
+        return out;
+      },
+    } as Record<string, unknown>,
     onUserRequestsChanged: (requests) => {
       ipc.publishState("chat.userRequests", { requests });
     },
@@ -379,7 +405,7 @@ function createAppWindow(shellState: DesktopShellState): void {
   shellState.activeRuntimeShutdown = () => appRuntime.shutdown(5_000);
 
   const smtc = new SmtcService({
-    onStateChanged: (state) => ipc.publishState("smtc.state", state),
+    onStateChanged: (state) => ipc.publishState("smtc.state", sanitizeSmtcStateRef(state)),
   });
 
   const initialStartupTheme = IS_INCOGNITO_PROCESS
@@ -405,51 +431,94 @@ function createAppWindow(shellState: DesktopShellState): void {
   });
   shellState.mainWindow = mainWindow;
 
-  // Isolated Chrome UI shell WebContentsView layer
+  // Isolated Chrome UI shell WebContentsView layer on its own dedicated session
+  // so tab adblock listeners and third-party extensions never touch shell CSP or IPC origin.
+  const uiShellSession = session.fromPartition("vizzard-shell");
+  const shellAllowedPermissions = new Set(["media", "clipboard-sanitized-write", "fullscreen"]);
+  const isAuthorizedShellPermCaller = (
+    wc: Electron.WebContents | null | undefined,
+    isMainFrame = true,
+  ): boolean => {
+    if (!wc || !uiView || wc.id !== uiView.webContents.id || !isMainFrame) return false;
+    return ipc.isAuthorizedShellSender(
+      {
+        sender: wc,
+        senderFrame: wc.mainFrame,
+      },
+      shellCapabilityToken,
+    );
+  };
+  uiShellSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const mainFrameOk = details?.isMainFrame !== false;
+    callback(isAuthorizedShellPermCaller(wc, mainFrameOk) && shellAllowedPermissions.has(permission));
+  });
+  uiShellSession.setPermissionCheckHandler((wc, permission, _requestingOrigin, details) => {
+    const mainFrameOk = details?.isMainFrame !== false;
+    return isAuthorizedShellPermCaller(wc, mainFrameOk) && shellAllowedPermissions.has(permission);
+  });
   uiView = new WebContentsView({
     webPreferences: {
+      session: uiShellSession,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
       preload: path.join(__dirname, "../preload/uiPreload.js"),
+      additionalArguments: [`--vz-shell-cap=${shellCapabilityToken}`],
     },
   });
   uiView.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   const shellDistDir = path.resolve(__dirname, "../../../dist");
-  const devShellOrigin = process.env.VITE_DEV_SERVER_URL
-    ? (() => {
-        try {
-          return new URL(process.env.VITE_DEV_SERVER_URL).origin;
-        } catch {
-          return null;
-        }
-      })()
-    : null;
-  uiView.webContents.on("will-navigate", (event, navUrl) => {
+  const devShellOrigin =
+    !app.isPackaged && process.env.VITE_DEV_SERVER_URL
+      ? (() => {
+          try {
+            const parsed = new URL(process.env.VITE_DEV_SERVER_URL);
+            if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+            return isLoopbackHostname(parsed.hostname) ? parsed.origin : null;
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+  const isAllowedShellNav = (navUrl: string): boolean => {
     try {
       const parsed = new URL(navUrl);
-      if (devShellOrigin && parsed.origin === devShellOrigin) return;
+      if (devShellOrigin && parsed.origin === devShellOrigin) return true;
       if (parsed.protocol === "file:") {
         const targetFile = path.resolve(fileURLToPath(parsed));
-        if (targetFile.startsWith(shellDistDir + path.sep)) return;
+        const cmpTarget = process.platform === "win32" ? targetFile.toLowerCase() : targetFile;
+        const cmpDist =
+          process.platform === "win32"
+            ? (shellDistDir + path.sep).toLowerCase()
+            : shellDistDir + path.sep;
+        if (cmpTarget.startsWith(cmpDist)) return true;
       }
     } catch {
       // Invalid URL — block navigation
     }
-    event.preventDefault();
+    return false;
+  };
+  uiView.webContents.on("will-navigate", (event, navUrl) => {
+    if (!isAllowedShellNav(navUrl)) event.preventDefault();
+  });
+  uiView.webContents.on("will-redirect", (event, navUrl) => {
+    if (!isAllowedShellNav(navUrl)) event.preventDefault();
+  });
+  uiView.webContents.on("will-frame-navigate", (event) => {
+    if (!isAllowedShellNav(event.url)) event.preventDefault();
   });
   if (!devShellOrigin) {
-    uiView.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+    uiShellSession.webRequest.onHeadersReceived((details, callback) => {
       const urlStr = details.url || "";
       if (urlStr.startsWith("file://")) {
-        callback({
-          responseHeaders: {
-            ...details.responseHeaders,
-            "Content-Security-Policy": [
-              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https: http:; font-src 'self' data:; connect-src 'self' blob: https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self';",
-            ],
-          },
-        });
+        const headers: Record<string, string[]> = {};
+        for (const [k, v] of Object.entries(details.responseHeaders ?? {})) {
+          if (k.toLowerCase() !== "content-security-policy") headers[k] = v;
+        }
+        headers["Content-Security-Policy"] = [
+          "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https: http:; media-src 'self' blob: data:; font-src 'self' data:; connect-src 'self' blob: https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self';",
+        ];
+        callback({ responseHeaders: headers });
         return;
       }
       callback({ responseHeaders: details.responseHeaders });
@@ -581,7 +650,7 @@ function createAppWindow(shellState: DesktopShellState): void {
   });
 
   vpnManager.killSwitch.registerShellWebContents(uiView.webContents.id);
-  isVpnActiveRef = () => vpnManager.hasAnyActiveTunnel();
+  isVpnActiveRef = () => vpnManager.isWorkspaceConnected(getEffectiveWorkspaceId());
   const blockedAgentRebindHosts = new Set<string>();
   const getSessionVpnMode = (sesForReq: Electron.Session) => vpnManager.getVpnModeForSession(sesForReq);
   adblock.setKillSwitchGuard((sesForReq, details) =>
@@ -1154,12 +1223,12 @@ function createAppWindow(shellState: DesktopShellState): void {
         const result = await dialog.showMessageBox(ownerWin, {
           type: "question",
           buttons: ["Allow", "Block"],
-          defaultId: 0,
+          defaultId: 1,
           cancelId: 1,
           title: "Site Permission",
           message: `${origin} requests access to ${permission}`,
           checkboxLabel: "Remember for this site",
-          checkboxChecked: true,
+          checkboxChecked: false,
         });
         const allow = result.response === 0;
         if (result.checkboxChecked) {
@@ -1213,9 +1282,22 @@ function createAppWindow(shellState: DesktopShellState): void {
 
     let targetWindow: BrowserWindow | null = mainWindow;
     try {
+      const reqFrame = (request as { frame?: { top?: { routingId?: number } } }).frame;
       const focused = BrowserWindow.getFocusedWindow();
-      if (focused && !focused.isDestroyed() && focused !== mainWindow) {
+      const matchedTab = request.securityOrigin
+        ? tabPool?.getActiveTab()
+        : undefined;
+      if (
+        !reqFrame &&
+        focused &&
+        !focused.isDestroyed() &&
+        focused !== mainWindow
+      ) {
         targetWindow = focused;
+      } else if (reqFrame && focused && !focused.isDestroyed() && focused !== mainWindow) {
+        if (!matchedTab || matchedTab.workspaceId !== store.getWorkspaces().activeWorkspaceId) {
+          targetWindow = focused;
+        }
       }
     } catch {
       // Fallback to mainWindow
@@ -1225,13 +1307,16 @@ function createAppWindow(shellState: DesktopShellState): void {
 
     if (targetWindow === mainWindow) {
       const active = tabPool?.getActiveTab();
-      if (active) active.hasActiveCapture = true;
-      return displayMediaPicker.pickSource({
+      const picked = await displayMediaPicker.pickSource({
         origin: hostLabel,
         audioRequested: request.audioRequested,
         theme,
         accentHex,
       });
+      if (active) {
+        active.hasActiveCapture = Boolean(picked && (picked.video || picked.audio));
+      }
+      return picked;
     }
 
     const popupPicker = new DisplayMediaPickerController(targetWindow, popoverPreloadPath);
@@ -1291,9 +1376,9 @@ function createAppWindow(shellState: DesktopShellState): void {
     const already = existing.find((e) => path.resolve(e.path).toLowerCase() === cleanDir);
     if (already) return already;
     if (extApi) {
-      return extApi.loadExtension(dirPath, { allowFileAccess: true });
+      return extApi.loadExtension(dirPath, { allowFileAccess: false });
     }
-    return targetSes.loadExtension(dirPath, { allowFileAccess: true });
+    return targetSes.loadExtension(dirPath, { allowFileAccess: false });
   };
 
   const syncExtensionsToSession = (targetSes: electron.Session) => {
@@ -1438,7 +1523,7 @@ function createAppWindow(shellState: DesktopShellState): void {
       return incSes;
     }
     const ws = store.getWorkspaces().workspaces.find((w) => w.id === workspaceId);
-    if (!ws || ws.isolatedSession === false) {
+    if (workspaceId === "ws-default" && (!ws || ws.isolatedSession === false)) {
       ensureSessionHooks(session.defaultSession, buildSessionHooks(), "default");
       syncExtensionsToSession(session.defaultSession);
       return session.defaultSession;
@@ -1466,6 +1551,9 @@ function createAppWindow(shellState: DesktopShellState): void {
     },
     onActiveTabChanged: (prevTabId, nextTabId) => {
       void handleActiveTabChangedForAutoPip(prevTabId, nextTabId);
+      if (prevTabId && prevTabId !== nextTabId) {
+        displayMediaPicker.cancelPending();
+      }
       if (quickLoginPrompt && quickLoginPrompt.tabId !== nextTabId) {
         quickLoginPrompt = null;
         publishProfileState();
@@ -1473,6 +1561,9 @@ function createAppWindow(shellState: DesktopShellState): void {
     },
     onTabsChanged: () => {
       publishTabsAndAdblock();
+      if (!tabPool.getActiveTab()) {
+        displayMediaPicker.cancelPending();
+      }
       if (quickLoginPrompt && !tabPool.getTab(quickLoginPrompt.tabId)) {
         quickLoginPrompt = null;
         publishProfileState();
@@ -1482,6 +1573,9 @@ function createAppWindow(shellState: DesktopShellState): void {
       void closeIncognitoSession();
     },
     onNavigationCommitted: (tabId, url, title) => {
+      if (tabPool.getActiveTab()?.id === tabId) {
+        displayMediaPicker.cancelPending();
+      }
       const wsId = tabPool.getTab(tabId)?.workspaceId;
       if (quickLoginPrompt && quickLoginPrompt.tabId === tabId) {
         try {
@@ -1581,16 +1675,15 @@ function createAppWindow(shellState: DesktopShellState): void {
           }
         });
         const pendingContinue = pendingGoogleContinueByTab.get(tab.id);
-        if (pendingContinue && pendingContinue.expiresAt > Date.now()) {
+        if (pendingContinue && pendingContinue.expiresAt > Date.now() && !isIncognitoWorkspace(tab.workspaceId)) {
           try {
             const parsed = new URL(pageUrl);
-            if (parsed.hostname.toLowerCase() === "accounts.google.com") {
-              const savedGoogleCreds = vault
-                .findForOrigin(tab.workspaceId, "https://accounts.google.com")
-                .find((entry) => entry.username.toLowerCase() === pendingContinue.email.toLowerCase());
+            if (parsed.protocol === "https:" && parsed.hostname.toLowerCase() === "accounts.google.com") {
+              // Consume immediately on first send to prevent 90s replay across navigations.
+              pendingGoogleContinueByTab.delete(tab.id);
               wc.send("vizzard:trigger-google-continue", {
                 email: pendingContinue.email,
-                password: savedGoogleCreds?.password,
+                expectedOrigin: parsed.origin,
               });
             }
           } catch {
@@ -1603,15 +1696,16 @@ function createAppWindow(shellState: DesktopShellState): void {
           try {
             const parsed = new URL(pageUrl);
             const host = parsed.hostname.toLowerCase();
-            if (host === "myaccount.google.com" || host === "mail.google.com" || host === "accounts.google.com") {
+            if (
+              parsed.protocol === "https:" &&
+              (host === "myaccount.google.com" || host === "mail.google.com" || host === "accounts.google.com")
+            ) {
               void wc
                 .executeJavaScript(
                   `(() => {
                     const attrEl = document.querySelector('[data-email],[data-identifier]');
                     const attrVal = attrEl?.getAttribute('data-email') || attrEl?.getAttribute('data-identifier') || '';
-                    if (/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(attrVal)) return attrVal;
-                    const textMatch = (document.body?.innerText || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/i);
-                    return textMatch ? textMatch[0] : '';
+                    return /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(attrVal) ? attrVal : '';
                   })()`,
                   true,
                 )
@@ -2073,12 +2167,9 @@ function createAppWindow(shellState: DesktopShellState): void {
     }
   });
 
-  // Attach Adblock, permissions, headers & downloads to shell session and default session
-  const ses = uiView.webContents.session;
-  ensureSessionHooks(ses, buildSessionHooks(), "shell-session");
-  if (session.defaultSession !== ses) {
-    ensureSessionHooks(session.defaultSession, buildSessionHooks(), "default-session");
-  }
+  // Attach Adblock, permissions, headers & downloads strictly to browser defaultSession (never uiShellSession).
+  const ses = session.defaultSession;
+  ensureSessionHooks(ses, buildSessionHooks(), "default-session");
 
   const publishExtensions = () => {
     const pinnedSet = new Set(store.getPinnedExtensionIds());
@@ -2465,8 +2556,9 @@ function createAppWindow(shellState: DesktopShellState): void {
         .filter((t): t is NonNullable<typeof t> => Boolean(t));
       if (members.length === 0) return { ok: false };
       const lead = members[0];
-      let imageDataUrl = lead.getCachedPreview();
-      if (!imageDataUrl && tabPool.isTabVisibleInStage(lead.id)) {
+      const groupHasIncognito = members.some((m) => isIncognitoWorkspace(m.workspaceId));
+      let imageDataUrl = groupHasIncognito ? undefined : lead.getCachedPreview();
+      if (!groupHasIncognito && !imageDataUrl && tabPool.isTabVisibleInStage(lead.id)) {
         imageDataUrl = await lead.capturePreview({ maxAgeMs: 1200 });
       }
       if (!tabHoverPreview.isRequestCurrent(seq)) return { ok: false };
@@ -2480,7 +2572,7 @@ function createAppWindow(shellState: DesktopShellState): void {
           imageDataUrl,
           statusBadge: `${members.length} Panes`,
           isGroup: true,
-          isIncognito: isIncognitoWorkspace(lead.workspaceId),
+          isIncognito: groupHasIncognito,
           groupSummary: members.slice(0, 4).map((m) => m.currentTitle || m.currentUrl),
           theme,
           accentHex,
@@ -2494,8 +2586,10 @@ function createAppWindow(shellState: DesktopShellState): void {
     const tab = tabPool.getTab(p.tabId);
     if (!tab) return { ok: false };
     const snap = tab.getSnapshot();
-    let imageDataUrl = tab.getCachedPreview();
+    const tabIsIncognito = isIncognitoWorkspace(tab.workspaceId);
+    let imageDataUrl = tabIsIncognito ? undefined : tab.getCachedPreview();
     if (
+      !tabIsIncognito &&
       !snap.isHibernated &&
       !tab.isInternalPage() &&
       !snap.errorInfo &&
@@ -2829,6 +2923,11 @@ function createAppWindow(shellState: DesktopShellState): void {
   // Local Encrypted Password Vault
   ipc.handle("vault:save-pending", (p) => {
     if (!pendingVaultSave || pendingVaultSave.id !== p.promptId) return { ok: false };
+    if (isIncognitoWorkspace(pendingVaultSave.workspaceId)) {
+      pendingVaultSave = null;
+      publishVaultState();
+      return { ok: false, error: "Passwords cannot be saved in Incognito." };
+    }
     try {
       vault.upsertEntry(
         pendingVaultSave.workspaceId,
@@ -2851,56 +2950,120 @@ function createAppWindow(shellState: DesktopShellState): void {
     return { ok: true };
   });
   ipc.handle("vault:delete", (p) => {
+    const meta = vault.getEntryMeta ? vault.getEntryMeta(p.entryId) : null;
+    if (meta && isIncognitoWorkspace(meta.workspaceId)) return { ok: false };
     const ok = vault.deleteEntry(p.entryId);
     publishVaultState();
     return { ok };
   });
-  ipc.handle("vault:copy-password", (p) => {
-    const creds = vault.getCredentials(p.entryId);
-    if (!creds) return { ok: false };
-    clipboard.writeText(creds.password);
+  const scheduleSensitiveClipboardClear = (value: string, delayMs = 30_000): void => {
+    if (!value) return;
+    const norm = (s: string) => s.replace(/\r\n/g, "\n");
     setTimeout(async () => {
       try {
-        if ((await clipboard.readText()) === creds.password) {
+        if (norm(await clipboard.readText()) === norm(value)) {
           clipboard.clear();
         }
       } catch {
-        // Ignore
+        // Ignore clipboard read/clear failures
       }
-    }, 30_000);
-    return { ok: true };
-  });
-  ipc.handle("vault:fill-active", async (p) => {
-    const creds = vault.getCredentials(p.entryId);
-    const active = tabPool.getActiveTab();
-    const wc = active?.view?.webContents;
-    if (!creds || !active || !wc || wc.isDestroyed()) return { ok: false };
-    if (creds.password) {
-      active.agentDOM.addSecrets([creds.password]);
+    }, delayMs).unref?.();
+  };
+  const resolveMatchingVaultOrigin = (
+    entryWorkspaceId: string,
+    entryOrigin: string,
+    tab: { workspaceId: string; currentUrl: string; view?: { webContents?: Electron.WebContents } | null },
+  ): string | null => {
+    if (!entryWorkspaceId || isIncognitoWorkspace(tab.workspaceId) || tab.workspaceId !== entryWorkspaceId) {
+      return null;
     }
-    // Route password-only fills through the vz-private isolated world with exact-origin binding
-    if (!creds.username && creds.password && active.currentUrl.startsWith("https://")) {
-      const injected = await active.agentDOM
+    const wc = tab.view?.webContents;
+    const liveUrl = wc && !wc.isDestroyed() ? wc.getURL() || tab.currentUrl : tab.currentUrl;
+    const expected = normalizeExactOrigin(entryOrigin);
+    const activeOrigin = normalizeExactOrigin(liveUrl);
+    if (!expected || !activeOrigin || expected !== activeOrigin) return null;
+    return expected;
+  };
+  const fillVaultCredentialsIntoTab = async (
+    tab: NonNullable<ReturnType<typeof tabPool.getTab>>,
+    wc: Electron.WebContents,
+    creds: { workspaceId: string; origin: string; username: string; password: string },
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const boundOrigin = resolveMatchingVaultOrigin(creds.workspaceId, creds.origin, tab);
+    if (!boundOrigin) {
+      return { ok: false, error: "Saved login does not match this tab's origin or workspace." };
+    }
+    if (creds.password) {
+      tab.agentDOM.addSecrets([creds.password]);
+    }
+    if (boundOrigin.startsWith("https://")) {
+      wc.send("vizzard:vault-fill", {
+        username: creds.username || "",
+        password: "",
+        focusPassword: Boolean(creds.password),
+        expectedOrigin: boundOrigin,
+      });
+      await new Promise((r) => setTimeout(r, 45));
+      if (!creds.password) return { ok: true };
+      if (wc.isDestroyed()) return { ok: false, error: "Tab closed before autofill." };
+      const stillOrigin = resolveMatchingVaultOrigin(creds.workspaceId, creds.origin, tab);
+      if (!stillOrigin || stillOrigin !== boundOrigin) {
+        return { ok: false, error: "Tab origin changed before password injection." };
+      }
+      wc.focus();
+      const injected = await tab.agentDOM
         .injectPrivateValue({
-          origin: active.currentUrl,
+          origin: boundOrigin,
           value: creds.password,
           mode: "insert",
           isSecret: true,
+          requirePasswordField: true,
         })
         .catch(() => null);
       if (injected?.ok) return { ok: true };
+      // Fail closed on HTTPS: never downgrade password fills to plaintext renderer IPC.
+      return {
+        ok: false,
+        error: "Could not securely inject password into a visible password field on this origin.",
+      };
     }
-    wc.send("vizzard:vault-fill", {
-      username: creds.username,
-      password: creds.password,
-    });
+    // P1-12: Never transmit passwords over plaintext IPC on non-HTTPS origins.
+    return {
+      ok: false,
+      error: "Password autofill requires HTTPS to prevent plaintext credential interception.",
+    };
+  };
+  ipc.handle("vault:copy-password", (p) => {
+    let creds: ReturnType<typeof vault.getCredentials>;
+    try {
+      creds = vault.getCredentials(p.entryId);
+    } catch {
+      return { ok: false };
+    }
+    if (!creds || isIncognitoWorkspace(creds.workspaceId)) return { ok: false };
+    clipboard.writeText(creds.password);
+    scheduleSensitiveClipboardClear(creds.password);
     return { ok: true };
+  });
+  ipc.handle("vault:fill-active", async (p) => {
+    let creds: ReturnType<typeof vault.getCredentials>;
+    try {
+      creds = vault.getCredentials(p.entryId);
+    } catch {
+      return { ok: false, error: "Vault entry failed integrity verification." };
+    }
+    const active = tabPool.getActiveTab();
+    const wc = active?.view?.webContents;
+    if (!creds || !active || !wc || wc.isDestroyed()) return { ok: false };
+    return await fillVaultCredentialsIntoTab(active, wc, creds);
   });
   ipc.handle("vault:generate-password", () => ({
     password: generateStrongPassword(18),
   }));
   ipc.handle("vault:set-totp", (p) => {
     try {
+      const meta = vault.getEntryMeta ? vault.getEntryMeta(p.entryId) : null;
+      if (!meta || isIncognitoWorkspace(meta.workspaceId)) return { ok: false };
       const ok = vault.setTotpSecret(p.entryId, p.totpSecretOrUri);
       if (ok) publishVaultState();
       return { ok };
@@ -2909,40 +3072,74 @@ function createAppWindow(shellState: DesktopShellState): void {
     }
   });
   ipc.handle("vault:copy-totp", (p) => {
-    const totp = vault.getTotpCode(p.entryId);
+    let totp: ReturnType<typeof vault.getTotpCode>;
+    try {
+      const meta = vault.getEntryMeta
+        ? vault.getEntryMeta(p.entryId)
+        : vault.listEntries().find((e) => e.id === p.entryId) ?? null;
+      if (!meta || isIncognitoWorkspace(meta.workspaceId)) return { ok: false };
+      totp = vault.getTotpCode(p.entryId);
+    } catch {
+      return { ok: false };
+    }
     if (!totp) return { ok: false };
     clipboard.writeText(totp.code);
-    setTimeout(async () => {
-      try {
-        if ((await clipboard.readText()) === totp.code) {
-          clipboard.clear();
-        }
-      } catch {
-        // Ignore clipboard check failures
-      }
-    }, 30_000);
-    return { ok: true, code: totp.code, remainingSec: totp.remainingSec };
+    scheduleSensitiveClipboardClear(totp.code);
+    return { ok: true, remainingSec: totp.remainingSec };
   });
   ipc.handle("vault:export-encrypted", async (p) => {
     if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, cancelled: true };
-    const wsId = store.getWorkspaces().activeWorkspaceId;
+    const wsId = getEffectiveWorkspaceId();
+    if (isIncognitoWorkspace(wsId)) {
+      return { ok: false, error: "Vault backups cannot be exported from Incognito." };
+    }
     const picked = await dialog.showSaveDialog(mainWindow, {
       title: "Export Encrypted Vault Backup",
       defaultPath: `vizzard-vault-${new Date().toISOString().slice(0, 10)}.vizzard-vault`,
       filters: [{ name: "Vizzard Vault Backup", extensions: ["vizzard-vault", "json"] }],
     });
     if (picked.canceled || !picked.filePath) return { ok: false, cancelled: true };
+    let tmpExportPath = "";
     try {
+      const targetPath = assertSafeParentAndLeafForWrite(picked.filePath);
       const payload = vault.exportEncryptedBackup(p.passphrase, wsId);
-      fs.writeFileSync(picked.filePath, payload, "utf8");
-      return { ok: true, filePath: picked.filePath };
+      tmpExportPath = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+      fs.writeFileSync(tmpExportPath, payload, { encoding: "utf8", mode: 0o600 });
+      if (process.platform === "win32") {
+        try {
+          const user = os.userInfo().username;
+          const domain = process.env.USERDOMAIN;
+          const principal = domain ? `${domain}\\${user}` : user;
+          if (principal) {
+            const sysRoot = process.env.SystemRoot || "C:\\Windows";
+            const icaclsExe = path.join(sysRoot, "System32", "icacls.exe");
+            execFileSync(icaclsExe, [tmpExportPath, "/inheritance:r", "/grant:r", `${principal}:(R,W)`], {
+              windowsHide: true,
+              stdio: "ignore",
+            });
+          }
+        } catch {
+          // Best-effort NTFS ACL hardening before atomic rename
+        }
+      } else {
+        try { fs.chmodSync(tmpExportPath, 0o600); } catch { /* ignore */ }
+      }
+      fs.renameSync(tmpExportPath, targetPath);
+      tmpExportPath = "";
+      return { ok: true, filePath: targetPath };
     } catch (err) {
+      if (tmpExportPath) {
+        try { fs.unlinkSync(tmpExportPath); } catch { /* ignore */ }
+      }
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
   ipc.handle("vault:import-encrypted", async (p) => {
     if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, cancelled: true };
-    const wsId = store.getWorkspaces().activeWorkspaceId;
+    const wsId = getEffectiveWorkspaceId();
+    if (isIncognitoWorkspace(wsId)) {
+      return { ok: false, error: "Vault backups cannot be imported into Incognito." };
+    }
     const picked = await dialog.showOpenDialog(mainWindow, {
       title: "Restore Encrypted Vault Backup",
       filters: [{ name: "Vizzard Vault Backup", extensions: ["vizzard-vault", "json"] }],
@@ -2950,7 +3147,15 @@ function createAppWindow(shellState: DesktopShellState): void {
     });
     if (picked.canceled || picked.filePaths.length === 0) return { ok: false, cancelled: true };
     try {
-      const raw = fs.readFileSync(picked.filePaths[0], "utf8");
+      const targetPath = assertSafeParentAndLeafForWrite(picked.filePaths[0]);
+      const st = fs.lstatSync(targetPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return { ok: false, error: "Backup file must be a regular non-symlink file." };
+      }
+      if (st.size > 16 * 1024 * 1024) {
+        return { ok: false, error: "Backup file exceeds 16 MiB limit." };
+      }
+      const raw = fs.readFileSync(targetPath, "utf8");
       const res = vault.importEncryptedBackup(raw, p.passphrase, wsId);
       publishVaultState();
       return { ok: true, added: res.added, updated: res.updated };
@@ -3028,9 +3233,20 @@ function createAppWindow(shellState: DesktopShellState): void {
     payload: { origin?: string; username?: string },
   ) => {
     const sourceTab = tabPool.findTabByWebContents(event.sender);
-    if (!sourceTab || isIncognitoWorkspace(sourceTab.workspaceId) || !payload?.origin || !payload?.username?.trim()) return;
+    if (
+      !sourceTab ||
+      event.senderFrame !== event.sender.mainFrame ||
+      isIncognitoWorkspace(sourceTab.workspaceId) ||
+      !payload?.origin ||
+      !payload?.username?.trim()
+    ) return;
+    const liveOrigin = normalizeExactOrigin(
+      event.sender.isDestroyed() ? sourceTab.currentUrl : event.sender.getURL() || sourceTab.currentUrl,
+    );
+    const reqOrigin = normalizeExactOrigin(payload.origin);
+    if (!liveOrigin || !reqOrigin || liveOrigin !== reqOrigin) return;
     pendingObservedUsernames.set(
-      `${sourceTab.id}|${payload.origin}`,
+      `${sourceTab.id}|${liveOrigin}`,
       payload.username.trim(),
     );
   };
@@ -3039,19 +3255,30 @@ function createAppWindow(shellState: DesktopShellState): void {
     payload: { origin?: string; username?: string; password?: string },
   ) => {
     const sourceTab = tabPool.findTabByWebContents(event.sender);
-    if (!sourceTab || isIncognitoWorkspace(sourceTab.workspaceId) || !payload?.origin || !payload?.password) return;
-    const key = `${sourceTab.id}|${payload.origin}`;
+    if (
+      !sourceTab ||
+      event.senderFrame !== event.sender.mainFrame ||
+      isIncognitoWorkspace(sourceTab.workspaceId) ||
+      !payload?.origin ||
+      !payload?.password
+    ) return;
+    const liveOrigin = normalizeExactOrigin(
+      event.sender.isDestroyed() ? sourceTab.currentUrl : event.sender.getURL() || sourceTab.currentUrl,
+    );
+    const reqOrigin = normalizeExactOrigin(payload.origin);
+    if (!liveOrigin || !reqOrigin || liveOrigin !== reqOrigin) return;
+    const key = `${sourceTab.id}|${liveOrigin}`;
     const observed = pendingObservedUsernames.get(key);
     const uname = (payload.username?.trim() || observed || "Account").trim();
     pendingObservedUsernames.delete(key);
-    const existing = vault.findForOrigin(sourceTab.workspaceId, payload.origin);
+    const existing = vault.findForOrigin(sourceTab.workspaceId, liveOrigin);
     if (existing.some((e) => e.username === uname && e.password === payload.password)) {
       return; // Already saved with identical password
     }
     pendingVaultSave = {
       id: `vprompt-${crypto.randomUUID().slice(0, 8)}`,
       workspaceId: sourceTab.workspaceId,
-      origin: payload.origin,
+      origin: liveOrigin,
       username: uname,
       password: payload.password,
       tabId: sourceTab.id,
@@ -3067,23 +3294,48 @@ function createAppWindow(shellState: DesktopShellState): void {
     },
   ) => {
     const sourceTab = tabPool.findTabByWebContents(event.sender);
-    if (!sourceTab || isIncognitoWorkspace(sourceTab.workspaceId) || !payload?.origin || !payload?.rect) {
+    if (
+      !sourceTab ||
+      event.senderFrame !== event.sender.mainFrame ||
+      isIncognitoWorkspace(sourceTab.workspaceId) ||
+      !payload?.origin ||
+      !payload?.rect
+    ) {
       autofillPopover.hide();
       return;
     }
-    if (!tabPool.isTabVisibleInStage(sourceTab.id)) return;
-    const candidates = vault
-      .findForOrigin(sourceTab.workspaceId, payload.origin)
-      .map((e) => ({
-        id: e.id,
-        username: e.username,
-        origin: payload.origin!,
-        totpCode: e.totpCode,
-        totpRemainingSec: e.totpRemainingSec,
-      }));
+    const tabOrigin = normalizeExactOrigin(
+      event.sender.isDestroyed() ? sourceTab.currentUrl : event.sender.getURL() || sourceTab.currentUrl,
+    );
+    const reqOrigin = normalizeExactOrigin(payload.origin);
+    if (!tabOrigin || !reqOrigin || tabOrigin !== reqOrigin) {
+      autofillPopover.hide();
+      return;
+    }
+    if (!tabPool.isTabVisibleInStage(sourceTab.id)) {
+      autofillPopover.hide();
+      return;
+    }
+    const { x: rx, y: ry, width: rw, height: rh } = payload.rect;
+    if (![rx, ry, rw, rh].every((n) => typeof n === "number" && Number.isFinite(n))) {
+      autofillPopover.hide();
+      return;
+    }
+    const isHttpsOrigin = tabOrigin.startsWith("https://");
+    const candidates = isHttpsOrigin
+      ? vault
+          .findForOrigin(sourceTab.workspaceId, tabOrigin)
+          .map((e) => ({
+            id: e.id,
+            username: e.username,
+            origin: tabOrigin,
+            totpCode: e.totpCode,
+            totpRemainingSec: e.totpRemainingSec,
+          }))
+      : [];
     const isOtpFocus = payload.inputKind === "otp";
     const showGenerator =
-      payload.inputKind === "new-password" || payload.inputKind === "password";
+      isHttpsOrigin && (payload.inputKind === "new-password" || payload.inputKind === "password");
     if (candidates.length === 0 && !showGenerator) {
       autofillPopover.hide();
       return;
@@ -3095,13 +3347,13 @@ function createAppWindow(shellState: DesktopShellState): void {
     void autofillPopover.show(
       sourceTab.id,
       {
-        x: vp.x + payload.rect.x,
-        y: vp.y + payload.rect.y,
-        width: payload.rect.width,
-        height: payload.rect.height,
+        x: vp.x + Math.max(0, Math.min(rx, Math.max(0, vp.width - 1))),
+        y: vp.y + Math.max(0, Math.min(ry, Math.max(0, vp.height - 1))),
+        width: Math.max(0, Math.min(rw, vp.width)),
+        height: Math.max(0, Math.min(rh, vp.height)),
       },
       {
-        origin: payload.origin,
+        origin: tabOrigin,
         candidates,
         showGenerator,
         isOtpFocus,
@@ -3119,17 +3371,19 @@ function createAppWindow(shellState: DesktopShellState): void {
     sourceTab.setDirtyForm(Boolean(payload?.dirty));
   };
   const onKeystrokeSoundFromTab = (
-    _event: Electron.IpcMainEvent,
+    event: Electron.IpcMainEvent,
     payload: { phase?: string; key?: string; code?: string },
   ) => {
+    const sourceTab = tabPool.findTabByWebContents(event.sender);
+    if (!sourceTab || isIncognitoWorkspace(sourceTab.workspaceId)) return;
     if (store.getSettings().mechanicalKeySounds === false) return;
     if (!payload || (payload.phase !== "down" && payload.phase !== "up")) return;
     uiKeysoundSeq += 1;
     ipc.publishState("ui.keysound", {
       seq: uiKeysoundSeq,
       phase: payload.phase,
-      key: typeof payload.key === "string" ? payload.key : "",
-      code: typeof payload.code === "string" ? payload.code : undefined,
+      key: typeof payload.key === "string" ? payload.key.slice(0, 32) : "",
+      code: typeof payload.code === "string" ? payload.code.slice(0, 32) : undefined,
     });
   };
   const onAutofillBlurFromTab = (event: Electron.IpcMainEvent) => {
@@ -3214,73 +3468,64 @@ function createAppWindow(shellState: DesktopShellState): void {
       const targetTab = targetTabId ? tabPool.getTab(targetTabId) : tabPool.getActiveTab();
       const wc = targetTab?.view?.webContents;
       autofillPopover.hide();
-      if (!targetTab || !wc || wc.isDestroyed()) return;
+      if (!targetTab || !wc || wc.isDestroyed() || isIncognitoWorkspace(targetTab.workspaceId) || !tabPool.isTabVisibleInStage(targetTab.id)) return;
       if (action.type === "fill" && typeof action.entryId === "string") {
-        const creds = vault.getCredentials(action.entryId);
-        if (!creds) return;
-        if (creds.password) {
-          targetTab.agentDOM.addSecrets([creds.password]);
-        }
-        if (!creds.username && creds.password && targetTab.currentUrl.startsWith("https://")) {
-          void targetTab.agentDOM
-            .injectPrivateValue({
-              origin: targetTab.currentUrl,
-              value: creds.password,
-              mode: "insert",
-              isSecret: true,
-            })
-            .then((res) => {
-              if (!res.ok && !wc.isDestroyed()) {
-                wc.send("vizzard:vault-fill", {
-                  username: creds.username,
-                  password: creds.password,
-                });
-              }
-            })
-            .catch(() => {
-              if (!wc.isDestroyed()) {
-                wc.send("vizzard:vault-fill", {
-                  username: creds.username,
-                  password: creds.password,
-                });
-              }
-            });
+        let creds: ReturnType<typeof vault.getCredentials>;
+        try {
+          creds = vault.getCredentials(action.entryId);
+        } catch {
           return;
         }
-        wc.send("vizzard:vault-fill", {
-          username: creds.username,
-          password: creds.password,
-        });
+        if (!creds) return;
+        void fillVaultCredentialsIntoTab(targetTab, wc, creds).catch(() => {});
       } else if (action.type === "fill-otp" && typeof action.entryId === "string") {
-        const totp = vault.getTotpCode(action.entryId);
+        const entryMeta = vault.getEntryMeta
+          ? vault.getEntryMeta(action.entryId)
+          : vault.listEntries(targetTab.workspaceId).find((e) => e.id === action.entryId) ?? null;
+        const boundOrigin = entryMeta
+          ? resolveMatchingVaultOrigin(entryMeta.workspaceId, entryMeta.origin, targetTab)
+          : null;
+        if (!boundOrigin) return;
+        let totp: ReturnType<typeof vault.getTotpCode>;
+        try {
+          totp = vault.getTotpCode(action.entryId);
+        } catch {
+          return;
+        }
         if (!totp) return;
-        clipboard.writeText(totp.code);
         targetTab.agentDOM.addSecrets([totp.code]);
-        if (targetTab.currentUrl.startsWith("https://")) {
+        if (boundOrigin.startsWith("https://")) {
+          wc.focus();
           void targetTab.agentDOM
             .injectPrivateValue({
-              origin: targetTab.currentUrl,
+              origin: boundOrigin,
               value: totp.code,
               mode: "insert",
               isSecret: true,
+              requireOtpField: true,
             })
-            .then((res) => {
-              if (!res.ok && !wc.isDestroyed()) {
-                wc.send("vizzard:otp-fill", { code: totp.code });
-              }
-            })
-            .catch(() => {
-              if (!wc.isDestroyed()) {
-                wc.send("vizzard:otp-fill", { code: totp.code });
-              }
-            });
+            .catch(() => {});
           return;
         }
-        wc.send("vizzard:otp-fill", { code: totp.code });
+        // P1-12: Never transmit OTP codes over plaintext IPC on non-HTTPS origins.
+        return;
       } else if (action.type === "generate") {
-        wc.send("vizzard:vault-fill-generated", {
-          password: generateStrongPassword(18),
-        });
+        if (isIncognitoWorkspace(targetTab.workspaceId)) return;
+        const liveOrigin = normalizeExactOrigin(
+          wc.isDestroyed() ? targetTab.currentUrl : wc.getURL() || targetTab.currentUrl,
+        );
+        if (!liveOrigin || !liveOrigin.startsWith("https://")) return;
+        const generated = generateStrongPassword(18);
+        targetTab.agentDOM.addSecrets([generated]);
+        void targetTab.agentDOM
+          .injectPrivateValue({
+            origin: liveOrigin,
+            value: generated,
+            mode: "insert",
+            isSecret: true,
+            requirePasswordField: true,
+          })
+          .catch(() => {});
       }
       return;
     }
@@ -3776,6 +4021,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     event: Electron.IpcMainEvent,
     payload: { origin?: string; title?: string; hasGoogleSso?: boolean; hasLoginForm?: boolean },
   ) => {
+    if (event.senderFrame !== event.sender.mainFrame) return;
     const sourceTab = tabPool.findTabByWebContents(event.sender);
     if (!sourceTab || isIncognitoWorkspace(sourceTab.workspaceId) || !payload?.origin) return;
     if (store.getSettings(sourceTab.workspaceId).quickGoogleLoginEnabled === false) return;
@@ -3784,8 +4030,10 @@ function createAppWindow(shellState: DesktopShellState): void {
     if (snap.accounts.length === 0) return;
     if (dismissedQuickLoginOrigins.has(payload.origin)) return;
     try {
+      const liveParsed = new URL(event.sender.getURL());
       const parsed = new URL(payload.origin);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+      if (liveParsed.protocol !== "https:" || parsed.protocol !== "https:") return;
+      if (liveParsed.origin !== parsed.origin) return;
       if (parsed.hostname.toLowerCase() === "accounts.google.com") {
         const pendingContinue = pendingGoogleContinueByTab.get(sourceTab.id);
         if (pendingContinue && pendingContinue.expiresAt > Date.now()) {
@@ -3910,33 +4158,45 @@ function createAppWindow(shellState: DesktopShellState): void {
   });
   ipc.handle("profile:continue-with-google", (p) => {
     const targetTab = (p.tabId ? tabPool.getTab(p.tabId) : undefined) ?? tabPool.getActiveTab();
-    if (!targetTab) return { ok: false };
+    if (!targetTab || isIncognitoWorkspace(targetTab.workspaceId)) return { ok: false };
     const snap = store.getGoogleProfileState();
     const chosen =
       (p.accountId ? snap.accounts.find((a) => a.id === p.accountId) : undefined) ??
       snap.accounts.find((a) => a.id === snap.activeAccountId) ??
       snap.accounts[0];
     if (!chosen) return { ok: false };
+    let liveOrigin: string | undefined;
+    if (targetTab.view && !targetTab.view.webContents.isDestroyed()) {
+      try {
+        const parsed = new URL(targetTab.view.webContents.getURL());
+        if (parsed.protocol === "https:") {
+          liveOrigin = parsed.origin;
+        }
+      } catch {
+        liveOrigin = undefined;
+      }
+    }
+    if (!liveOrigin) return { ok: false };
     store.setActiveGoogleAccount(chosen.id);
-    pendingGoogleContinueByTab.set(targetTab.id, {
-      email: chosen.email,
-      expiresAt: Date.now() + 90_000,
-    });
+    const isAccountsGoogle = /^https:\/\/accounts\.google\.com$/i.test(liveOrigin);
+    if (!isAccountsGoogle) {
+      pendingGoogleContinueByTab.set(targetTab.id, {
+        email: chosen.email,
+        expiresAt: Date.now() + 90_000,
+      });
+    } else {
+      pendingGoogleContinueByTab.delete(targetTab.id);
+    }
     if (quickLoginPrompt && quickLoginPrompt.tabId === targetTab.id) {
       dismissedQuickLoginOrigins.delete(quickLoginPrompt.origin);
       quickLoginPrompt = null;
     }
     publishProfileState();
-    const googleCred = vault
-      .findForOrigin(targetTab.workspaceId, "https://accounts.google.com")
-      .find((entry) => entry.username.toLowerCase() === chosen.email.toLowerCase());
-    if (targetTab.view && !targetTab.view.webContents.isDestroyed()) {
-      targetTab.view.webContents.send("vizzard:trigger-google-continue", {
-        email: chosen.email,
-        password: googleCred?.password,
-      });
-      targetTab.view.webContents.focus();
-    }
+    targetTab.view!.webContents.send("vizzard:trigger-google-continue", {
+      email: chosen.email,
+      expectedOrigin: liveOrigin,
+    });
+    targetTab.view!.webContents.focus();
     return { ok: true };
   });
   ipc.handle("profile:dismiss-quick-login", (p) => {
@@ -4540,33 +4800,86 @@ function createAppWindow(shellState: DesktopShellState): void {
   const isAllowedDownloadFilePath = (candidatePath: string): boolean => {
     if (!candidatePath) return false;
     const resolved = path.resolve(candidatePath);
-    const tracked = getCombinedDownloads().some(
-      (d) => d.savePath && path.resolve(d.savePath) === resolved,
-    );
+    try {
+      const st = fs.lstatSync(resolved);
+      if (!st.isFile() || st.isSymbolicLink()) return false;
+    } catch {
+      return false;
+    }
+    const cmpResolved = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    const tracked = getCombinedDownloads().some((d) => {
+      if (!d.savePath) return false;
+      const p = path.resolve(d.savePath);
+      return (process.platform === "win32" ? p.toLowerCase() : p) === cmpResolved;
+    });
     if (tracked) return true;
     const downloadsRoot = path.resolve(app.getPath("downloads"));
-    return resolved.startsWith(downloadsRoot + path.sep);
+    const cmpRoot = process.platform === "win32" ? downloadsRoot.toLowerCase() : downloadsRoot;
+    return cmpResolved.startsWith(cmpRoot + path.sep);
   };
+  const DANGEROUS_DOWNLOAD_EXT_RE =
+    /\.(?:exe|msi|msix|msixbundle|msp|appx|appxbundle|bat|cmd|ps1|ps1xml|ps2|psm1|psd1|vbs|vbe|vb|js|jse|ws|wsc|wsf|wsh|scr|pif|com|cpl|hta|lnk|reg|jar|jnlp|py|pyw|rb|pl|sh|dll|iso|img|vhd|vhdx|svg|mht|mhtml|appref-ms|application|chm|msc|url|scf|docm|xlsm|pptm|xll|diagcab|library-ms|search-ms|inf)(?:[. ]+|::.*)?$/i;
   ipc.handle("downloads:open-file", async (p) => {
     if (!p.savePath || !isAllowedDownloadFilePath(p.savePath)) {
       return { error: "Blocked untrusted download path" };
     }
     const resolved = path.resolve(p.savePath);
+    const isFromIncognito = incognitoDownloads.some(
+      (d) => d.savePath && path.resolve(d.savePath) === resolved,
+    );
+    const targetWorkspaceId = isFromIncognito
+      ? INCOGNITO_WORKSPACE_ID
+      : store.getWorkspaces().activeWorkspaceId;
     if (isStudioSupportedDocument(resolved)) {
+      const safeDoc = assertSafeParentAndLeafForWrite(resolved);
+      if (isSensitiveAttachmentPath(safeDoc) || isSensitiveAttachmentPath(fs.realpathSync(safeDoc))) {
+        return { error: "Access to sensitive local files is blocked." };
+      }
+      approveReadPath(safeDoc);
       tabPool.createTab({
-        url: buildStudioUrl(resolved),
-        workspaceId: store.getWorkspaces().activeWorkspaceId,
+        url: buildStudioUrl(safeDoc),
+        workspaceId: targetWorkspaceId,
         focus: true,
       });
       return { openedInStudio: true };
     }
     if (isReaderSupportedDocument(resolved)) {
+      const safeDoc = assertSafeParentAndLeafForWrite(resolved);
+      if (isSensitiveAttachmentPath(safeDoc) || isSensitiveAttachmentPath(fs.realpathSync(safeDoc))) {
+        return { error: "Access to sensitive local files is blocked." };
+      }
+      approveReadPath(safeDoc);
       tabPool.createTab({
-        url: buildReaderUrl(resolved),
-        workspaceId: store.getWorkspaces().activeWorkspaceId,
+        url: buildReaderUrl(safeDoc),
+        workspaceId: targetWorkspaceId,
         focus: true,
       });
       return { openedInStudio: true };
+    }
+    if (DANGEROUS_DOWNLOAD_EXT_RE.test(resolved)) {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { error: "Refusing to open executable download without an active confirmation window." };
+      }
+      const confirm = await dialog.showMessageBox(mainWindow, {
+        type: "warning",
+        buttons: ["Cancel", "Open Anyway"],
+        defaultId: 0,
+        cancelId: 0,
+        title: "Executable or Script Download",
+        message: `Are you sure you want to open "${path.basename(resolved)}"?`,
+        detail: "This file type can run code on your computer.",
+      });
+      if (confirm.response !== 1) {
+        return { error: "Opening executable file was cancelled." };
+      }
+    }
+    try {
+      const leafStat = fs.lstatSync(resolved);
+      if (!leafStat.isFile() || leafStat.isSymbolicLink()) {
+        return { error: "Blocked untrusted download symlink or non-file target." };
+      }
+    } catch {
+      return { error: "Download file no longer exists." };
     }
     const error = await shell.openPath(resolved);
     return { error };
@@ -4576,6 +4889,133 @@ function createAppWindow(shellState: DesktopShellState): void {
       shell.showItemInFolder(path.resolve(p.savePath));
     }
   });
+  const approvedReadPaths = new Set<string>();
+  const approvedSavePaths = new Set<string>();
+  const normalizeApprovedPath = (rawPath: string): string => {
+    const resolved = path.resolve(rawPath);
+    let canonical = resolved;
+    try {
+      canonical = fs.realpathSync(resolved);
+    } catch {
+      // Allow new save target paths that do not exist yet; caller checks parent/lstat separately
+    }
+    return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+  };
+  const approveReadPath = (rawPath: string): string => {
+    const resolved = path.resolve(rawPath);
+    approvedReadPaths.add(normalizeApprovedPath(resolved));
+    return resolved;
+  };
+  const approveSavePath = (rawPath: string): string => {
+    const resolved = path.resolve(rawPath);
+    approvedSavePaths.add(normalizeApprovedPath(resolved));
+    return resolved;
+  };
+  const isApprovedReadPath = (rawPath: string): boolean => {
+    return approvedReadPaths.has(normalizeApprovedPath(rawPath));
+  };
+  const isApprovedSavePath = (rawPath: string): boolean => {
+    return approvedSavePaths.has(normalizeApprovedPath(rawPath));
+  };
+  const assertSafeParentAndLeafForWrite = (rawTargetPath: string): string => {
+    const targetPath = path.resolve(rawTargetPath);
+    try {
+      if (fs.lstatSync(targetPath).isSymbolicLink()) {
+        throw new Error("Refusing to write through a symbolic link.");
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+    let dir = path.dirname(targetPath);
+    while (true) {
+      try {
+        const st = fs.lstatSync(dir);
+        if (st.isSymbolicLink()) {
+          throw new Error("Refusing to write inside a symbolic link or junction directory.");
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return targetPath;
+  };
+  const resolveAndCheckLocalSource = (rawSource: string): string | null => {
+    const trimmed = String(rawSource || "").trim();
+    if (!trimmed) return null;
+    if (/^https?:\/\//i.test(trimmed)) return null;
+    let candidate = trimmed;
+    if (/^file:\/\//i.test(trimmed)) {
+      const parsed = new URL(trimmed);
+      if (parsed.hostname && parsed.hostname.toLowerCase() !== "localhost") {
+        throw new Error("Remote file:// hosts are blocked.");
+      }
+      candidate = decodeURIComponent(parsed.pathname);
+      if (process.platform === "win32" && /^\/[a-zA-Z]:/.test(candidate)) {
+        candidate = candidate.slice(1);
+      }
+    }
+    const resolved = assertSafeParentAndLeafForWrite(candidate);
+    const canonical = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+    if (isSensitiveAttachmentPath(resolved) || isSensitiveAttachmentPath(canonical)) {
+      throw new Error("Access to sensitive local files is blocked.");
+    }
+    if (!isApprovedReadPath(resolved)) {
+      throw new Error("Local file must be opened via the file picker first.");
+    }
+    const stat = fs.lstatSync(resolved);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error("Local document must be a regular non-symlink file.");
+    }
+    return canonical;
+  };
+  for (const recent of docStudioStore.listRecent(16)) {
+    if (recent.source && !/^https?:\/\//i.test(recent.source) && !isSensitiveAttachmentPath(recent.source)) {
+      try {
+        const st = fs.lstatSync(path.resolve(recent.source));
+        if (st.isFile() && !st.isSymbolicLink()) approveReadPath(recent.source);
+      } catch {
+        // Skip deleted recent entries
+      }
+    }
+  }
+  for (const recent of fileReaderRecentStore.listRecent(20)) {
+    if (recent.source && !/^https?:\/\//i.test(recent.source) && !isSensitiveAttachmentPath(recent.source)) {
+      try {
+        const st = fs.lstatSync(path.resolve(recent.source));
+        if (st.isFile() && !st.isSymbolicLink()) approveReadPath(recent.source);
+      } catch {
+        // Skip deleted recent entries
+      }
+    }
+  }
+  const runtimeGoogleDriveTokens = new Map<string, string>();
+  runtimeGoogleDriveTokensRef = runtimeGoogleDriveTokens;
+  tabPoolSecretsRef = () => {
+    const out: string[] = [];
+    for (const t of tabPool.listTabs()) {
+      const domSecrets = (t.agentDOM as unknown as { getSecrets?: () => string[] })?.getSecrets?.();
+      if (Array.isArray(domSecrets)) out.push(...domSecrets);
+    }
+    return out;
+  };
+  sanitizeSmtcStateRef = (raw: SmtcState): SmtcState => {
+    const hasIncognitoTab =
+      IS_INCOGNITO_PROCESS ||
+      tabPool.listTabs().some((t) => isIncognitoWorkspace(t.workspaceId));
+    if (!hasIncognitoTab || raw.status === "NoSession") return raw;
+    return {
+      ...raw,
+      title: "Private media",
+      artist: "",
+      album: "",
+      appId: "",
+      positionMs: 0,
+      durationMs: 0,
+    };
+  };
   ipc.handle("doc-studio:pick-file", async () => {
     if (!mainWindow) return { canceled: true };
     const picked = await dialog.showOpenDialog(mainWindow, {
@@ -4589,23 +5029,48 @@ function createAppWindow(shellState: DesktopShellState): void {
     if (picked.canceled || picked.filePaths.length === 0) {
       return { canceled: true };
     }
+    approveReadPath(picked.filePaths[0]);
     return { canceled: false, filePath: picked.filePaths[0] };
   });
   ipc.handle("doc-studio:load", async (p) => {
-    const doc = await loadStudioDocument(p.source);
-    const savedState = docStudioStore.getState(p.source);
-    docStudioStore.saveState({
-      source: doc.source,
-      fileName: doc.fileName,
-      kind: doc.kind,
-      lastOpenedAt: Date.now(),
-      bookmarkedPages: savedState?.bookmarkedPages ?? [],
-      notes: savedState?.notes ?? "",
-      marks: savedState?.marks ?? [],
+    const wsId = getEffectiveWorkspaceId();
+    const isIncog = isIncognitoWorkspace(wsId);
+    const wsSes = resolveSession(wsId);
+    const safeLocal = resolveAndCheckLocalSource(p.source);
+    const doc = await loadStudioDocument(safeLocal ?? p.source, {
+      sessionFetch:
+        typeof wsSes.fetch === "function"
+          ? (wsSes.fetch.bind(wsSes) as unknown as typeof fetch)
+          : undefined,
+      vpnActive: isVpnActiveRef(),
     });
+    const savedState = isIncog ? null : docStudioStore.getState(p.source);
+    if (!isIncog) {
+      docStudioStore.saveState({
+        source: doc.source,
+        fileName: doc.fileName,
+        kind: doc.kind,
+        lastOpenedAt: Date.now(),
+        bookmarkedPages: savedState?.bookmarkedPages ?? [],
+        notes: savedState?.notes ?? "",
+        marks: savedState?.marks ?? [],
+      });
+    }
     return { doc, savedState };
   });
   ipc.handle("doc-studio:save-state", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    if (isIncognitoWorkspace(wsId)) {
+      return {
+        source: p.source,
+        fileName: p.fileName,
+        kind: p.kind as StudioDocKind,
+        lastOpenedAt: Date.now(),
+        bookmarkedPages: p.bookmarkedPages,
+        notes: p.notes,
+        marks: p.marks as StudioAnnotationMark[],
+      };
+    }
     return docStudioStore.saveState({
       source: p.source,
       fileName: p.fileName,
@@ -4617,6 +5082,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     });
   });
   ipc.handle("doc-studio:list-recent", () => {
+    if (isIncognitoWorkspace(getEffectiveWorkspaceId())) return [];
     return docStudioStore.listRecent(16);
   });
   ipc.handle("doc-studio:export-notes", async (p) => {
@@ -4628,8 +5094,14 @@ function createAppWindow(shellState: DesktopShellState): void {
       filters: [{ name: "Markdown", extensions: ["md"] }],
     });
     if (res.canceled || !res.filePath) return { saved: false };
-    fs.writeFileSync(res.filePath, p.markdown, "utf8");
-    return { saved: true, filePath: res.filePath };
+    const targetPath = assertSafeParentAndLeafForWrite(res.filePath);
+    if (isSensitiveAttachmentPath(targetPath)) {
+      throw new Error("Refusing to write notes to a sensitive path.");
+    }
+    fs.writeFileSync(targetPath, p.markdown, "utf8");
+    approveReadPath(targetPath);
+    approveSavePath(targetPath);
+    return { saved: true, filePath: targetPath };
   });
   ipc.handle("doc-studio:summarize-ai", async (p) => {
     const ai = store.getSettings().ai;
@@ -4652,23 +5124,41 @@ function createAppWindow(shellState: DesktopShellState): void {
     if (picked.canceled || picked.filePaths.length === 0) {
       return { canceled: true };
     }
+    approveReadPath(picked.filePaths[0]);
+    approveSavePath(picked.filePaths[0]);
     return { canceled: false, filePath: picked.filePaths[0] };
   });
   ipc.handle("reader:load", async (p) => {
-    const doc = await loadReaderDocument(p.source);
-    fileReaderRecentStore.touch({
-      source: doc.source,
-      fileName: doc.fileName,
-      kind: doc.kind,
-      lastOpenedAt: Date.now(),
+    const wsId = getEffectiveWorkspaceId();
+    const isIncog = isIncognitoWorkspace(wsId);
+    const wsSes = resolveSession(wsId);
+    const safeLocal = resolveAndCheckLocalSource(p.source);
+    const doc = await loadReaderDocument(safeLocal ?? p.source, {
+      sessionFetch:
+        typeof wsSes.fetch === "function"
+          ? (wsSes.fetch.bind(wsSes) as unknown as typeof fetch)
+          : undefined,
+      vpnActive: isVpnActiveRef(),
     });
+    if (!isIncog) {
+      fileReaderRecentStore.touch({
+        source: doc.source,
+        fileName: doc.fileName,
+        kind: doc.kind,
+        lastOpenedAt: Date.now(),
+      });
+    }
     return doc;
   });
   ipc.handle("reader:list-recent", () => {
+    if (isIncognitoWorkspace(getEffectiveWorkspaceId())) return [];
     return fileReaderRecentStore.listRecent(20);
   });
   ipc.handle("reader:save-markdown", (p) => {
-    const targetPath = path.resolve(p.filePath);
+    const targetPath = assertSafeParentAndLeafForWrite(p.filePath);
+    if (!isApprovedSavePath(targetPath)) {
+      throw new Error("Save target must be opened or selected via the file dialog first.");
+    }
     const ext = path.extname(targetPath).toLowerCase();
     if (![".md", ".markdown", ".mdx", ".txt", ".json"].includes(ext)) {
       throw new Error("Only Markdown/text files can be saved directly.");
@@ -4676,19 +5166,35 @@ function createAppWindow(shellState: DesktopShellState): void {
     fs.writeFileSync(targetPath, p.content, "utf8");
     return { ok: true, filePath: targetPath };
   });
-  let runtimeGoogleDriveToken = "";
 
   ipc.handle("reader:get-google-token-status", () => {
-    const wsId = store.getWorkspaces().activeWorkspaceId;
+    const wsId = getEffectiveWorkspaceId();
+    if (isIncognitoWorkspace(wsId)) return { connected: false };
     const saved = vault.findForOrigin(wsId, "https://www.googleapis.com");
     return {
-      connected: Boolean(runtimeGoogleDriveToken || saved[0]?.password),
+      connected: Boolean(runtimeGoogleDriveTokens.get(wsId) || saved[0]?.password),
     };
   });
   ipc.handle("reader:set-google-token", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    if (isIncognitoWorkspace(wsId)) {
+      throw new Error("Google Drive tokens cannot be configured in Incognito workspaces.");
+    }
     const token = String(p.token || "").trim();
-    runtimeGoogleDriveToken = token;
-    const wsId = store.getWorkspaces().activeWorkspaceId;
+    if (token) runtimeGoogleDriveTokens.set(wsId, token);
+    else runtimeGoogleDriveTokens.delete(wsId);
+    if (!token) {
+      try {
+        const existing = vault
+          .findForOrigin(wsId, "https://www.googleapis.com")
+          .filter((entry) => entry.username === "google-drive-sync");
+        for (const entry of existing) {
+          vault.deleteEntry(entry.id);
+        }
+      } catch {
+        // Non-fatal if vault unavailable
+      }
+    }
     try {
       if (token) {
         vault.upsertEntry(wsId, "https://www.googleapis.com", "google-drive-sync", token);
@@ -4699,7 +5205,16 @@ function createAppWindow(shellState: DesktopShellState): void {
     return { connected: Boolean(token) };
   });
   ipc.handle("reader:save-structured", (p) => {
-    const targetPath = path.resolve(p.filePath);
+    const targetPath = assertSafeParentAndLeafForWrite(p.filePath);
+    if (!isApprovedSavePath(targetPath)) {
+      throw new Error("Save target must be opened or selected via the file dialog first.");
+    }
+    const ext = path.extname(targetPath).toLowerCase();
+    const expectedExt =
+      p.kind === "docx" ? ".docx" : p.kind === "pptx" ? ".pptx" : p.kind === "xlsx" ? ".xlsx" : ".csv";
+    if (ext !== expectedExt) {
+      throw new Error(`File extension "${ext}" does not match requested format "${p.kind}".`);
+    }
     if (p.kind === "docx") {
       const buf = generateDocxFromBlocks({
         title: p.title,
@@ -4748,7 +5263,8 @@ function createAppWindow(shellState: DesktopShellState): void {
         .map((row) =>
           row
             .map((cell) => {
-              const s = String(cell ?? "");
+              const raw = String(cell ?? "");
+              const s = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
               return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
             })
             .join(","),
@@ -4759,9 +5275,13 @@ function createAppWindow(shellState: DesktopShellState): void {
     return { ok: true, filePath: targetPath };
   });
   ipc.handle("reader:export-google", async (p) => {
-    const wsId = store.getWorkspaces().activeWorkspaceId;
-    const saved = vault.findForOrigin(wsId, "https://www.googleapis.com");
-    const oauthToken = (p.oauthToken || runtimeGoogleDriveToken || saved[0]?.password || "").trim();
+    const wsId = getEffectiveWorkspaceId();
+    const isIncog = isIncognitoWorkspace(wsId);
+    const saved = isIncog ? [] : vault.findForOrigin(wsId, "https://www.googleapis.com");
+    // Never accept an arbitrary caller-supplied oauthToken override from the renderer.
+    const oauthToken = isIncog
+      ? ""
+      : (runtimeGoogleDriveTokens.get(wsId) || saved[0]?.password || "").trim();
     const baseName = path.basename(
       p.fileName || p.filePath || "Vizzard Export",
       path.extname(p.fileName || p.filePath || ""),
@@ -4770,9 +5290,21 @@ function createAppWindow(shellState: DesktopShellState): void {
     if (oauthToken) {
       let bytes: Buffer;
       let sourceMimeType = "text/plain";
-      if (p.filePath && fs.existsSync(path.resolve(p.filePath))) {
-        bytes = fs.readFileSync(path.resolve(p.filePath));
-        const ext = path.extname(p.filePath).toLowerCase();
+      if (p.filePath) {
+        const resolvedExport = assertSafeParentAndLeafForWrite(p.filePath);
+        const canonicalExport = fs.existsSync(resolvedExport) ? fs.realpathSync(resolvedExport) : resolvedExport;
+        if (isSensitiveAttachmentPath(resolvedExport) || isSensitiveAttachmentPath(canonicalExport)) {
+          throw new Error("Refusing to export sensitive local files.");
+        }
+        if (!isApprovedSavePath(resolvedExport)) {
+          throw new Error("Export file must be opened or created in Reader first.");
+        }
+        const stat = fs.lstatSync(resolvedExport);
+        if (!stat.isFile() || stat.isSymbolicLink()) {
+          throw new Error("Export source must be a regular non-symlink file.");
+        }
+        bytes = fs.readFileSync(canonicalExport);
+        const ext = path.extname(resolvedExport).toLowerCase();
         if (ext === ".xlsx") sourceMimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
         else if (ext === ".docx") sourceMimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
         else if (ext === ".pptx") sourceMimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
@@ -4847,10 +5379,15 @@ function createAppWindow(shellState: DesktopShellState): void {
             : p.kind === "csv"
               ? ".csv"
               : ".md";
-    const targetPath = resolveSafeOutputFilePath({
-      fileName: p.fileName,
-      defaultExt,
-    });
+    const targetPath = assertSafeParentAndLeafForWrite(
+      resolveSafeOutputFilePath({
+        fileName: p.fileName,
+        defaultExt,
+      }),
+    );
+    if (isSensitiveAttachmentPath(targetPath)) {
+      throw new Error("Refusing to create file at a sensitive path.");
+    }
     const title = (p.title || path.basename(targetPath, path.extname(targetPath))).trim();
     const rawBody = p.content ?? "";
 
@@ -4902,6 +5439,8 @@ function createAppWindow(shellState: DesktopShellState): void {
     }
 
     const previewUrl = buildReaderUrl(targetPath);
+    approveReadPath(targetPath);
+    approveSavePath(targetPath);
     fileReaderRecentStore.touch({
       source: targetPath,
       fileName: path.basename(targetPath),
@@ -4984,7 +5523,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     tabPool.applyWebRtcPolicyForWorkspace(activeWsId, shouldUseStrictWebRtc(activeWsId, merged));
     ipc.publishState("settings.state", updated);
     ipc.publishState("vpn.state", vpnManager.getStateSnapshot());
-    return { ok: true, settings: updated };
+    return { ok: true, settings: sanitizeSettingsForClient(updated) };
   });
   ipc.handle("vpn:connect", async (p) => {
     const wsId = getEffectiveWorkspaceId();
@@ -5043,7 +5582,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     const updated = store.updateSettings(patch);
     ipc.publishState("settings.state", updated);
     ipc.publishState("vpn.state", vpnManager.getStateSnapshot());
-    return { ok: true, settings: updated };
+    return { ok: true, settings: sanitizeSettingsForClient(updated) };
   });
   ipc.handle("tabs:allow-http-once", (p) => {
     const allowed = tabPool.allowHttpOnce(p.tabId, p.url);
@@ -5112,7 +5651,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     }
     try {
       const crxBuf = await downloadWebStoreCrx(extId);
-      const zipBuf = parseCrxBufferToZip(crxBuf);
+      const zipBuf = parseCrxBufferToZip(crxBuf, extId);
       const extDir = path.join(dataDir, "extensions", extId);
       fs.rmSync(extDir, { recursive: true, force: true });
       extractZipBuffer(zipBuf, extDir);
@@ -5221,14 +5760,16 @@ function createAppWindow(shellState: DesktopShellState): void {
 
   ipc.handle("settings:update", (p) => {
     const activeWsId = store.getWorkspaces().activeWorkspaceId;
-    const updated = store.updateSettings(p, activeWsId);
-    if (p.ai !== undefined) {
+    const prev = store.getSettings(activeWsId);
+    const safePatch = buildSafeSettingsPatch(prev, p, { isDaemon: false });
+    const updated = store.updateSettings(safePatch, activeWsId);
+    if (safePatch.ai !== undefined) {
       syncCliPrewarm();
     }
-    if (typeof p.adblockEnabled === "boolean") {
-      adblock.setEnabled(p.adblockEnabled);
+    if (typeof safePatch.adblockEnabled === "boolean") {
+      adblock.setEnabled(safePatch.adblockEnabled);
     }
-    if (p.mobileEmulation !== undefined) {
+    if (safePatch.mobileEmulation !== undefined) {
       tabPool.applyMobileEmulationToWorkspace(activeWsId);
       // Reload the active tab so new viewport/touch settings take effect immediately
       const activeTab = tabPool.getActiveTab();
@@ -5236,8 +5777,9 @@ function createAppWindow(shellState: DesktopShellState): void {
         activeTab.reload();
       }
     }
-    ipc.publishState("settings.state", updated);
-    return updated;
+    const clientSettings = sanitizeSettingsForClient(updated);
+    ipc.publishState("settings.state", clientSettings);
+    return clientSettings;
   });
 
   ipc.handle("update:check", () => appUpdater.checkForUpdates(true));
@@ -5296,9 +5838,44 @@ function createAppWindow(shellState: DesktopShellState): void {
     if (result.canceled || !result.filePaths.length) {
       return [];
     }
+    for (const fp of result.filePaths) approveReadPath(fp);
     return ingestAttachmentPaths(result.filePaths);
   });
-  ipc.handle("chat:ingest-paths", (p) => ingestAttachmentPaths(p.paths));
+  ipc.handle("chat:ingest-paths", async (p) => {
+    const rawPaths = Array.isArray(p.paths) ? p.paths.slice(0, 12) : [];
+    const approved: string[] = [];
+    for (const raw of rawPaths) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      let resolved: string;
+      let canonical: string;
+      try {
+        resolved = assertSafeParentAndLeafForWrite(raw.trim());
+        canonical = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+      } catch {
+        continue;
+      }
+      if (isSensitiveAttachmentPath(resolved) || isSensitiveAttachmentPath(canonical)) continue;
+      if (isApprovedReadPath(resolved)) {
+        approved.push(canonical);
+        continue;
+      }
+      if (!mainWindow || mainWindow.isDestroyed()) continue;
+      const confirm = await dialog.showMessageBox(mainWindow, {
+        type: "warning",
+        buttons: ["Cancel", "Attach File"],
+        defaultId: 0,
+        cancelId: 0,
+        title: "Confirm Local File Attachment",
+        message: "Attach this local file to AI chat?",
+        detail: canonical,
+      });
+      if (confirm.response === 1) {
+        approveReadPath(canonical);
+        approved.push(canonical);
+      }
+    }
+    return ingestAttachmentPaths(approved);
+  });
   ipc.handle("chat:steer", (p) => {
     aiLoop.steer(p.instruction);
   });
@@ -5688,6 +6265,25 @@ function createAppWindow(shellState: DesktopShellState): void {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
     const wsId = getEffectiveWorkspaceId();
+    // Authorize OS-launched local documents (e.g. Explorer double-click) after sensitive/non-symlink checks.
+    if (/^vizzard:\/\/(?:tools|reader)\?file=/i.test(targetUrl)) {
+      try {
+        const parsedDeep = new URL(targetUrl);
+        const rawFile = parsedDeep.searchParams.get("file");
+        if (rawFile) {
+          const safeFile = assertSafeParentAndLeafForWrite(rawFile);
+          const canonicalFile = fs.realpathSync(safeFile);
+          if (!isSensitiveAttachmentPath(safeFile) && !isSensitiveAttachmentPath(canonicalFile)) {
+            const st = fs.lstatSync(safeFile);
+            if (st.isFile() && !st.isSymbolicLink()) {
+              approveReadPath(safeFile);
+            }
+          }
+        }
+      } catch {
+        // Leave unapproved if symlink, sensitive, or invalid
+      }
+    }
     tabPool.createTab({ url: targetUrl, workspaceId: wsId, focus: true });
   };
   if (shellState.pendingLaunchUrl && !IS_INCOGNITO_PROCESS) {
@@ -5706,7 +6302,7 @@ function createAppWindow(shellState: DesktopShellState): void {
   publishWindowState();
   publishExtensions();
   publishAppsState();
-  ipc.publishState("smtc.state", smtc.getState());
+  ipc.publishState("smtc.state", sanitizeSmtcStateRef(smtc.getState()));
   ipc.publishState("ytmusic.state", { isOpen: false });
 
   const browseTimeInterval = setInterval(() => {
@@ -5767,7 +6363,7 @@ function createAppWindow(shellState: DesktopShellState): void {
   const bootRevealFallbackTimer = setTimeout(() => tabPool.setBootSplashHidden(false), 4_500);
   bootRevealFallbackTimer.unref?.();
 
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  const devServerUrl = devShellOrigin ? process.env.VITE_DEV_SERVER_URL : undefined;
   if (devServerUrl) {
     const devUrl = new URL(devServerUrl);
     devUrl.searchParams.set("theme", initialStartupTheme);
@@ -5947,6 +6543,12 @@ function runMainProcess(): void {
 
   app.on("open-url", (event, url) => {
     event.preventDefault();
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+    } catch {
+      return;
+    }
     if (shellState.openDeepLinkTarget) {
       shellState.openDeepLinkTarget(url);
     } else {
@@ -5955,10 +6557,18 @@ function runMainProcess(): void {
   });
 
   app.on("certificate-error", (event, _wc, url, _error, _certificate, callback) => {
-    if (/^https:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(url)) {
-      event.preventDefault();
-      callback(true);
-      return;
+    // Only trust self-signed loopback certificates in unpackaged local dev builds.
+    if (!app.isPackaged) {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === "https:" && isLoopbackHostname(parsed.hostname)) {
+          event.preventDefault();
+          callback(true);
+          return;
+        }
+      } catch {
+        // Fall through to reject
+      }
     }
     callback(false);
   });

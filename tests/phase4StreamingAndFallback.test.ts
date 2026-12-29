@@ -26,6 +26,7 @@ import {
   supportedModel,
 } from "../electron/main/agent/modelCatalog";
 import {
+  __setAllowLoopbackModelEndpointsForTests,
   collectStreamedTurn,
   extractTransportCause,
   localModelSilenceMs,
@@ -50,6 +51,7 @@ function writeSseChunk(res: http.ServerResponse, payload: unknown, eventName?: s
 }
 
 beforeAll(async () => {
+  __setAllowLoopbackModelEndpointsForTests(true);
   server = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
@@ -352,6 +354,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  __setAllowLoopbackModelEndpointsForTests(false);
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 

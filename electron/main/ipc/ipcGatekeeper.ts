@@ -15,6 +15,7 @@ import type {
   IPCStateTopic,
 } from "../../../shared/types";
 import { browserHandoffInputs } from "../../../shared/browserHandoff";
+import { sanitizeSettingsForClient } from "../security/settingsSecurity";
 import { afterCommit, isInsideTransaction } from "../storage/transaction";
 
 export const MAX_CHAT_TEXT_CHARS = 32_000;
@@ -77,13 +78,27 @@ function normalizeFsPathForCompare(p: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+export function isElectronPackaged(): boolean {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const electronMod = require("electron") as { app?: { isPackaged?: boolean } } | undefined;
+    return electronMod?.app?.isPackaged === true;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveDefaultDevShellOrigin(
   viteDevServerUrl = process.env.VITE_DEV_SERVER_URL,
 ): string | null {
-  if (!viteDevServerUrl) return null;
+  if (!viteDevServerUrl || isElectronPackaged()) return null;
   try {
     const parsed = new URL(viteDevServerUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    if (cleanHost !== "127.0.0.1" && cleanHost !== "localhost" && cleanHost !== "::1") {
       return null;
     }
     return parsed.origin;
@@ -793,7 +808,12 @@ export function validateIpcPayload(
       return;
     }
     case "settings:update": {
-      assertPlainRecord(payload, "settings:update");
+      const obj = assertPlainRecord(payload, "settings:update");
+      for (const k of Object.keys(obj)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") {
+          throw new Error(`Forbidden key "${k}" in settings:update.`);
+        }
+      }
       return;
     }
     case "notch:omnibox-show":
@@ -980,8 +1000,8 @@ export class IpcGatekeeper {
       return await this.dispatchInvoke(event, raw);
     });
 
-    ipc.handle("ipc:state-snapshot", (event, raw: { topic?: IPCStateTopic }) => {
-      if (!this.isAuthorizedShellSender(event)) {
+    ipc.handle("ipc:state-snapshot", (event, raw: { topic?: IPCStateTopic; capabilityToken?: string }) => {
+      if (!this.isAuthorizedShellSender(event, raw?.capabilityToken)) {
         this.reportRejected("Unauthorized IPC state query", undefined, event);
         throw new Error("Unauthorized IPC state query");
       }
@@ -990,8 +1010,8 @@ export class IpcGatekeeper {
       return this.latestState.get(raw.topic) ?? null;
     });
 
-    ipc.on("dendrite-event", (event: IpcMainEvent, raw: { channel?: string; topic?: IPCStateTopic }) => {
-      if (!this.isAuthorizedShellSender(event)) {
+    ipc.on("dendrite-event", (event: IpcMainEvent, raw: { channel?: string; topic?: IPCStateTopic; capabilityToken?: string }) => {
+      if (!this.isAuthorizedShellSender(event, raw?.capabilityToken)) {
         this.reportRejected("Unauthorized IPC event sender", raw?.channel, event);
         return;
       }
@@ -1061,10 +1081,14 @@ export class IpcGatekeeper {
   }
 
   publishState<T extends IPCStateTopic>(topic: T, state: IPCStateSnapshotMap[T]): void {
+    const safeState =
+      topic === "settings.state" && state && typeof state === "object"
+        ? (sanitizeSettingsForClient(state as IPCStateSnapshotMap["settings.state"]) as IPCStateSnapshotMap[T])
+        : state;
     const emit = () => {
-      this.latestState.set(topic, state);
+      this.latestState.set(topic, safeState);
       if (this.subscriptions.has(topic)) {
-        this.sendStateToShell(topic, state);
+        this.sendStateToShell(topic, safeState);
       }
     };
     if (isInsideTransaction()) {

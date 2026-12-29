@@ -284,7 +284,7 @@ const PREVIEW_HTML = `<!doctype html>
         badgeEl.style.display = "none";
       }
 
-      var hasFav = typeof data.faviconUrl === "string" && (data.faviconUrl.startsWith("data:") || data.faviconUrl.startsWith("http://") || data.faviconUrl.startsWith("https://"));
+      var hasFav = typeof data.faviconUrl === "string" && data.faviconUrl.indexOf("data:image/") === 0;
       if (hasFav) {
         favImg.src = data.faviconUrl;
         favImg.style.display = "block";

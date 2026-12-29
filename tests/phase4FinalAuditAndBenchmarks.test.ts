@@ -244,10 +244,17 @@ describe("Phase 4 Final Audit: Tor Anonymity, Fail-Closed Bridges, Orphan Kill &
     });
     adblock.setKillSwitchGuard((s, d) => vpn.killSwitch.shouldBlockRequest(s, d));
 
-    // Stalled bootstrap MUST reject cleanly, kill child process, wipe torrc, and keep Kill Switch armed
-    await expect(
-      vpn.connectWorkspace("__incognito__", { mode: "tor", killSwitch: true }),
-    ).rejects.toThrow(/timed out/i);
+    const prevAllowUnattested = process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS;
+    process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS = "1";
+    try {
+      // Stalled bootstrap MUST reject cleanly, kill child process, wipe torrc, and keep Kill Switch armed
+      await expect(
+        vpn.connectWorkspace("__incognito__", { mode: "tor", killSwitch: true }),
+      ).rejects.toThrow(/timed out/i);
+    } finally {
+      if (prevAllowUnattested === undefined) delete process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS;
+      else process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS = prevAllowUnattested;
+    }
 
     expect(vpn.getWorkspaceStatus("__incognito__").phase).toBe("kill-switch-blocked");
     expect(fs.existsSync(path.join(capturedRuntimeDir, "torrc"))).toBe(false);

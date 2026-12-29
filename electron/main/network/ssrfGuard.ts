@@ -154,7 +154,7 @@ export function isLiteralPrivateOrLocalUrl(rawUrl: string): boolean {
   try {
     url = new URL(rawUrl);
   } catch {
-    return false;
+    return true;
   }
   if (
     url.protocol !== "http:" &&
@@ -174,7 +174,8 @@ export function isLiteralPrivateOrLocalUrl(rawUrl: string): boolean {
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    host === "metadata.google.internal"
+    host === "metadata.google.internal" ||
+    /(?:^|\.)(?:nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|vcap\.me|traefik\.me)$/.test(host)
   ) {
     return true;
   }

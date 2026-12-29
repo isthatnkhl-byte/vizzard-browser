@@ -210,7 +210,7 @@ export class LoopbackProxyAuthRegistry {
     }
     const creds = this.credsByPort.get(authInfo.port);
     if (!creds) return null;
-    if (creds.session && callerSession && creds.session !== callerSession) {
+    if (creds.session && (!callerSession || creds.session !== callerSession)) {
       return null;
     }
     return creds;
@@ -238,7 +238,7 @@ export function shouldUseStrictWebRtc(
   networkConfig?: WorkspaceNetworkConfig,
 ): boolean {
   if (isIncognitoWorkspace(workspaceId)) return true;
-  if (networkConfig?.vpnWebRtcStrict === true && networkConfig?.proxyMode === "manual") {
+  if (networkConfig?.vpnWebRtcStrict === true) {
     return true;
   }
   return Boolean(networkConfig?.vpnMode && networkConfig.vpnMode !== "off") &&
@@ -299,7 +299,8 @@ export function applyTabWebRtcPolicy(
   const isPrivateOrOnion =
     isIncognitoWorkspace(opts.workspaceId) ||
     net?.vpnMode === "tor" ||
-    net?.vpnKillSwitch === true;
+    net?.vpnKillSwitch !== false ||
+    net?.vpnWebRtcStrict === true;
   if (!isPrivateOrOnion && isRealtimeCallUrl(opts.url)) {
     try {
       if (typeof wc.isDestroyed === "function" && wc.isDestroyed()) return;

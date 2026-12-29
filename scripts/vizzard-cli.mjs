@@ -178,6 +178,7 @@ export function createMcpClient({ endpoint, token, fetchImpl = fetch }) {
 
     const res = await fetchImpl(endpoint, {
       method: "POST",
+      redirect: "error",
       headers,
       body: JSON.stringify(payload),
     });
@@ -218,6 +219,7 @@ export function createMcpClient({ endpoint, token, fetchImpl = fetch }) {
       if (!sessionId) return;
       await fetchImpl(endpoint, {
         method: "DELETE",
+        redirect: "error",
         headers: {
           Authorization: `Bearer ${token}`,
           "Mcp-Session-Id": sessionId,
@@ -289,6 +291,22 @@ export async function runCli(argv, deps = {}) {
   }
 
   const endpoint = String(flags.url || env.VIZZARD_MCP_URL || DEFAULT_MCP_URL).trim();
+  try {
+    const parsedEp = new URL(endpoint);
+    const epHost = parsedEp.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    const isLoopback = epHost === "127.0.0.1" || epHost === "localhost" || epHost === "::1";
+    if (parsedEp.protocol === "http:" && !isLoopback) {
+      stderr("Refusing to send bearer token over plaintext http:// to a non-loopback endpoint.");
+      return 1;
+    }
+    if (parsedEp.protocol !== "http:" && parsedEp.protocol !== "https:") {
+      stderr(`Unsupported endpoint protocol: ${parsedEp.protocol}`);
+      return 1;
+    }
+  } catch {
+    stderr("Invalid MCP endpoint URL.");
+    return 1;
+  }
   const token = String(flags.token || env.VIZZARD_MCP_TOKEN || "").trim();
   if (!token) {
     stderr("Missing bearer token. Set VIZZARD_MCP_TOKEN or pass --token.");
@@ -296,7 +314,12 @@ export async function runCli(argv, deps = {}) {
   }
 
   const client = createMcpClient({ endpoint, token, fetchImpl: deps.fetchImpl ?? fetch });
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (err) {
+    await client.close().catch(() => {});
+    throw err;
+  }
 
   async function resolveTabId(explicitTabId) {
     if (explicitTabId && typeof explicitTabId === "string") return explicitTabId;
@@ -547,7 +570,21 @@ export async function runCli(argv, deps = {}) {
     );
     if (typeof flags.out === "string" && images.length > 0) {
       const outPath = path.resolve(flags.out);
-      await fs.writeFile(outPath, Buffer.from(images[0].data, "base64"));
+      const imgBytes = Buffer.from(images[0].data, "base64");
+      if (imgBytes.byteLength > 25 * 1024 * 1024) {
+        throw new Error("Screenshot output exceeded 25 MiB limit.");
+      }
+      try {
+        const st = await fs.lstat(outPath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new Error("Refusing to write --out through a symlink or non-file path.");
+        }
+      } catch (err) {
+        if (err && typeof err === "object" && "code" in err && err.code !== "ENOENT") {
+          throw err;
+        }
+      }
+      await fs.writeFile(outPath, imgBytes);
       stdout(`Saved image (${images[0].mimeType ?? "image/jpeg"}) -> ${outPath}`);
     }
 

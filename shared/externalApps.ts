@@ -721,27 +721,14 @@ export function matchCatalogAppForConnection(connection: {
   );
 }
 
-export function getExternalAppFaviconUrl(domain: string, size = 64): string {
-  return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=${size}`;
+export function getExternalAppFaviconUrl(_domain: string, _size = 64): string {
+  // Never leak connected SaaS or self-hosted MCP domains to Google S2 favicons outside workspace VPN/Tor.
+  return "";
 }
 
 export function getConnectionFaviconUrl(
-  connection: { name: string; endpoint: string },
-  size = 64,
+  _connection: { name: string; endpoint: string },
+  _size = 64,
 ): string | undefined {
-  const matched = matchCatalogAppForConnection(connection);
-  if (matched?.domain) {
-    return getExternalAppFaviconUrl(matched.domain, size);
-  }
-  try {
-    const url = new URL(connection.endpoint);
-    if (url.protocol === "https:" && url.hostname && !url.hostname.startsWith("127.")) {
-      const parts = url.hostname.split(".");
-      const rootDomain = parts.length >= 2 ? parts.slice(-2).join(".") : url.hostname;
-      return getExternalAppFaviconUrl(rootDomain, size);
-    }
-  } catch {
-    // Ignore non-URL endpoints (e.g., stdio://)
-  }
   return undefined;
 }

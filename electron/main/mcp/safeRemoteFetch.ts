@@ -2,16 +2,83 @@ import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { isPublicAddress, isPublicIpv4Address, type AddressResolver } from "../network/ssrfGuard";
 
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
 
-function isLoopbackHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return host === "localhost" || host === "::1" || host.startsWith("127.");
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (host === "localhost" || host === "::1") return true;
+  const family = isIP(host);
+  if (family === 4) {
+    return host.startsWith("127.");
+  }
+  if (family === 6) {
+    try {
+      const normal = new URL(`http://[${host}]`).hostname.slice(1, -1).toLowerCase();
+      if (normal === "::1") return true;
+      const v4Mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(normal);
+      if (v4Mapped) {
+        const high = parseInt(v4Mapped[1]!, 16);
+        return (high >> 8) === 127;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function readResponseTextBounded(
+  res: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+  onChunk?: (byteLength: number) => void,
+): Promise<string> {
+  const rawContentLen = res.headers.get("content-length");
+  if (rawContentLen) {
+    const parsedLen = Number(rawContentLen);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Response exceeded the ${maxBytes}-byte limit.`);
+    }
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        signal.throwIfAborted();
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Response exceeded the ${maxBytes}-byte limit.`);
+      }
+      if (onChunk) {
+        try {
+          onChunk(value.byteLength);
+        } catch (err) {
+          await reader.cancel().catch(() => {});
+          throw err;
+        }
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+  return merged.toString("utf8");
 }
 
 async function resolvePinnedAddress(
@@ -41,21 +108,21 @@ async function resolvePinnedAddress(
 
 export { isPublicIpv4Address, isPublicAddress };
 
-function validateUrl(value: string, allowLoopback = true): URL {
+function validateUrl(value: string, allowLoopback = true, requireHttps = false): URL {
   let url: URL;
   try {
     url = new URL(value);
   } catch {
     throw new Error("Enter a valid service URL.");
   }
-  if (allowLoopback && url.hash) {
+  if (url.hash) {
     throw new Error("Endpoints must use HTTPS, or HTTP on localhost, without embedded credentials or fragments.");
   }
   url.hash = "";
   if (!(["https:", "http:"].includes(url.protocol)) || url.username || url.password) {
     throw new Error("Endpoints must use HTTPS, or HTTP on localhost, without embedded credentials or fragments.");
   }
-  if (url.protocol === "http:" && allowLoopback && !isLoopbackHost(url.hostname)) {
+  if (url.protocol === "http:" && (requireHttps || (allowLoopback && !isLoopbackHost(url.hostname)))) {
     throw new Error("Remote MCP endpoints must use HTTPS.");
   }
   if (!allowLoopback && isLoopbackHost(url.hostname)) {
@@ -68,15 +135,63 @@ async function requestOnce(
   url: URL,
   init: RequestInit,
   redirectsLeft: number,
-  options: { allowLoopback?: boolean; pinnedAddress?: string; resolver?: AddressResolver } = {},
+  options: {
+    allowLoopback?: boolean;
+    pinnedAddress?: string;
+    resolver?: AddressResolver;
+    maxResponseBytes?: number;
+  } = {},
 ): Promise<Response> {
   const allowLoopback = options.allowLoopback !== false;
+  const maxResponseBytes =
+    typeof options.maxResponseBytes === "number" && options.maxResponseBytes > 0
+      ? Math.min(options.maxResponseBytes, MAX_RESPONSE_BYTES * 2)
+      : MAX_RESPONSE_BYTES;
   const address =
     !allowLoopback && options.pinnedAddress && isPublicAddress(options.pinnedAddress)
       ? options.pinnedAddress
       : await resolvePinnedAddress(url, allowLoopback, options.resolver);
-  const requestBody = init.body ? Buffer.from(await new Response(init.body as BodyInit).arrayBuffer()) : Buffer.alloc(0);
-  if (requestBody.byteLength > MAX_REQUEST_BYTES) throw new Error("The MCP request body is too large.");
+  let requestBody: Buffer = Buffer.alloc(0);
+  if (init.body) {
+    if (typeof init.body === "string") {
+      if (Buffer.byteLength(init.body, "utf8") > MAX_REQUEST_BYTES) {
+        throw new Error("The MCP request body is too large.");
+      }
+      requestBody = Buffer.from(init.body, "utf8");
+    } else if (Buffer.isBuffer(init.body) || ArrayBuffer.isView(init.body)) {
+      if (init.body.byteLength > MAX_REQUEST_BYTES) {
+        throw new Error("The MCP request body is too large.");
+      }
+      requestBody = Buffer.from(init.body.buffer as ArrayBuffer, init.body.byteOffset, init.body.byteLength);
+    } else if (init.body instanceof ArrayBuffer) {
+      if (init.body.byteLength > MAX_REQUEST_BYTES) {
+        throw new Error("The MCP request body is too large.");
+      }
+      requestBody = Buffer.from(init.body);
+    } else {
+      const reader = new Response(init.body as BodyInit).body?.getReader();
+      if (reader) {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            total += value.byteLength;
+            if (total > MAX_REQUEST_BYTES) {
+              await reader.cancel().catch(() => {});
+              throw new Error("The MCP request body is too large.");
+            }
+            chunks.push(Buffer.from(value));
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        requestBody = Buffer.concat(chunks, total);
+      }
+    }
+  }
   const headers = new Headers(init.headers);
   if (!headers.has("user-agent")) headers.set("user-agent", "Vizzard-MCP/1.0");
   const signal = init.signal ?? undefined;
@@ -147,18 +262,54 @@ async function requestOnce(
             finish(() => reject(new Error("The remote endpoint redirected to an invalid address.")));
             return;
           }
+          if (url.protocol === "https:" && next.protocol !== "https:") {
+            finish(() => reject(new Error("HTTPS-to-HTTP redirect downgrade was blocked.")));
+            return;
+          }
+          if (!isLoopbackHost(url.hostname) && isLoopbackHost(next.hostname)) {
+            finish(() => reject(new Error("Remote-to-loopback redirect was blocked.")));
+            return;
+          }
           const nextHeaders = new Headers(headers);
+          let nextMethod = init.method ?? "GET";
+          let nextBody: RequestInit["body"] = init.body;
+          if (status === 301 || status === 302 || status === 303) {
+            if (!["GET", "HEAD"].includes(nextMethod.toUpperCase())) {
+              nextMethod = "GET";
+              nextBody = undefined;
+              nextHeaders.delete("content-length");
+              nextHeaders.delete("content-type");
+            }
+          }
           if (next.origin !== url.origin) {
-            nextHeaders.delete("authorization");
-            nextHeaders.delete("cookie");
-            nextHeaders.delete("proxy-authorization");
+            for (const sensitiveHeader of [
+              "authorization",
+              "cookie",
+              "proxy-authorization",
+              "x-api-key",
+              "x-auth-token",
+              "x-access-token",
+              "x-goog-api-key",
+              "x-csrf-token",
+              "x-xsrf-token",
+              "private-token",
+              "api-key",
+              "x-amz-security-token",
+              "mcp-session-id",
+            ]) {
+              nextHeaders.delete(sensitiveHeader);
+            }
+            if ((status === 307 || status === 308) && requestBody.byteLength > 0) {
+              finish(() => reject(new Error("Cross-origin body redirect was blocked.")));
+              return;
+            }
           }
           finish(() => {
             void requestOnce(
               next,
-              { ...init, headers: nextHeaders },
+              { ...init, method: nextMethod, body: nextBody, headers: nextHeaders },
               redirectsLeft - 1,
-              { allowLoopback, resolver: options.resolver },
+              { allowLoopback, resolver: options.resolver, maxResponseBytes },
             ).then(resolve, reject);
           });
           return;
@@ -169,20 +320,35 @@ async function requestOnce(
           if (typeof value === "string") outputHeaders.set(name, value);
           else if (Array.isArray(value)) for (const item of value) outputHeaders.append(name, item);
         }
-        let size = 0;
-        response.on("data", (chunk: Buffer) => {
-          size += chunk.byteLength;
-          if (size > MAX_RESPONSE_BYTES) {
-            const reason = new Error("The MCP service response exceeded the 16 MiB limit.");
+        const contentLenHeader = outputHeaders.get("content-length");
+        if (contentLenHeader) {
+          const declaredLen = Number(contentLenHeader);
+          if (Number.isFinite(declaredLen) && declaredLen > maxResponseBytes) {
+            const reason = new Error(`The remote service response exceeded the ${maxResponseBytes}-byte limit.`);
             response.destroy(reason);
             finish(() => reject(reason));
+            return;
           }
+        }
+        let size = 0;
+        const limiter = new Transform({
+          transform(chunk: Buffer, _enc, cb) {
+            size += chunk.byteLength;
+            if (size > maxResponseBytes) {
+              const overflowErr = new Error(`The remote service response exceeded the ${maxResponseBytes}-byte limit.`);
+              response.destroy(overflowErr);
+              cb(overflowErr);
+              return;
+            }
+            cb(null, chunk);
+          },
         });
-        response.once("error", (error) => finish(() => reject(error)));
-        finish(() => resolve(new Response(
-          [204, 205, 304].includes(status) ? null : Readable.toWeb(response) as ReadableStream,
-          { status, headers: outputHeaders },
-        )));
+        response.once("error", (error) => limiter.destroy(error));
+        limiter.once("error", () => response.destroy());
+        const bodyStream = [204, 205, 304].includes(status)
+          ? (response.resume(), null)
+          : (Readable.toWeb(response.pipe(limiter)) as ReadableStream);
+        finish(() => resolve(new Response(bodyStream, { status, headers: outputHeaders })));
       },
     );
     outgoing.once("error", (error) => finish(() => reject(error)));
@@ -190,24 +356,31 @@ async function requestOnce(
   });
 }
 
-export const safeRemoteFetch: typeof fetch = async (input, init = {}) => {
-  const request = new Request(input, init);
-  const url = validateUrl(request.url, true);
-  const requestedRedirect =
-    init.redirect ?? (input instanceof Request ? input.redirect : undefined);
-  return await requestOnce(url, {
-    method: request.method,
-    headers: request.headers,
-    body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body,
-    signal: request.signal,
-    redirect:
-      requestedRedirect === "error"
-        ? "error"
-        : requestedRedirect === "manual"
-          ? "manual"
-          : "follow",
-  }, 5, { allowLoopback: true });
-};
+export function createSafeRemoteFetch(opts: {
+  allowLoopback: boolean;
+  requireHttps?: boolean;
+}): typeof fetch {
+  return async (input, init = {}) => {
+    const request = new Request(input, init);
+    const url = validateUrl(request.url, opts.allowLoopback, Boolean(opts.requireHttps));
+    const requestedRedirect =
+      init.redirect ?? (input instanceof Request ? input.redirect : undefined);
+    return await requestOnce(url, {
+      method: request.method,
+      headers: request.headers,
+      body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body,
+      signal: request.signal,
+      redirect:
+        requestedRedirect === "error"
+          ? "error"
+          : requestedRedirect === "manual"
+            ? "manual"
+            : "follow",
+    }, 5, { allowLoopback: opts.allowLoopback });
+  };
+}
+
+export const safeRemoteFetch: typeof fetch = createSafeRemoteFetch({ allowLoopback: true });
 
 /**
  * Cookie-free SSRF-hardened fetch exclusively for public internet requests (`publicWeb.ts`):
@@ -216,7 +389,7 @@ export const safeRemoteFetch: typeof fetch = async (input, init = {}) => {
 export async function safePublicFetchResolved(
   input: string | URL | Request,
   init: RequestInit = {},
-  opts: { pinnedAddress?: string; resolver?: AddressResolver } = {},
+  opts: { pinnedAddress?: string; resolver?: AddressResolver; maxResponseBytes?: number } = {},
 ): Promise<Response> {
   const request = new Request(input, init);
   const url = validateUrl(request.url, false);
@@ -235,7 +408,12 @@ export async function safePublicFetchResolved(
         : requestedRedirect === "manual"
           ? "manual"
           : "follow",
-  }, 5, { allowLoopback: false, pinnedAddress: opts.pinnedAddress, resolver: opts.resolver });
+  }, 5, {
+    allowLoopback: false,
+    pinnedAddress: opts.pinnedAddress,
+    resolver: opts.resolver,
+    maxResponseBytes: opts.maxResponseBytes,
+  });
 }
 
 export const safePublicFetch: typeof fetch = async (input, init = {}) => {

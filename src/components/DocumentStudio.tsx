@@ -784,11 +784,12 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({ url, onNavigate 
         cMapPacked: true,
         standardFontDataUrl: "./pdfjs/standard_fonts/",
         useSystemFonts: true,
-        enableXfa: true,
+        enableXfa: false,
+        isEvalSupported: false,
         stopAtErrors: false,
         verbosity: 0,
         ...(password ? { password } : {}),
-      });
+      } as Parameters<typeof pdfjsLib.getDocument>[0]);
       try {
         const loadedPdf = await task.promise;
         if (cancelledCheck?.()) {
@@ -1609,11 +1610,14 @@ export const DocumentStudio: React.FC<DocumentStudioProps> = ({ url, onNavigate 
           )}
 
           {!loading && !errorMsg && useNativeViewer && nativePdfUrl && (
-            <embed
-              src={nativePdfUrl}
-              type="application/pdf"
-              className="doc-studio-native-pdf"
-            />
+            <div className="doc-studio-empty-state" style={{ padding: 32, textAlign: "center" }}>
+              <p style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 600 }}>
+                Embedded native PDF viewer disabled inside privileged UI shell
+              </p>
+              <p style={{ margin: 0, fontSize: 12.5, opacity: 0.78 }}>
+                This PDF could not be rendered safely by PDF.js. Open it externally or switch to a text-based copy.
+              </p>
+            </div>
           )}
 
           {!loading && !errorMsg && !useNativeViewer && !passwordNeeded && doc && pdfDoc &&

@@ -15,6 +15,7 @@ import {
   type SpeechVoice,
 } from "../ports/speech";
 import type { ProviderUsageEvent } from "../ports/models";
+import { assertSafeModelEndpoint } from "../agent/models";
 
 const EDGE_VOICES: readonly SpeechVoiceOption[] = [
   { id: "en-US-AvaNeural", name: "Ava — Natural Warm Female (Edge Neural · Best)", language: "en-US", engine: "edge" },
@@ -43,6 +44,7 @@ interface CandidateApiEndpoint {
   provider: "openai" | "compatible" | "groq" | "gemini";
   apiKey: string;
   baseUrl: string;
+  hasCustomBaseUrl: boolean;
   model: string;
 }
 
@@ -104,13 +106,35 @@ function runPowerShell(
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const encoded = Buffer.from(script, "utf16le").toString("base64");
+    const psExe =
+      process.platform === "win32"
+        ? path.join(
+            process.env.SystemRoot || "C:\\Windows",
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "powershell.exe",
+          )
+        : "powershell.exe";
+    const minimalEnv: NodeJS.ProcessEnv = {
+      SystemRoot: process.env.SystemRoot,
+      WINDIR: process.env.WINDIR,
+      PATH: process.env.PATH,
+      PATHEXT: process.env.PATHEXT,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+      USERPROFILE: process.env.USERPROFILE,
+      APPDATA: process.env.APPDATA,
+      LOCALAPPDATA: process.env.LOCALAPPDATA,
+      ...extraEnv,
+    };
     const child = spawn(
-      "powershell.exe",
+      psExe,
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
       {
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
-        env: { ...process.env, ...extraEnv },
+        env: minimalEnv,
       },
     );
 
@@ -142,11 +166,15 @@ function runPowerShell(
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
+    const MAX_STDOUT_CHARS = 2 * 1024 * 1024;
+    const MAX_STDERR_CHARS = 64 * 1024;
     child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
+      const next = stdout + chunk.toString("utf8");
+      stdout = next.length > MAX_STDOUT_CHARS ? next.slice(next.length - MAX_STDOUT_CHARS) : next;
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+      const next = stderr + chunk.toString("utf8");
+      stderr = next.length > MAX_STDERR_CHARS ? next.slice(next.length - MAX_STDERR_CHARS) : next;
     });
     child.on("error", (err) => {
       if (settled) return;
@@ -169,7 +197,10 @@ function runPowerShell(
   });
 }
 
-function collectApiEndpoints(cfg: AiProviderConfig): CandidateApiEndpoint[] {
+function collectApiEndpoints(
+  cfg: AiProviderConfig,
+  opts: { includeBackups?: boolean } = {},
+): CandidateApiEndpoint[] {
   const candidates: CandidateApiEndpoint[] = [];
   const push = (
     provider: AiProviderConfig["provider"],
@@ -179,6 +210,7 @@ function collectApiEndpoints(cfg: AiProviderConfig): CandidateApiEndpoint[] {
   ) => {
     const key = (apiKey || "").trim();
     if (!key) return;
+    const custom = Boolean(baseUrl?.trim());
     if (provider === "openai" || provider === "compatible" || provider === "groq") {
       const defBase =
         provider === "groq" ? "https://api.groq.com/openai/v1" : "https://api.openai.com/v1";
@@ -186,6 +218,7 @@ function collectApiEndpoints(cfg: AiProviderConfig): CandidateApiEndpoint[] {
         provider,
         apiKey: key,
         baseUrl: (baseUrl || defBase).replace(/\/$/, ""),
+        hasCustomBaseUrl: custom,
         model: model || (provider === "groq" ? "whisper-large-v3-turbo" : "whisper-1"),
       });
     } else if (provider === "gemini") {
@@ -193,14 +226,17 @@ function collectApiEndpoints(cfg: AiProviderConfig): CandidateApiEndpoint[] {
         provider: "gemini",
         apiKey: key,
         baseUrl: (baseUrl || "https://generativelanguage.googleapis.com").replace(/\/$/, ""),
+        hasCustomBaseUrl: custom,
         model: model || "gemini-2.5-flash",
       });
     }
   };
 
   push(cfg.provider, cfg.apiKey, cfg.baseUrl, cfg.fastModel || cfg.model);
-  for (const b of cfg.backups ?? []) {
-    push(b.provider, b.apiKey, b.baseUrl, b.model);
+  if (opts.includeBackups) {
+    for (const b of cfg.backups ?? []) {
+      push(b.provider, b.apiKey, b.baseUrl, b.model);
+    }
   }
   return candidates;
 }
@@ -545,8 +581,11 @@ export class VizzardSpeechProvider implements SpeechPort {
     if (openAiEp && !isExplicitSystemVoice) {
       try {
         const chosenVoice = isExplicitOpenAiVoice ? voice : "nova";
-        const res = await fetch(`${openAiEp.baseUrl}/audio/speech`, {
+        const ttsUrl = `${openAiEp.baseUrl}/audio/speech`;
+        await assertSafeModelEndpoint(openAiEp.provider, ttsUrl, openAiEp.hasCustomBaseUrl);
+        const res = await fetch(ttsUrl, {
           method: "POST",
+          redirect: "error",
           headers: {
             Authorization: `Bearer ${openAiEp.apiKey}`,
             "Content-Type": "application/json",
@@ -607,8 +646,11 @@ export class VizzardSpeechProvider implements SpeechPort {
     form.append("model", ep.provider === "groq" ? "whisper-large-v3-turbo" : "whisper-1");
     form.append("response_format", "json");
 
-    const res = await fetch(`${ep.baseUrl}/audio/transcriptions`, {
+    const sttUrl = `${ep.baseUrl}/audio/transcriptions`;
+    await assertSafeModelEndpoint(ep.provider, sttUrl, ep.hasCustomBaseUrl);
+    const res = await fetch(sttUrl, {
       method: "POST",
+      redirect: "error",
       headers: { Authorization: `Bearer ${ep.apiKey}` },
       body: form,
       signal: signal ?? AbortSignal.timeout(25_000),
@@ -628,8 +670,10 @@ export class VizzardSpeechProvider implements SpeechPort {
   ): Promise<string> {
     const modelId = /gemini/i.test(ep.model) ? ep.model : "gemini-2.5-flash";
     const endpoint = `${ep.baseUrl}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+    await assertSafeModelEndpoint(ep.provider, endpoint, ep.hasCustomBaseUrl);
     const res = await fetch(endpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": ep.apiKey,
@@ -670,7 +714,7 @@ export class VizzardSpeechProvider implements SpeechPort {
 
   private async transcribeWindowsLocal(wavBytes: Buffer, signal?: AbortSignal): Promise<string> {
     const tmpWav = path.join(os.tmpdir(), `vizzard-stt-${crypto.randomUUID()}.wav`);
-    await fs.promises.writeFile(tmpWav, wavBytes);
+    await fs.promises.writeFile(tmpWav, wavBytes, { mode: 0o600 });
     try {
       const script = `
         Add-Type -AssemblyName System.Speech
@@ -695,6 +739,26 @@ export class VizzardSpeechProvider implements SpeechPort {
       const { stdout } = await runPowerShell(script, { VIZZARD_STT_WAV: tmpWav }, 25_000, signal);
       return stdout.trim();
     } finally {
+      try {
+        const st = await fs.promises.stat(tmpWav);
+        if (st.size > 0) {
+          const fh = await fs.promises.open(tmpWav, "r+");
+          try {
+            const chunkSize = 1024 * 1024;
+            const zeros = Buffer.alloc(Math.min(st.size, chunkSize), 0);
+            let offset = 0;
+            while (offset < st.size) {
+              const len = Math.min(zeros.length, st.size - offset);
+              await fh.write(zeros, 0, len, offset);
+              offset += len;
+            }
+          } finally {
+            await fh.close();
+          }
+        }
+      } catch {
+        // Ignore wipe errors before unlink
+      }
       await fs.promises.rm(tmpWav, { force: true }).catch(() => {});
     }
   }

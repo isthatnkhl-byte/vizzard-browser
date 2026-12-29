@@ -16,7 +16,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Vizzard Setup & Uninstaller")]
 [assembly: AssemblyProduct("Vizzard")]
-[assembly: AssemblyVersion("1.5.8.0")]
+[assembly: AssemblyVersion("1.5.10.0")]
 
 namespace VizzardInstaller
 {
@@ -166,7 +166,7 @@ namespace VizzardInstaller
         private const string DefaultDownloadUrl =
             "https://github.com/isthatnkhl-byte/vizzard-browser/releases/latest/download/Vizzard-win32-x64.zip";
         private const string AppDisplayName = "Vizzard";
-        private const string AppVersion = "1.5.8";
+        private const string AppVersion = "1.5.10";
 
         private Panel headerPanel;
         private Panel optionsPanel;
@@ -547,7 +547,40 @@ namespace VizzardInstaller
                 await Task.Run(() =>
                 {
                     if (Directory.Exists(extractTemp)) Directory.Delete(extractTemp, true);
-                    ZipFile.ExtractToDirectory(zipToExtract, extractTemp);
+                    Directory.CreateDirectory(extractTemp);
+                    string fullExtractRoot = Path.GetFullPath(extractTemp);
+                    if (!fullExtractRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+                        fullExtractRoot += Path.DirectorySeparatorChar;
+                    long totalExtracted = 0;
+                    const long maxExtractedBytes = 1024L * 1024L * 1024L;
+                    using (var archive = ZipFile.OpenRead(zipToExtract))
+                    {
+                        foreach (var entry in archive.Entries)
+                        {
+                            string destPath = Path.GetFullPath(Path.Combine(fullExtractRoot, entry.FullName));
+                            if (!destPath.StartsWith(fullExtractRoot, StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException("Archive entry escapes install directory.");
+                            if (string.IsNullOrEmpty(entry.Name))
+                            {
+                                Directory.CreateDirectory(destPath);
+                                continue;
+                            }
+                            Directory.CreateDirectory(Path.GetDirectoryName(destPath));
+                            using (var inStream = entry.Open())
+                            using (var outStream = File.Create(destPath))
+                            {
+                                byte[] buf = new byte[81920];
+                                int read;
+                                while ((read = inStream.Read(buf, 0, buf.Length)) > 0)
+                                {
+                                    totalExtracted += read;
+                                    if (totalExtracted > maxExtractedBytes)
+                                        throw new InvalidOperationException("Archive exceeds safe extracted size limit.");
+                                    outStream.Write(buf, 0, read);
+                                }
+                            }
+                        }
+                    }
                     string sourceRoot = BrandChrome.FindVizzardRoot(extractTemp);
                     if (!File.Exists(Path.Combine(sourceRoot, "Vizzard.exe")))
                     {
@@ -643,6 +676,9 @@ namespace VizzardInstaller
 
         private async Task DownloadPackageAsync(string url, string destPath)
         {
+            var initialUri = new Uri(url);
+            if (!string.Equals(initialUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Refusing insecure non-HTTPS installer download URL.");
             try
             {
                 ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288;
@@ -651,34 +687,77 @@ namespace VizzardInstaller
             {
                 ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
             }
-            var tcs = new TaskCompletionSource<bool>();
-            using (var wc = new WebClient())
+            string currentUrl = initialUri.AbsoluteUri;
+            for (int hop = 0; hop < 6; hop++)
             {
-                wc.Headers.Add("User-Agent", "VizzardSetup/" + AppVersion);
-                int lastLogged = -10;
-                wc.DownloadProgressChanged += (s, ev) =>
+                var uri = new Uri(currentUrl);
+                if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Installer redirect downgraded to insecure non-HTTPS URL.");
+                string host = uri.Host.ToLowerInvariant();
+                bool allowedHost =
+                    host == "github.com" ||
+                    host == "api.github.com" ||
+                    host == "objects.githubusercontent.com" ||
+                    host == "release-assets.githubusercontent.com" ||
+                    host == "codeload.github.com";
+                if (!allowedHost)
+                    throw new InvalidOperationException("Installer redirected to an untrusted host: " + host);
+
+                var req = (HttpWebRequest)WebRequest.Create(uri);
+                req.Method = "GET";
+                req.AllowAutoRedirect = false;
+                req.UserAgent = "VizzardSetup/" + AppVersion;
+                req.Timeout = 30000;
+                using (var resp = (HttpWebResponse)await req.GetResponseAsync())
                 {
-                    double mbDone = ev.BytesReceived / (1024.0 * 1024.0);
-                    double mbTotal = ev.TotalBytesToReceive > 0 ? ev.TotalBytesToReceive / (1024.0 * 1024.0) : 0;
-                    int barPct = 10 + (int)(ev.ProgressPercentage * 0.48);
-                    string sub = mbTotal > 0
-                        ? string.Format("Downloaded {0:F1} MB of {1:F1} MB ({2}%)", mbDone, mbTotal, ev.ProgressPercentage)
-                        : string.Format("Downloaded {0:F1} MB...", mbDone);
-                    SetProgress(barPct, "Downloading Vizzard package...", sub);
-                    if (ev.ProgressPercentage >= lastLogged + 20)
+                    int status = (int)resp.StatusCode;
+                    if (status >= 300 && status < 400)
                     {
-                        lastLogged = ev.ProgressPercentage;
-                        LogLine("Download progress: " + sub);
+                        string loc = resp.Headers["Location"];
+                        if (string.IsNullOrEmpty(loc))
+                            throw new InvalidOperationException("Installer redirect missing Location header.");
+                        currentUrl = new Uri(uri, loc).AbsoluteUri;
+                        continue;
                     }
-                };
-                wc.DownloadFileCompleted += (s, ev) =>
-                {
-                    if (ev.Error != null) tcs.TrySetException(ev.Error);
-                    else tcs.TrySetResult(true);
-                };
-                wc.DownloadFileAsync(new Uri(url), destPath);
-                await tcs.Task;
+                    if (status < 200 || status >= 300)
+                        throw new InvalidOperationException("Download failed with HTTP " + status);
+
+                    long total = resp.ContentLength;
+                    long maxBytes = 600L * 1024L * 1024L;
+                    if (total > maxBytes)
+                        throw new InvalidOperationException("Installer download exceeds maximum size.");
+
+                    int lastLogged = -10;
+                    long received = 0;
+                    using (var inStream = resp.GetResponseStream())
+                    using (var outStream = File.Create(destPath))
+                    {
+                        byte[] buf = new byte[81920];
+                        int read;
+                        while ((read = await inStream.ReadAsync(buf, 0, buf.Length)) > 0)
+                        {
+                            received += read;
+                            if (received > maxBytes)
+                                throw new InvalidOperationException("Installer download exceeds maximum size.");
+                            await outStream.WriteAsync(buf, 0, read);
+                            int pct = total > 0 ? (int)((received * 100L) / total) : 0;
+                            if (pct >= lastLogged + 20)
+                            {
+                                lastLogged = pct;
+                                double mbDone = received / (1024.0 * 1024.0);
+                                double mbTotal = total > 0 ? total / (1024.0 * 1024.0) : 0;
+                                string sub = mbTotal > 0
+                                    ? string.Format("Downloaded {0:F1} MB of {1:F1} MB ({2}%)", mbDone, mbTotal, pct)
+                                    : string.Format("Downloaded {0:F1} MB...", mbDone);
+                                SetProgress(10 + (int)(pct * 0.48), "Downloading Vizzard package...", sub);
+                                LogLine("Download progress: " + sub);
+                            }
+                        }
+                    }
+                    return;
+                }
             }
+            throw new InvalidOperationException("Too many redirects while downloading installer package.");
         }
 
         private void LaunchInstalledAppAndExit()
@@ -942,7 +1021,75 @@ namespace VizzardInstaller
                 string sourceRoot = await Task.Run(() =>
                 {
                     if (Directory.Exists(extractTemp)) Directory.Delete(extractTemp, true);
-                    ZipFile.ExtractToDirectory(zipPath, extractTemp);
+                    Directory.CreateDirectory(extractTemp);
+                    string fullExtractRoot = Path.GetFullPath(extractTemp);
+                    if (!fullExtractRoot.EndsWith(Path.DirectorySeparatorChar.ToString()))
+                    {
+                        fullExtractRoot += Path.DirectorySeparatorChar;
+                    }
+                    using (var archive = ZipFile.OpenRead(zipPath))
+                    {
+                        const int maxEntries = 12000;
+                        const long maxEntryBytes = 512L * 1024L * 1024L;
+                        const long maxTotalBytes = 1536L * 1024L * 1024L;
+                        if (archive.Entries.Count > maxEntries)
+                        {
+                            throw new InvalidOperationException("Update archive exceeded maximum entry count.");
+                        }
+                        long totalExtracted = 0;
+                        byte[] copyBuf = new byte[81920];
+                        foreach (var entry in archive.Entries)
+                        {
+                            string relName = (entry.FullName ?? "").Replace('/', Path.DirectorySeparatorChar);
+                            if (string.IsNullOrEmpty(relName) ||
+                                Path.IsPathRooted(relName) ||
+                                relName.IndexOf(':') >= 0 ||
+                                relName.IndexOf('\0') >= 0 ||
+                                relName.StartsWith(".." + Path.DirectorySeparatorChar) ||
+                                relName.IndexOf(Path.DirectorySeparatorChar + ".." + Path.DirectorySeparatorChar) >= 0 ||
+                                relName.EndsWith(Path.DirectorySeparatorChar + "..") ||
+                                relName == "..")
+                            {
+                                throw new InvalidOperationException("Update archive contained an unsafe path entry.");
+                            }
+                            if ((entry.ExternalAttributes & unchecked((int)0xA0000000)) == unchecked((int)0xA0000000))
+                            {
+                                throw new InvalidOperationException("Update archive contained a disallowed symlink entry.");
+                            }
+                            string destPath = Path.GetFullPath(Path.Combine(fullExtractRoot, relName));
+                            if (!destPath.StartsWith(fullExtractRoot, StringComparison.OrdinalIgnoreCase))
+                            {
+                                throw new InvalidOperationException("Update archive contained an unsafe path entry.");
+                            }
+                            if (string.IsNullOrEmpty(entry.Name))
+                            {
+                                Directory.CreateDirectory(destPath);
+                            }
+                            else
+                            {
+                                if (entry.Length > maxEntryBytes)
+                                {
+                                    throw new InvalidOperationException("Update archive entry exceeded maximum size.");
+                                }
+                                string parent = Path.GetDirectoryName(destPath);
+                                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                                using (var srcStream = entry.Open())
+                                using (var dstStream = File.Create(destPath))
+                                {
+                                    int read;
+                                    while ((read = srcStream.Read(copyBuf, 0, copyBuf.Length)) > 0)
+                                    {
+                                        totalExtracted += read;
+                                        if (totalExtracted > maxTotalBytes)
+                                        {
+                                            throw new InvalidOperationException("Update archive exceeded maximum uncompressed size.");
+                                        }
+                                        dstStream.Write(copyBuf, 0, read);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return BrandChrome.FindVizzardRoot(extractTemp);
                 });
 
@@ -978,11 +1125,17 @@ namespace VizzardInstaller
                 SetUi(95, "Relaunching Vizzard...", null);
                 try { BrandChrome.SHChangeNotify(0x08000000, 0x0000, IntPtr.Zero, IntPtr.Zero); } catch { }
 
-                if (File.Exists(exePath))
+                string fullInstallDir = Path.GetFullPath(installDir);
+                string fullExePath = Path.GetFullPath(exePath);
+                if (!fullInstallDir.EndsWith(Path.DirectorySeparatorChar.ToString()))
+                {
+                    fullInstallDir += Path.DirectorySeparatorChar;
+                }
+                if (File.Exists(fullExePath) && fullExePath.StartsWith(fullInstallDir, StringComparison.OrdinalIgnoreCase))
                 {
                     Process.Start(new ProcessStartInfo
                     {
-                        FileName = exePath,
+                        FileName = fullExePath,
                         WorkingDirectory = installDir,
                         UseShellExecute = true,
                     });
@@ -1473,14 +1626,23 @@ namespace VizzardInstaller
                         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Vizzard.lnk"),
                         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Vizzard.lnk"),
                     };
+                    string desktopDir = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    string programsDir = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.Programs)).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                     foreach (var lnk in shortcuts)
                     {
-                        if (!string.IsNullOrWhiteSpace(lnk) && File.Exists(lnk))
+                        if (string.IsNullOrWhiteSpace(lnk)) continue;
+                        string fullLnk;
+                        try { fullLnk = Path.GetFullPath(lnk); } catch { continue; }
+                        bool inAllowedRoot =
+                            fullLnk.StartsWith(desktopDir, StringComparison.OrdinalIgnoreCase) ||
+                            fullLnk.StartsWith(programsDir, StringComparison.OrdinalIgnoreCase);
+                        if (!inAllowedRoot || !fullLnk.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (File.Exists(fullLnk) && (File.GetAttributes(fullLnk) & FileAttributes.ReparsePoint) == 0)
                         {
                             try
                             {
-                                File.Delete(lnk);
-                                LogLine("Removed shortcut: " + lnk);
+                                File.Delete(fullLnk);
+                                LogLine("Removed shortcut: " + fullLnk);
                             }
                             catch { }
                         }
@@ -1597,8 +1759,19 @@ namespace VizzardInstaller
         {
             try
             {
+                var storeInfo = new FileInfo(storePath);
+                if (storeInfo.Length > 32L * 1024L * 1024L)
+                {
+                    LogLine("Skipped pruning oversized store JSON (> 32 MiB).");
+                    return;
+                }
+                if ((storeInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    LogLine("Skipped pruning reparse-point store path.");
+                    return;
+                }
                 string raw = File.ReadAllText(storePath, Encoding.UTF8);
-                var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                var ser = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
                 var obj = ser.DeserializeObject(raw) as Dictionary<string, object>;
                 if (obj == null) return;
 
@@ -1636,11 +1809,46 @@ namespace VizzardInstaller
             }
         }
 
+        private bool IsSafeInstallDirectoryForDelete(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return false;
+            string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string root = Path.GetPathRoot(full).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase)) return false;
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd(Path.DirectorySeparatorChar);
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd(Path.DirectorySeparatorChar);
+            string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd(Path.DirectorySeparatorChar);
+            string progFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86).TrimEnd(Path.DirectorySeparatorChar);
+            if (string.Equals(full, userProfile, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(full, winDir, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(full, progFiles, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(full, progFilesX86, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (!Directory.Exists(full)) return false;
+            try
+            {
+                if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) return false;
+                string exeCandidate = Path.Combine(full, "Vizzard.exe");
+                if (!File.Exists(exeCandidate)) return false;
+                if ((File.GetAttributes(exeCandidate) & FileAttributes.ReparsePoint) != 0) return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private void CleanApplicationDirectory()
         {
             if (!Directory.Exists(installDir))
             {
                 LogLine("Install folder already absent: " + installDir);
+                return;
+            }
+            if (!IsSafeInstallDirectoryForDelete(installDir))
+            {
+                LogLine("Refusing to delete unvalidated directory: " + installDir);
                 return;
             }
 
@@ -1649,11 +1857,21 @@ namespace VizzardInstaller
             {
                 string full = Path.GetFullPath(file);
                 if (string.Equals(full, selfExe, StringComparison.OrdinalIgnoreCase)) continue;
-                try { File.Delete(file); } catch { }
+                try
+                {
+                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+                    File.Delete(file);
+                }
+                catch { }
             }
             foreach (string dir in Directory.GetDirectories(installDir))
             {
-                try { Directory.Delete(dir, true); } catch { }
+                try
+                {
+                    if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) continue;
+                    Directory.Delete(dir, true);
+                }
+                catch { }
             }
             LogLine("Removed Vizzard application files in " + installDir);
         }
@@ -1670,19 +1888,21 @@ namespace VizzardInstaller
                 e.Cancel = true;
                 return;
             }
-            if (finishedCleanly && Directory.Exists(installDir))
+            if (finishedCleanly && IsSafeInstallDirectoryForDelete(installDir))
             {
                 try
                 {
-                    string safeDir = installDir.Replace("\"", "");
-                    Process.Start(new ProcessStartInfo
+                    var psi = new ProcessStartInfo
                     {
-                        FileName = "cmd.exe",
-                        Arguments = "/c ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"" + safeDir + "\"",
+                        FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
+                        Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Start-Sleep -Seconds 2; if (Test-Path -LiteralPath $env:VIZZARD_REMOVE_DIR) { Remove-Item -LiteralPath $env:VIZZARD_REMOVE_DIR -Recurse -Force -ErrorAction SilentlyContinue }\"",
                         WorkingDirectory = Path.GetTempPath(),
                         WindowStyle = ProcessWindowStyle.Hidden,
                         CreateNoWindow = true,
-                    });
+                        UseShellExecute = false,
+                    };
+                    psi.EnvironmentVariables["VIZZARD_REMOVE_DIR"] = installDir;
+                    Process.Start(psi);
                 }
                 catch { }
             }

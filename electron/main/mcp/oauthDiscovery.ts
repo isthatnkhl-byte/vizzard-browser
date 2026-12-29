@@ -12,7 +12,7 @@ import type {
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { safeRemoteFetch } from "./safeRemoteFetch";
+import { createSafeRemoteFetch, isLoopbackHost, safeRemoteFetch } from "./safeRemoteFetch";
 
 const CALLBACK_HOST = "127.0.0.1";
 const CALLBACK_PORT = 43124;
@@ -96,15 +96,14 @@ function createProvider(
       const parsed = new URL(resource);
       const serverLocal =
         server.hostname === "127.0.0.1" || server.hostname === "localhost" || server.hostname === "[::1]";
+      if (parsed.username || parsed.password) {
+        throw new Error("The OAuth resource identifier must not contain embedded credentials.");
+      }
       if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && serverLocal)) {
         throw new Error("The OAuth resource identifier uses an unsafe scheme.");
       }
       const sameOrigin = parsed.origin === server.origin;
-      const sameRegistrableSuffix =
-        server.hostname.includes(".") &&
-        (parsed.hostname.endsWith(`.${server.hostname}`) ||
-          server.hostname.endsWith(`.${parsed.hostname}`));
-      if (!sameOrigin && !sameRegistrableSuffix) {
+      if (!sameOrigin) {
         throw new Error("The OAuth resource identifier does not match the connected MCP service.");
       }
       return parsed;
@@ -382,7 +381,16 @@ export async function beginMcpOAuth(
           }
         : {}),
     };
-    const fetchFn = options.fetchFn ?? safeRemoteFetch;
+    const serverIsLoopback = (() => {
+      try {
+        return isLoopbackHost(new URL(endpoint).hostname);
+      } catch {
+        return false;
+      }
+    })();
+    const fetchFn =
+      options.fetchFn ??
+      (serverIsLoopback ? safeRemoteFetch : createSafeRemoteFetch({ allowLoopback: false, requireHttps: true }));
     let authorizationUrl: URL | undefined;
     const provider = createProvider(state, csrfState, (url) => {
       authorizationUrl = url;
@@ -435,9 +443,9 @@ export async function beginMcpOAuth(
 }
 
 export async function refreshMcpOAuth(
-  _endpoint: string,
+  endpoint: string,
   state: PersistedOAuthState,
-  fetchFn: FetchLike = safeRemoteFetch,
+  fetchFn?: FetchLike,
 ): Promise<PersistedOAuthState> {
   const refreshToken = state.tokens?.refresh_token;
   const clientInformation = state.clientInformation;
@@ -445,12 +453,26 @@ export async function refreshMcpOAuth(
   if (!refreshToken || !clientInformation || !discovery) {
     throw new Error("MCP sign-in expired. Reconnect this service.");
   }
+  let endpointLocal = false;
+  try {
+    const ep = new URL(endpoint);
+    const h = ep.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    endpointLocal = h === "localhost" || h === "127.0.0.1" || h === "::1";
+  } catch {
+    endpointLocal = false;
+  }
+  const effectiveFetch: FetchLike =
+    fetchFn ??
+    createSafeRemoteFetch({
+      allowLoopback: endpointLocal,
+      requireHttps: !endpointLocal,
+    });
   const refreshed = await refreshAuthorization(discovery.authorizationServerUrl, {
     metadata: discovery.authorizationServerMetadata as OAuthMetadata | undefined,
     clientInformation,
     refreshToken,
     resource: discovery.resourceMetadata?.resource as URL | undefined,
-    fetchFn,
+    fetchFn: effectiveFetch,
   });
   state.tokens = {
     ...state.tokens,

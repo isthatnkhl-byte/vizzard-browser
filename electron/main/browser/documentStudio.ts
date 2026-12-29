@@ -3,6 +3,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { BrowserSettings } from "../../../shared/types";
+import { assertPublicAgentUrl, type AddressResolver } from "../network/ssrfGuard";
 import { streamWithFallback } from "../agent/fallback";
 import { ModelCooldownTracker } from "../agent/failureTaxonomy";
 import {
@@ -94,45 +95,99 @@ export function findPdfHeaderOffset(buf: Buffer): number {
   return buf.subarray(0, limit).indexOf(sig);
 }
 
-async function fetchPdfBufferWithSession(url: string): Promise<{ buf: Buffer; contentType: string }> {
+async function readStreamBounded(res: Response, maxBytes: number): Promise<Buffer> {
+  const declaredLen = Number(res.headers.get("content-length") || "0");
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error("PDF exceeds 150 MB Studio size limit.");
+  }
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength > maxBytes) throw new Error("PDF exceeds 150 MB Studio size limit.");
+    return Buffer.from(arr);
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error("PDF exceeds 150 MB Studio size limit.");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function fetchPdfBufferWithSession(
+  url: string,
+  opts?: { sessionFetch?: typeof fetch; vpnActive?: boolean; resolver?: AddressResolver },
+): Promise<{ buf: Buffer; contentType: string }> {
   const headers: Record<string, string> = {
     Accept: "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
   };
-  try {
-    const anchor = typeof __filename === "string" ? __filename : path.join(process.cwd(), "package.json");
-    const req = createRequire(anchor);
-    const electronMod = req("electron") as {
-      session?: { defaultSession?: { fetch?: typeof fetch } };
-      net?: { fetch?: typeof fetch };
-    };
-    const fetcher = electronMod?.session?.defaultSession?.fetch ?? electronMod?.net?.fetch;
-    if (typeof fetcher === "function") {
-      const res = await fetcher(url, { redirect: "follow", headers, credentials: "include" } as RequestInit);
-      if (res.ok) {
-        const arr = await res.arrayBuffer();
-        return {
-          buf: Buffer.from(arr),
-          contentType: (res.headers.get("content-type") || "").toLowerCase(),
-        };
+  let fetcher: typeof fetch = fetch;
+  if (opts?.sessionFetch) {
+    fetcher = opts.sessionFetch;
+  } else {
+    try {
+      const anchor = typeof __filename === "string" ? __filename : path.join(process.cwd(), "package.json");
+      const req = createRequire(anchor);
+      const electronMod = req("electron") as { net?: { fetch?: typeof fetch } };
+      if (typeof electronMod?.net?.fetch === "function") {
+        fetcher = electronMod.net.fetch.bind(electronMod.net) as typeof fetch;
       }
+    } catch {
+      // Standalone Node / test environment uses global fetch
     }
-  } catch {
-    // Standalone Node / test environment: fall through to global fetch
   }
 
-  const res = await fetch(url, { redirect: "follow", headers });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch PDF (HTTP ${res.status}).`);
+  let currentUrl = url;
+  for (let hop = 0; hop <= 5; hop += 1) {
+    const check = await assertPublicAgentUrl(currentUrl, {
+      vpnActive: opts?.vpnActive,
+      resolver: opts?.resolver,
+    });
+    if (!check.ok) {
+      throw new Error(`Blocked unsafe PDF URL: ${check.reason}`);
+    }
+    const res = await fetcher(check.url.href, {
+      redirect: "manual",
+      headers,
+      credentials: opts?.sessionFetch && hop === 0 ? "include" : "omit",
+      signal: AbortSignal.timeout(30_000),
+    } as RequestInit);
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
+      if (!location || hop === 5) {
+        throw new Error(!location ? "PDF redirect missing Location header." : "PDF exceeded 5 redirect hops.");
+      }
+      currentUrl = new URL(location, check.url.href).href;
+      continue;
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Failed to fetch PDF (HTTP ${res.status}).`);
+    }
+    const buf = await readStreamBounded(res, MAX_DOCUMENT_BYTES);
+    return {
+      buf,
+      contentType: (res.headers.get("content-type") || "").toLowerCase(),
+    };
   }
-  const arr = await res.arrayBuffer();
-  return {
-    buf: Buffer.from(arr),
-    contentType: (res.headers.get("content-type") || "").toLowerCase(),
-  };
+  throw new Error("PDF exceeded redirect limit.");
 }
 
-export async function loadStudioDocument(sourceInput: string): Promise<StudioDocumentPayload> {
+export async function loadStudioDocument(
+  sourceInput: string,
+  opts?: { sessionFetch?: typeof fetch; vpnActive?: boolean; resolver?: AddressResolver },
+): Promise<StudioDocumentPayload> {
   const rawSource = (sourceInput || "").trim();
   if (!rawSource) {
     throw new Error("No PDF path or URL provided.");
@@ -142,7 +197,7 @@ export async function loadStudioDocument(sourceInput: string): Promise<StudioDoc
   let fileName: string;
 
   if (/^https?:\/\//i.test(rawSource)) {
-    const fetched = await fetchPdfBufferWithSession(rawSource);
+    const fetched = await fetchPdfBufferWithSession(rawSource, opts);
     if (fetched.buf.byteLength > MAX_DOCUMENT_BYTES) {
       throw new Error("PDF exceeds 150 MB Studio size limit.");
     }
@@ -163,28 +218,52 @@ export async function loadStudioDocument(sourceInput: string): Promise<StudioDoc
       buf = buf.subarray(pdfOffset);
     }
   } else {
+    if (rawSource.replace(/\\/g, "/").startsWith("//")) {
+      throw new Error("Network UNC/SMB PDF paths are blocked.");
+    }
     let localPath: string;
     if (/^file:\/\//i.test(rawSource)) {
       const u = new URL(rawSource);
+      if (u.hostname && u.hostname.toLowerCase() !== "localhost") {
+        throw new Error("Remote file:// hosts (UNC/SMB) are blocked.");
+      }
       u.search = "";
       u.hash = "";
       localPath = fileURLToPath(u.href);
     } else {
       localPath = path.resolve(rawSource.split(/[?#]/)[0] || rawSource);
     }
-
-    if (!fs.existsSync(localPath)) {
-      throw new Error(`PDF file not found: ${localPath}`);
+    if (localPath.replace(/\\/g, "/").startsWith("//")) {
+      throw new Error("Network UNC/SMB PDF paths are blocked.");
     }
-    const stat = fs.statSync(localPath);
-    if (!stat.isFile()) {
-      throw new Error(`Target is not a file: ${localPath}`);
+
+    let realTarget: string;
+    try {
+      const stat = fs.lstatSync(localPath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        throw new Error(`Target must be a regular non-symlink file: ${localPath}`);
+      }
+      realTarget = fs.realpathSync(localPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new Error(`PDF file not found: ${localPath}`);
+      }
+      throw err;
+    }
+    const cmpA = process.platform === "win32" ? path.resolve(localPath).toLowerCase() : path.resolve(localPath);
+    const cmpB = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+    if (cmpA !== cmpB) {
+      throw new Error(`Refusing to open PDF through a symlinked or junction directory: ${localPath}`);
+    }
+    const stat = fs.lstatSync(realTarget);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error(`Target must be a regular non-symlink file: ${localPath}`);
     }
     if (stat.size > MAX_DOCUMENT_BYTES) {
       throw new Error("PDF exceeds 150 MB Studio size limit.");
     }
-    buf = fs.readFileSync(localPath);
-    fileName = path.basename(localPath);
+    buf = fs.readFileSync(realTarget);
+    fileName = path.basename(realTarget);
 
     const pdfOffset = findPdfHeaderOffset(buf);
     if (pdfOffset === -1) {

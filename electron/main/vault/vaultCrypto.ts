@@ -65,6 +65,9 @@ export function openVaultValue(key: Buffer, binding: readonly string[], cipherte
   if (typeof ciphertext !== "string" || !ciphertext) {
     throw new VaultIntegrityError("Encrypted vault payload is empty.");
   }
+  if (ciphertext.length > 2 * 1024 * 1024 || !/^[A-Za-z0-9+/]+={0,2}$/.test(ciphertext)) {
+    throw new VaultIntegrityError("Encrypted vault payload is malformed.");
+  }
   const bytes = Buffer.from(ciphertext, "base64");
   if (bytes.length < VAULT_NONCE_BYTES + VAULT_AUTH_TAG_BYTES) {
     throw new VaultIntegrityError("Encrypted vault payload is truncated.");
@@ -262,17 +265,28 @@ export function loadOrInitVaultKey(
     if (wrappedRow?.value) {
       let decoded: Buffer;
       try {
-        decoded = Buffer.from(protector.unwrap(wrappedRow.value), "base64");
+        const unwrapped = protector.unwrap(wrappedRow.value);
+        if (typeof unwrapped !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(unwrapped)) {
+          throw new Error("Invalid base64 key material");
+        }
+        decoded = Buffer.from(unwrapped, "base64");
       } catch {
         throw new VaultIntegrityError("The Vault master key could not be unwrapped.");
       }
       if (decoded.length !== VAULT_KEY_BYTES) {
+        decoded.fill(0);
         throw new VaultIntegrityError("The stored Vault master key has an invalid length.");
       }
       if (checkRow?.check_blob) {
         if (!verifyKeyCheckBlob(decoded, ownerId, checkRow.check_blob)) {
+          decoded.fill(0);
           throw new VaultIntegrityError("The Vault master key does not match vault_key_check.");
         }
+      } else if (sealedDataExistsForOwner({ primary: tx }, ownerId)) {
+        decoded.fill(0);
+        throw new VaultIntegrityError(
+          "vault_key_check is missing while encrypted vault records already exist.",
+        );
       } else {
         const nowIso = new Date().toISOString();
         tx.run(

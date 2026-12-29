@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { BrowserSettings } from "../shared/types";
 import { AiAgentLoop } from "../electron/main/agent/aiLoop";
+import { __setAllowLoopbackModelEndpointsForTests } from "../electron/main/agent/models";
 import { localResultTimes } from "../electron/main/agent/prompt";
 import type { AgentRateLimiter } from "../electron/main/agent/rateLimiter";
 import type { ToolExecutor } from "../electron/main/agent/toolExecutor";
@@ -242,6 +243,7 @@ beforeAll(async () => {
     sendOpenAiText(res, "ok");
   });
 
+  __setAllowLoopbackModelEndpointsForTests(true);
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address() as AddressInfo;
@@ -252,6 +254,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  __setAllowLoopbackModelEndpointsForTests(false);
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 

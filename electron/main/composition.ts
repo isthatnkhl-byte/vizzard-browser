@@ -410,6 +410,10 @@ export function createVizzardApplication<
         for (const backup of settings.ai.backups) push(backup?.apiKey);
       }
     }
+    const extra = (options.adapters as { collectExtraSecrets?: () => string[] } | undefined)?.collectExtraSecrets?.();
+    if (Array.isArray(extra)) {
+      for (const secret of extra) push(secret);
+    }
     return out;
   };
   const traces =
@@ -420,12 +424,14 @@ export function createVizzardApplication<
           getSecrets: () => collectSettingsSecrets(() => store.getSettings()),
         })
       : undefined);
+  const keepOutStore = overrides.keepOutStore ?? createKeepOutStore({ database });
   const tasks =
     overrides.tasks ??
     (database
       ? new TaskCoordinator({
           database,
           taskFilesRoot: options.dataDir,
+          keepOutStore,
           workAdmission,
         })
       : undefined);
@@ -439,7 +445,6 @@ export function createVizzardApplication<
 
   const vault = (overrides.vault ??
     new VaultStore(options.dataDir, { database })) as TVault;
-  const keepOutStore = overrides.keepOutStore ?? createKeepOutStore({ database });
   const docStudioStore = (overrides.docStudioStore ??
     new DocumentStudioStore(options.dataDir)) as TDocStudio;
   const artifacts =
@@ -457,7 +462,10 @@ export function createVizzardApplication<
         })
       : undefined);
   const approvals =
-    overrides.approvals ?? (database ? createApprovals({ database }) : undefined);
+    overrides.approvals ??
+    (database
+      ? createApprovals({ database, secrets: () => collectSettingsSecrets(() => store.getSettings()) })
+      : undefined);
 
   const rateLimiter = (overrides.rateLimiter ??
     new AgentRateLimiter(store as unknown as AppStore)) as TRateLimiter;

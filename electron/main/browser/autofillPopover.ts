@@ -44,6 +44,7 @@ const AUTOFILL_HTML = `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -140,7 +141,7 @@ const AUTOFILL_HTML = `<!doctype html>
       menu.classList.toggle("light", data.theme === "light");
       menu.textContent = "";
 
-      var accent = data.accentHex || "#8b5cf6";
+      var accent = /^#[0-9a-f]{6}$/i.test(data.accentHex || "") ? data.accentHex : "#8b5cf6";
       var candidates = Array.isArray(data.candidates) ? data.candidates : [];
 
       if (candidates.length > 0) {
@@ -261,6 +262,7 @@ export class AutofillPopoverController {
   private isVisible = false;
   private blurTimer: ReturnType<typeof setTimeout> | null = null;
   private targetTabId: string | null = null;
+  private showSeq = 0;
 
   constructor(window: BrowserWindow, preloadPath: string) {
     this.window = window;
@@ -307,6 +309,10 @@ export class AutofillPopoverController {
         this.isLoaded = true;
         resolve();
       };
+      view.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      view.webContents.on("will-navigate", (ev) => {
+        ev.preventDefault();
+      });
       view.webContents.once("did-finish-load", finish);
       const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(AUTOFILL_HTML)}`;
       void view.webContents.loadURL(dataUrl).catch(finish);
@@ -328,9 +334,10 @@ export class AutofillPopoverController {
       this.hide();
       return;
     }
+    const seq = ++this.showSeq;
     if (this.window.isDestroyed()) return;
     await this.ensureView();
-    if (this.window.isDestroyed() || !this.view) return;
+    if (seq !== this.showSeq || this.window.isDestroyed() || !this.view) return;
 
     this.targetTabId = tabId;
     const { width: winW, height: winH } = this.window.getContentBounds();
@@ -357,6 +364,7 @@ export class AutofillPopoverController {
           true,
         );
       }
+      if (seq !== this.showSeq || this.window.isDestroyed() || !this.view) return;
       this.view.setVisible(true);
       this.isVisible = true;
     } catch {
@@ -380,6 +388,7 @@ export class AutofillPopoverController {
   }
 
   hide(): void {
+    this.showSeq += 1;
     if (this.blurTimer) {
       clearTimeout(this.blurTimer);
       this.blurTimer = null;

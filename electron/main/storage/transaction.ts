@@ -98,6 +98,7 @@ const connectionQueues = new WeakMap<object, Promise<void>>();
 const busyListeners = new WeakMap<object, () => void>();
 const txAliases = new WeakMap<object, DatabaseClientPort>();
 const writeCoordinators = new Map<string, PriorityAsyncWriteCoordinator>();
+const writeCoordinatorRefs = new Map<string, number>();
 const clientLockKeys = new WeakMap<object, string>();
 
 let hookErrorListener: ((error: unknown) => void) | null = null;
@@ -113,11 +114,21 @@ export function registerBusyRetryObserver(client: object, listener: () => void):
   busyListeners.set(client, listener);
 }
 
+export function acquireWriteLockKey(lockKey: string): void {
+  writeCoordinatorRefs.set(lockKey, (writeCoordinatorRefs.get(lockKey) ?? 0) + 1);
+}
+
 export function bindClientWriteLockKey(client: object, lockKey: string): void {
   clientLockKeys.set(client, lockKey);
 }
 
 export function disposeWriteLockKey(lockKey: string): void {
+  const remaining = (writeCoordinatorRefs.get(lockKey) ?? 1) - 1;
+  if (remaining > 0) {
+    writeCoordinatorRefs.set(lockKey, remaining);
+    return;
+  }
+  writeCoordinatorRefs.delete(lockKey);
   const coordinator = writeCoordinators.get(lockKey);
   if (coordinator) {
     coordinator.dispose();
@@ -441,16 +452,16 @@ export function runTransactionSync<T>(
   const stack: HookFrame[] = [rootFrame];
   frameStacks.set(client, stack);
   let ended = false;
-  let commitStarted = false;
+  let committed = false;
   const { txView, closeScope } = createScopedTxClient(client, () => ended);
 
   try {
     runWithBusyRetrySync(() => client.exec(beginSql(mode)), client);
     const result = activeClientStorage.run(client, () => fn(txView));
-    commitStarted = true;
     closeScope();
     ended = true;
     runWithBusyRetrySync(() => client.exec("COMMIT"), client);
+    committed = true;
     frameStacks.delete(client);
     invokeSafe(rootFrame.commitCallbacks);
     return result;
@@ -458,7 +469,7 @@ export function runTransactionSync<T>(
     closeScope();
     ended = true;
     frameStacks.delete(client);
-    if (!commitStarted && !client.isClosed()) {
+    if (!committed && !client.isClosed()) {
       try {
         client.exec("ROLLBACK");
       } catch {
@@ -499,7 +510,7 @@ export function runTransaction<T>(
     const rootFrame: HookFrame = { commitCallbacks: [], rollbackCallbacks: [] };
     frameStacks.set(client, [rootFrame]);
     let ended = false;
-    let commitStarted = false;
+    let committed = false;
     const { txView, closeScope } = createScopedTxClient(
       client,
       () => ended,
@@ -514,10 +525,10 @@ export function runTransaction<T>(
         signal,
       );
       signal?.throwIfAborted();
-      commitStarted = true;
       closeScope();
       ended = true;
       await runWithBusyRetry(() => client.exec("COMMIT"), client);
+      committed = true;
       frameStacks.delete(client);
       invokeSafe(rootFrame.commitCallbacks);
       return value;
@@ -525,7 +536,7 @@ export function runTransaction<T>(
       closeScope();
       ended = true;
       frameStacks.delete(client);
-      if (!commitStarted && !client.isClosed()) {
+      if (!committed && !client.isClosed()) {
         try {
           client.exec("ROLLBACK");
         } catch {

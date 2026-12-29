@@ -25,22 +25,35 @@ export interface TrustWordsInput extends Omit<TrustWords, "scheduledInstructions
 }
 
 /**
- * Classifies Vizzard & legacy workspace/desktop content-opening tools that expose external
- * or local private data and therefore must never auto-authorize as `'read'`.
+ * Classifies Vizzard tools that open external/private surfaces, transfer files, persist
+ * automations, or create output files and therefore must never auto-authorize as `'read'`.
  */
 export function opensContent(action: string | undefined): boolean {
   const normalized = typeof action === "string" ? action.trim().toLowerCase() : "";
   return [
-    "local_files_read",
-    "local_files_import",
-    "computer_open",
-    "file_open",
+    "tab_download",
+    "tab_upload",
+    "tab_evaluate",
+    "tab_webmcp_call",
+    "tab_run",
+    "run_workflow_script",
+    "external_mcp_call",
+    "delegate_subagents",
+    "tab_request_sign_in",
+    "tab_request_payment",
+    "tab_request_takeover",
+    "save_workflow_script",
+    "save_agent_skill",
+    "create_file",
+    "create_document",
+    "create_presentation",
+    "create_spreadsheet",
   ].includes(normalized);
 }
 
 /**
- * Set of 9 owner-facing internal settings & orchestration mutations that can NEVER
- * be classified as `'read'`, `'scheduleApproval'`, or `'standing'`.
+ * Set of 9 owner-facing internal settings & orchestration mutation keys (reserved for
+ * policy/trust enforcement) that can NEVER be classified as `'read'`, `'scheduleApproval'`, or `'standing'`.
  */
 export const ownSettings = new Set<string>([
   "schedule_create",
@@ -72,25 +85,8 @@ export type TrustBasisRejection =
   | "source_unavailable"
   | "replacement_requires_message";
 
-export function isOpenAction(name: string, args: Record<string, unknown>): boolean {
-  const normalized = name.trim().toLowerCase();
-  const command = args.command;
-  const canonical = canonicalSettingName(name);
-  const step = typeof args.step === "string" ? args.step.trim().toLowerCase() : "";
-  const commandAction =
-    command && typeof command === "object" && typeof (command as { action?: unknown }).action === "string"
-      ? (command as { action: string }).action.trim().toLowerCase()
-      : "";
-  return (
-    opensContent(name) ||
-    ["tab_request_sign_in", "tab_upload", "vault_allow", "sign_in", "vz_sign_in", "vz_vault_allow"].includes(
-      normalized,
-    ) ||
-    ["sign_in", "vault_allow"].includes(canonical) ||
-    (normalized === "tab_run" && step === "upload") ||
-    (["vizzard", "browser", "vz_browser"].includes(normalized) &&
-      (step === "upload" || commandAction === "upload"))
-  );
+export function isOpenAction(name: string, _args: Record<string, unknown>): boolean {
+  return opensContent(name);
 }
 
 export function rulesAllowed(name: string, args: Record<string, unknown>): boolean {
@@ -128,9 +124,9 @@ export function sanitizeTrustWords(words: TrustWordsInput): TrustWordsInput {
         }
       : {}),
     ...(Array.isArray(words.scheduledInstructions)
-      ? { scheduledInstructions: words.scheduledInstructions }
+      ? { scheduledInstructions: structuredClone(words.scheduledInstructions) }
       : {}),
-    ...(words.scheduledApproval ? { scheduledApproval: words.scheduledApproval } : {}),
+    ...(words.scheduledApproval ? { scheduledApproval: structuredClone(words.scheduledApproval) } : {}),
     ...(typeof words.scheduledFor === "string" ? { scheduledFor: words.scheduledFor } : {}),
     ...(typeof words.standingInstruction === "string"
       ? { standingInstruction: words.standingInstruction }

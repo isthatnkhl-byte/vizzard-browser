@@ -40,6 +40,94 @@ export class KeepOutBlockedError extends Error {
   }
 }
 
+function normalizeKeepOutHost(rawHost: string): string {
+  let host = rawHost.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host.includes(":")) {
+    try {
+      host = new URL(`http://[${host}]`).hostname.slice(1, -1).toLowerCase();
+    } catch {
+      // Leave invalid literal for caller rejection
+    }
+  }
+  const v4MappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (v4MappedHex) {
+    const high = parseInt(v4MappedHex[1]!, 16);
+    const low = parseInt(v4MappedHex[2]!, 16);
+    host = `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+  } else {
+    const v4MappedDot = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
+    if (v4MappedDot) host = v4MappedDot[1]!;
+  }
+  return host;
+}
+
+function normalizeKeepOutOrigin(parsed: URL): string {
+  const protocol = parsed.protocol.toLowerCase();
+  const host = normalizeKeepOutHost(parsed.hostname);
+  const formattedHost = host.includes(":") ? `[${host}]` : host;
+  const isDefaultPort =
+    (protocol === "https:" && parsed.port === "443") ||
+    (protocol === "http:" && parsed.port === "80");
+  const portPart = parsed.port && !isDefaultPort ? `:${parsed.port}` : "";
+  return `${protocol}//${formattedHost}${portPart}`;
+}
+
+function splitHostPort(raw: string): { host: string; port?: string } | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx <= 1) return null;
+    const host = normalizeKeepOutHost(trimmed.slice(1, closeIdx));
+    const rest = trimmed.slice(closeIdx + 1);
+    if (!rest) return { host };
+    if (!/^:\d+$/.test(rest)) return null;
+    const portNum = Number(rest.slice(1));
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+    return { host, port: String(portNum) };
+  }
+  const colonCount = (trimmed.match(/:/g) ?? []).length;
+  if (colonCount > 1) {
+    // Bare IPv6 address without brackets (e.g. 2001:db8::1 or ::1)
+    const host = normalizeKeepOutHost(trimmed);
+    return /^[0-9a-f:.]+$/.test(host) ? { host } : null;
+  }
+  if (colonCount === 1) {
+    const idx = trimmed.indexOf(":");
+    const host = normalizeKeepOutHost(trimmed.slice(0, idx));
+    const portStr = trimmed.slice(idx + 1);
+    if (!host || !/^\d+$/.test(portStr)) return null;
+    const portNum = Number(portStr);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+    return { host, port: String(portNum) };
+  }
+  const host = normalizeKeepOutHost(trimmed);
+  return host && /^[a-z0-9.-]+$/.test(host) ? { host } : null;
+}
+
+function normalizePathname(rawPathname: string): string | null {
+  let decoded = rawPathname;
+  try {
+    for (let pass = 0; pass < 3; pass += 1) {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    }
+  } catch {
+    return null;
+  }
+  const collapsed = decoded.replace(/\\+/g, "/").replace(/\/+/g, "/");
+  const segments: string[] = [];
+  for (const part of collapsed.split("/")) {
+    const cleanPart = part.split(";")[0]!;
+    if (!cleanPart || cleanPart === ".") continue;
+    if (cleanPart === "..") segments.pop();
+    else segments.push(cleanPart);
+  }
+  const joined = `/${segments.filter(Boolean).join("/")}`.toLowerCase();
+  return joined.length > 1 ? joined.replace(/\/+$/, "") : joined;
+}
+
 export function normalizeKeepOutPattern(rawInput: string): {
   pattern: string;
   kind: KeepOutRuleKind;
@@ -57,83 +145,142 @@ export function normalizeKeepOutPattern(rawInput: string): {
     } catch {
       throw new Error("Invalid URL in Keep-Out rule.");
     }
-    if (!parsed.hostname) {
+    const normOrigin = normalizeKeepOutOrigin(parsed);
+    if (!normalizeKeepOutHost(parsed.hostname)) {
       throw new Error("Keep-Out URL must include a hostname.");
     }
-    const cleanPath = parsed.pathname.replace(/\/+$/, "");
-    if (cleanPath && cleanPath !== "/") {
-      const normalized = `${parsed.origin.toLowerCase()}${cleanPath}`;
-      return { pattern: normalized, kind: "prefix" };
+    const cleanPath = normalizePathname(parsed.pathname);
+    if (cleanPath === null) {
+      throw new Error("Invalid path encoding in Keep-Out URL.");
     }
-    return { pattern: parsed.origin.toLowerCase(), kind: "origin" };
+    if (cleanPath && cleanPath !== "/") {
+      return { pattern: `${normOrigin}${cleanPath}`, kind: "prefix" };
+    }
+    return { pattern: normOrigin, kind: "origin" };
   }
 
-  // Bare wildcard host (*.internal.corp) or host/prefix (github.com/private-org)
+  // Bare wildcard host (*.internal.corp), [::1]/prefix, or host[:port]/prefix
   const withoutWildcard = trimmed.replace(/^\*\./, "");
   const slashIdx = withoutWildcard.indexOf("/");
   if (slashIdx > 0) {
-    const hostPart = withoutWildcard.slice(0, slashIdx).toLowerCase();
-    const pathPart = withoutWildcard.slice(slashIdx).replace(/\/+$/, "");
-    if (!/^[a-z0-9.-]+(?::\d+)?$/.test(hostPart) || !hostPart.includes(".") && hostPart !== "localhost") {
+    const rawHostPort = withoutWildcard.slice(0, slashIdx);
+    const parsedHostPort = splitHostPort(rawHostPort);
+    if (
+      !parsedHostPort ||
+      (!parsedHostPort.host.includes(".") &&
+        !parsedHostPort.host.includes(":") &&
+        parsedHostPort.host !== "localhost")
+    ) {
       throw new Error("Invalid host/path Keep-Out pattern.");
     }
-    return { pattern: `${hostPart}${pathPart}`, kind: "prefix" };
+    const rawPathPart = withoutWildcard.slice(slashIdx).split(/[?#]/, 1)[0] ?? "/";
+    const cleanPath = normalizePathname(rawPathPart);
+    if (cleanPath === null) {
+      throw new Error("Invalid path encoding in Keep-Out pattern.");
+    }
+    const fmtHost = parsedHostPort.host.includes(":")
+      ? `[${parsedHostPort.host}]`
+      : parsedHostPort.host;
+    const hostPortStr = parsedHostPort.port ? `${fmtHost}:${parsedHostPort.port}` : fmtHost;
+    return {
+      pattern: cleanPath === "/" ? hostPortStr : `${hostPortStr}${cleanPath}`,
+      kind: cleanPath === "/" ? "host" : "prefix",
+    };
   }
 
-  const host = withoutWildcard.toLowerCase().replace(/\.$/, "");
-  if (!host || !/^(?:localhost|\[?[a-z0-9:.-]+\]?)(?::\d+)?$/.test(host)) {
+  const parsedHostPort = splitHostPort(withoutWildcard);
+  if (!parsedHostPort) {
     throw new Error("Invalid Keep-Out domain or host.");
   }
+  const fmtHost = parsedHostPort.host.includes(":")
+    ? `[${parsedHostPort.host}]`
+    : parsedHostPort.host;
+  const host = parsedHostPort.port ? `${fmtHost}:${parsedHostPort.port}` : fmtHost;
   return { pattern: host, kind: "host" };
 }
 
 function hostMatches(candidateHost: string, ruleHost: string): boolean {
-  const host = candidateHost.toLowerCase().replace(/^\[|\]$/g, "");
-  const target = ruleHost.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = normalizeKeepOutHost(candidateHost);
+  const target = normalizeKeepOutHost(ruleHost);
+  if (!host || !target) return false;
   return host === target || host.endsWith(`.${target}`);
 }
 
+function portMatches(parsed: URL, rulePort: string | undefined): boolean {
+  if (!rulePort) return true;
+  const effectivePort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+  return effectivePort === rulePort;
+}
+
 export function matchesKeepOutRule(rawUrl: string, rule: Pick<KeepOutRule, "pattern" | "kind">): boolean {
+  let candidate = (rawUrl || "").trim();
+  for (let depth = 0; depth < 8; depth += 1) {
+    candidate = candidate.trim();
+    if (/^(?:view-source|blob|filesystem):/i.test(candidate)) {
+      candidate = candidate.replace(/^(?:view-source|blob|filesystem):/i, "");
+    } else {
+      break;
+    }
+  }
+  if (/^(?:view-source|blob|filesystem):/i.test(candidate.trim())) {
+    return true;
+  }
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(candidate);
   } catch {
     return false;
   }
+  if (parsed.protocol === "ws:") parsed.protocol = "http:";
+  else if (parsed.protocol === "wss:") parsed.protocol = "https:";
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return false;
   }
+  const candidateOrigin = normalizeKeepOutOrigin(parsed);
 
   if (rule.kind === "origin") {
-    return parsed.origin.toLowerCase() === rule.pattern.toLowerCase();
+    try {
+      return candidateOrigin === normalizeKeepOutOrigin(new URL(rule.pattern));
+    } catch {
+      return candidateOrigin === rule.pattern.toLowerCase().replace(/\.+$/, "");
+    }
   }
 
   if (rule.kind === "prefix") {
+    const candidatePath = normalizePathname(parsed.pathname);
+    // Fail closed if URL pathname has malformed percent-encoding.
+    if (candidatePath === null) return true;
     if (/^https?:\/\//i.test(rule.pattern)) {
-      const ruleUrl = new URL(rule.pattern);
-      if (parsed.origin.toLowerCase() !== ruleUrl.origin.toLowerCase()) {
+      let ruleUrl: URL;
+      try {
+        ruleUrl = new URL(rule.pattern);
+      } catch {
         return false;
       }
-      const p = parsed.pathname.toLowerCase();
-      const rp = ruleUrl.pathname.toLowerCase();
-      return p === rp || p.startsWith(`${rp}/`);
+      if (candidateOrigin !== normalizeKeepOutOrigin(ruleUrl)) {
+        return false;
+      }
+      const rp = normalizePathname(ruleUrl.pathname);
+      if (!rp || rp === "/") return true;
+      return candidatePath === rp || candidatePath.startsWith(`${rp}/`);
     }
     const slashIdx = rule.pattern.indexOf("/");
-    const ruleHostPort = rule.pattern.slice(0, slashIdx);
-    const rulePath = rule.pattern.slice(slashIdx).toLowerCase();
-    const [ruleHost, rulePort] = ruleHostPort.split(":");
-    if (!hostMatches(parsed.hostname, ruleHost!)) return false;
-    if (rulePort && parsed.port !== rulePort) return false;
-    const p = parsed.pathname.toLowerCase();
-    return p === rulePath || p.startsWith(`${rulePath}/`);
+    const parsedHostPort = splitHostPort(rule.pattern.slice(0, slashIdx));
+    if (!parsedHostPort) return false;
+    if (!hostMatches(parsed.hostname, parsedHostPort.host)) return false;
+    if (!portMatches(parsed, parsedHostPort.port)) return false;
+    const rulePath = normalizePathname(rule.pattern.slice(slashIdx).split(/[?#]/, 1)[0] ?? "/");
+    if (!rulePath || rulePath === "/") return true;
+    return candidatePath === rulePath || candidatePath.startsWith(`${rulePath}/`);
   }
 
   // kind === "host"
-  const [ruleHost, rulePort] = rule.pattern.split(":");
-  if (rulePort && parsed.port !== rulePort) {
+  const parsedHostPort = splitHostPort(rule.pattern);
+  if (!parsedHostPort) return false;
+  if (!portMatches(parsed, parsedHostPort.port)) {
     return false;
   }
-  return hostMatches(parsed.hostname, ruleHost!);
+  return hostMatches(parsed.hostname, parsedHostPort.host);
 }
 
 /**

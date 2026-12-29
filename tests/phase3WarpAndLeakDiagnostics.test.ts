@@ -263,6 +263,8 @@ describe("Phase 3 Deep Audit & Benchmarks (Cloudflare WARP & Zero False-Green Le
         spawn(process.execPath, [fakeDaemon, ...args], o as never)) as unknown as typeof spawn,
     });
 
+    const prevAllowUnattested = process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS;
+    process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS = "1";
     try {
       // 0. Pre-tunnel failure (e.g. missing WireGuard profile) must NOT leave Kill Switch orphaned!
       await expect(vpn.connectWorkspace("ws-main", { mode: "wireguard" })).rejects.toThrow(
@@ -320,6 +322,8 @@ describe("Phase 3 Deep Audit & Benchmarks (Cloudflare WARP & Zero False-Green Le
       expect(torFail.isTorVerified).toBe(false);
       expect(torFail.warnings.some((w) => w.includes("not routed via Tor"))).toBe(true);
     } finally {
+      if (prevAllowUnattested === undefined) delete process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS;
+      else process.env.VIZZARD_ALLOW_UNATTESTED_SIDECARS = prevAllowUnattested;
       await vpn.shutdownAll();
     }
   });

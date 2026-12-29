@@ -281,15 +281,49 @@ export class ThreadQueue {
     return this.chatStopController.signal;
   }
 
+  hasBatchConsumer(): boolean {
+    return typeof this.onBatchReady === "function";
+  }
+
   getActiveLease(turnId: string): TurnLeaseHandle | undefined {
     return this.activeLeases.get(turnId);
   }
 
-  ensureActiveThreadTx(tx: DatabaseClientPort): { id: string; chatClearedAt: string | null } {
+  ensureActiveThreadTx(
+    tx: DatabaseClientPort,
+    threadId?: string,
+  ): { id: string; chatClearedAt: string | null } {
+    if (threadId && threadId.trim()) {
+      const targetId = threadId.trim();
+      const byId = tx.get<{ id: string; owner_id: string; archived_at: string | null; chat_cleared_at: string | null }>(
+        `SELECT id, owner_id, archived_at, chat_cleared_at
+         FROM threads
+         WHERE id = ?`,
+        targetId,
+      );
+      if (byId) {
+        if (byId.owner_id !== this.ownerId) {
+          throw new Error("Thread does not belong to the active owner.");
+        }
+        if (byId.archived_at !== null) {
+          throw new Error("Cannot submit work to an archived thread.");
+        }
+        return { id: byId.id, chatClearedAt: byId.chat_cleared_at };
+      }
+      tx.run(
+        `INSERT OR IGNORE INTO threads(id, owner_id, observer_session_id, archived_at)
+         VALUES (?, ?, ?, NULL)`,
+        targetId,
+        this.ownerId,
+        targetId,
+      );
+      return { id: targetId, chatClearedAt: null };
+    }
     const existing = tx.get<{ id: string; chat_cleared_at: string | null }>(
       `SELECT id, chat_cleared_at
        FROM threads
        WHERE owner_id = ? AND archived_at IS NULL
+       ORDER BY updated_at DESC, id DESC
        LIMIT 1`,
       this.ownerId,
     );
@@ -299,8 +333,8 @@ export class ThreadQueue {
     const id = crypto.randomUUID();
     const observerSessionId = crypto.randomUUID();
     tx.run(
-      `INSERT INTO threads(id, owner_id, observer_session_id)
-       VALUES (?, ?, ?)`,
+      `INSERT INTO threads(id, owner_id, observer_session_id, archived_at)
+       VALUES (?, ?, ?, NULL)`,
       id,
       this.ownerId,
       observerSessionId,
@@ -308,8 +342,8 @@ export class ThreadQueue {
     return { id, chatClearedAt: null };
   }
 
-  ensureActiveThread(): { id: string; chatClearedAt: string | null } {
-    return this.db.transactionSync((tx) => this.ensureActiveThreadTx(tx), "immediate");
+  ensureActiveThread(threadId?: string): { id: string; chatClearedAt: string | null } {
+    return this.db.transactionSync((tx) => this.ensureActiveThreadTx(tx, threadId), "immediate");
   }
 
   private scheduleDelayedDrain(sessionId: string, delayMs: number): void {
@@ -339,6 +373,7 @@ export class ThreadQueue {
    */
   async submitInput(input: {
     text: string;
+    threadId?: string;
     channel?: string;
     replyToMessageId?: string | null;
     clientMessageId?: string;
@@ -350,7 +385,7 @@ export class ThreadQueue {
     const cmd = trimmed.toLowerCase();
 
     if (cmd === "/stop") {
-      const stopped = await this.stopAll();
+      const stopped = await this.stopAll(input.threadId, input.threadId);
       return {
         kind: "slash",
         command: "/stop",
@@ -361,11 +396,11 @@ export class ThreadQueue {
     }
 
     if (cmd === "/clear") {
-      return this.clearChat(input.channel ?? "web", input.clientMessageId);
+      return this.clearChat(input.channel ?? "web", input.clientMessageId, input.threadId);
     }
 
     if (cmd === "/tasks") {
-      const thread = this.ensureActiveThread();
+      const thread = this.ensureActiveThread(input.threadId);
       const tasks = this.db.primary.all<{
         id: string;
         title: string;
@@ -388,7 +423,7 @@ export class ThreadQueue {
     }
 
     if (cmd === "/status") {
-      const thread = this.ensureActiveThread();
+      const thread = this.ensureActiveThread(input.threadId);
       const counts = this.db.primary.get<{ active: number; queued: number }>(
         `SELECT
            SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS active,
@@ -409,7 +444,7 @@ export class ThreadQueue {
 
     const channel = input.channel ?? "web";
     const result = await this.db.transaction((tx) => {
-      const thread = this.ensureActiveThreadTx(tx);
+      const thread = this.ensureActiveThreadTx(tx, input.threadId);
       lockKey(tx, `thread:${thread.id}`, this.ownerId);
 
       // Identify active waiting turn via waitingTurnSql and cancel obsolete waiting turns
@@ -912,17 +947,24 @@ export class ThreadQueue {
   /**
    * Cancels all active (`queued`, `running`, `waiting`) turns on the active thread urgently via `controlDb`.
    */
-  async stopAll(sessionId?: string): Promise<{
+  async stopAll(
+    sessionId?: string,
+    threadId?: string,
+  ): Promise<{
     threadId: string;
     ids: string[];
     cancelledTaskIds: string[];
   }> {
-    for (const timer of this.delayedDrains.values()) {
-      clearTimeout(timer);
+    const thread = this.ensureActiveThread(threadId ?? sessionId);
+    const scopedKeys = new Set<string>([thread.id]);
+    if (sessionId) scopedKeys.add(sessionId);
+    for (const key of scopedKeys) {
+      const timer = this.delayedDrains.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        this.delayedDrains.delete(key);
+      }
     }
-    this.delayedDrains.clear();
-
-    const thread = this.ensureActiveThread();
     const res = await stopThreadUrgently(this.db, {
       threadId: thread.id,
       ownerId: this.ownerId,
@@ -947,11 +989,21 @@ export class ThreadQueue {
   async clearChat(
     channel = "web",
     messageId: string = crypto.randomUUID(),
+    threadId?: string,
   ): Promise<ThreadSubmissionResult> {
     return this.db.cancellationTransaction((ctrl) => {
-      const thread = this.ensureActiveThreadTx(ctrl);
+      const thread = this.ensureActiveThreadTx(ctrl, threadId);
       const previous = this.chatStopController;
       afterCommit(ctrl, () => {
+        const delayed = this.delayedDrains.get(thread.id);
+        if (delayed) {
+          clearTimeout(delayed);
+          this.delayedDrains.delete(thread.id);
+        }
+        abortTurns(cancelled.ids);
+        for (const id of cancelled.ids) {
+          this.activeLeases.get(id)?.release("cancelled", "Chat cleared");
+        }
         this.chatStopController = new AbortController();
         previous.abort(new DOMException("Chat cleared", "AbortError"));
         this.onRefresh?.();

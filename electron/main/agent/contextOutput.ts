@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { neutralised, untrustedBlock, untrustedParts } from "./prompt";
+import { redactSecretText } from "../security/redaction";
 
 const imageExtensions: Record<string, string> = {
   "image/png": "png",
@@ -48,7 +49,11 @@ export function estimateMessageTokens(textOrContent: string | ContextOutputPart[
  * Persists oversized text or multimodal tool outputs under `<outputsDir>/<sha256>.(txt|json)`
  * and returns a `500`-char head + `500`-char tail preview JSON reference (at default `1000`).
  */
-export function createContextOutput(outputsDir: string, ownerHeader?: string) {
+export function createContextOutput(
+  outputsDir: string,
+  ownerHeader?: string,
+  getSecrets?: () => Iterable<string>,
+) {
   const files = new Map<string, string>();
 
   const save = async (
@@ -57,8 +62,20 @@ export function createContextOutput(outputsDir: string, ownerHeader?: string) {
     signal?: AbortSignal,
   ): Promise<string> => {
     signal?.throwIfAborted();
-    const text = content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
-    const key = createHash("sha256").update(JSON.stringify(content)).digest("hex");
+    const liveSecrets = getSecrets ? [...getSecrets()] : [];
+    const safeContent: ContextOutputPart[] = content.map((part) =>
+      part.type === "text"
+        ? {
+            type: "text",
+            text: redactSecretText(part.text, liveSecrets, {
+              includeAssignments: true,
+              includeQueryParams: true,
+            }),
+          }
+        : part,
+    );
+    const text = safeContent.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+    const key = createHash("sha256").update(JSON.stringify(safeContent)).digest("hex");
     const tail = Math.floor(previewCharacters / 2);
     const preview =
       text.length > previewCharacters ? text.slice(0, previewCharacters - tail) : text;
@@ -67,11 +84,11 @@ export function createContextOutput(outputsDir: string, ownerHeader?: string) {
 
     let file = files.get(key);
     if (!file) {
-      await mkdir(outputsDir, { recursive: true });
-      const hasImages = content.some((part) => part.type === "image");
+      await mkdir(outputsDir, { recursive: true, mode: 0o700 });
+      const hasImages = safeContent.some((part) => part.type === "image");
       if (hasImages) {
         const saved: Array<{ type: string; path: string; mimeType?: string }> = [];
-        for (const [index, part] of content.entries()) {
+        for (const [index, part] of safeContent.entries()) {
           const mime =
             part.type === "image" ? part.mimeType.toLowerCase().split(";")[0]!.trim() : "";
           const ext = part.type === "image" ? (imageExtensions[mime] ?? "bin") : "txt";
@@ -82,7 +99,7 @@ export function createContextOutput(outputsDir: string, ownerHeader?: string) {
             part.type === "image"
               ? Buffer.from(part.data, "base64")
               : Buffer.from(part.text, "utf8"),
-            { signal },
+            { signal, mode: 0o600 },
           );
           saved.push(
             part.type === "image"
@@ -91,19 +108,24 @@ export function createContextOutput(outputsDir: string, ownerHeader?: string) {
           );
         }
         file = join(outputsDir, `${key}.json`);
-        await writeFile(file, Buffer.from(JSON.stringify({ content: saved }), "utf8"), { signal });
+        await writeFile(file, Buffer.from(JSON.stringify({ content: saved }), "utf8"), {
+          signal,
+          mode: 0o600,
+        });
       } else {
         file = join(outputsDir, `${key}.txt`);
-        await writeFile(file, Buffer.from(text, "utf8"), { signal });
+        await writeFile(file, Buffer.from(text, "utf8"), { signal, mode: 0o600 });
       }
       files.set(key, file);
     }
 
+    const safePreview = neutralised(preview);
+    const safeTail = ending.tail ? neutralised(ending.tail) : undefined;
     return JSON.stringify({
       outputFile: file,
       characters: text.length,
-      preview: neutralised(preview),
-      ...(ending.tail ? { tail: neutralised(ending.tail) } : {}),
+      preview: safePreview,
+      ...(safeTail ? { tail: safeTail } : {}),
     });
   };
 
@@ -126,7 +148,9 @@ export function createContextOutput(outputsDir: string, ownerHeader?: string) {
     const exceedsBytes = byteLen > opts.maxBytes;
     const exceedsTokens = opts.maxTokens !== undefined && tokensEst > opts.maxTokens;
     if (!exceedsBytes && !exceedsTokens) {
-      return { text: opts.text, spilled: false };
+      const liveSecrets = getSecrets ? [...getSecrets()] : [];
+      const safeText = redactSecretText(opts.text, liveSecrets);
+      return { text: safeText, spilled: false };
     }
     const pointer = await save(parts, opts.previewCharacters ?? 1000, opts.signal);
     return {

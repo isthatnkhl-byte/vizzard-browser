@@ -8,6 +8,7 @@ import type { AiProviderConfig, BrowserSettings } from "../shared/types";
 import { AiAgentLoop } from "../electron/main/agent/aiLoop";
 import { fetchProviderCatalog, resolveModelSpec } from "../electron/main/agent/modelCatalog";
 import {
+  __setAllowLoopbackModelEndpointsForTests,
   collectStreamedTurn,
   portableToolCallIds,
   streamProviderTurn,
@@ -21,7 +22,6 @@ import {
   type CommitStepVerificationRequest,
 } from "../electron/main/agent/toolExecutor";
 import { cancelTurnsInTx } from "../electron/main/agent/turnCancellation";
-import { UserRequestsManager } from "../electron/main/agent/userRequests";
 import { AgentDomService } from "../electron/main/browser/agentDom";
 import {
   CdpSessionController,
@@ -170,6 +170,7 @@ beforeAll(async () => {
     res.end("Not found");
   });
 
+  __setAllowLoopbackModelEndpointsForTests(true);
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", () => resolve());
   });
@@ -184,6 +185,7 @@ afterEach(() => {
 });
 
 afterAll(async () => {
+  __setAllowLoopbackModelEndpointsForTests(false);
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
@@ -550,7 +552,9 @@ describe("Phase 1-10 Lead Upgrades Verification", () => {
     } as never);
     const executor = new ToolExecutor({
       tabPool,
-      userRequests: new UserRequestsManager(rl, () => {}),
+      userRequests: {
+        requestQuestion: async () => ({ status: "answered" as const, reply: "Allow once" }),
+      } as never,
       rateLimiter: rl,
       fetchFn: (input, init) =>
         fetch(String(input).replace("https://files.example", baseUrl), init),

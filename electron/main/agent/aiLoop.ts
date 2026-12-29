@@ -3,6 +3,7 @@ import os from "node:os";
 import { join } from "node:path";
 import {
   getModelPresetsForProvider,
+  isIncognitoWorkspace,
   type AiProviderConfig,
   type BrowserSettings,
   ChatAttachmentSummary,
@@ -23,6 +24,7 @@ import {
   type AgentSkillItem,
 } from "../../../shared/agentSkills";
 import { formatAttachmentsForModel } from "./attachments";
+import { redactSecretText } from "../security/redaction";
 import type {
   AgentToolDefinition,
   VizzardDatabasePort,
@@ -554,6 +556,7 @@ export class AiAgentLoop {
   private readonly subagentAborts = new Map<string, AbortController>();
   private subagentColorSeq = 0;
   private readonly longTaskCheckInMs: number;
+  private readonly collectLiveSecrets?: () => Iterable<string>;
   private continuePrompt: LongTaskContinuePrompt | null = null;
   private continueWaiter: ((continueRunning: boolean) => void) | null = null;
   private continueCheckInTimer: ReturnType<typeof setTimeout> | null = null;
@@ -585,6 +588,7 @@ export class AiAgentLoop {
     database?: VizzardDatabasePort;
     dataDir?: string;
     longTaskCheckInMs?: number;
+    getSecrets?: () => Iterable<string>;
     recallMemory?: (
       query: string,
       sessionId: string,
@@ -614,9 +618,28 @@ export class AiAgentLoop {
         ? new TaskCoordinator({
             database: opts.database,
             taskFilesRoot: baseDataDir,
+            keepOutStore: opts.keepOutStore,
           })
         : undefined);
-    this.contextOutput = createContextOutput(join(baseDataDir, "outputs"));
+    this.collectLiveSecrets = opts.getSecrets;
+    this.contextOutput = createContextOutput(
+      join(baseDataDir, "outputs"),
+      undefined,
+      () => {
+        const out: string[] = [];
+        if (opts.getSecrets) {
+          for (const s of opts.getSecrets()) {
+            if (s) out.push(s);
+          }
+        }
+        const ai = this.getSettings?.()?.ai;
+        if (ai?.apiKey) out.push(ai.apiKey);
+        for (const b of ai?.backups ?? []) {
+          if (b?.apiKey) out.push(b.apiKey);
+        }
+        return out;
+      },
+    );
     this.checkpoints = new SessionCheckpointStore(join(baseDataDir, "sessions"));
     this.workflowScripts = new WorkflowScriptsStore({ database: opts.database });
     this.actionCache = new ActionLocatorCacheStore({ database: opts.database });
@@ -856,6 +879,25 @@ export class AiAgentLoop {
     };
   }
 
+  private isActiveIncognito(): boolean {
+    try {
+      const pool = this.tabPool as unknown as {
+        getActiveWorkspace?: () => string;
+        getTab?: (id: string) => { workspaceId?: string } | undefined;
+      };
+      const ws = pool.getActiveWorkspace?.();
+      if (ws && isIncognitoWorkspace(ws)) return true;
+      const curTabId = this.getState().activeTabId;
+      if (curTabId) {
+        const tab = pool.getTab?.(curTabId);
+        if (tab?.workspaceId && isIncognitoWorkspace(tab.workspaceId)) return true;
+      }
+    } catch {
+      // Ignore inspection errors
+    }
+    return this.sessionId.startsWith("incognito:");
+  }
+
   private persistSqlMessage(entry: {
     id: string;
     role: "user" | "assistant" | "system";
@@ -865,7 +907,7 @@ export class AiAgentLoop {
     source?: "user" | "chat" | "task";
     createdAt?: number;
   }): void {
-    if (!this.database || this.database.isClosed() || !entry.text) return;
+    if (!this.database || this.database.isClosed() || !entry.text || this.isActiveIncognito()) return;
     try {
       const targetThreadId = entry.threadId || this.sessionId;
       const iso = new Date(entry.createdAt ?? Date.now()).toISOString();
@@ -911,6 +953,7 @@ export class AiAgentLoop {
   }
 
   private persistConversationCheckpoint(turns: TimestampedConversationTurn[]): void {
+    if (this.isActiveIncognito()) return;
     try {
       const checkpointMsgs: CheckpointMessage[] = turns.flatMap((t, idx): CheckpointMessage[] => {
         if (t.role === "assistant") {
@@ -1276,6 +1319,7 @@ export class AiAgentLoop {
     this.error = undefined;
     this.status = "idle";
     this.requestStartedAt = Date.now();
+    this.lastActivityAt = 0;
     this.lastContextUsedTokens = 0;
     this.lastCachedProvider = undefined;
     this.lastCachedModel = undefined;
@@ -1309,6 +1353,7 @@ export class AiAgentLoop {
     this.error = target.error;
     this.status = "idle";
     this.requestStartedAt = Date.now();
+    this.lastActivityAt = 0;
     this.lastContextUsedTokens = 0;
     this.lastCachedProvider = undefined;
     this.lastCachedModel = undefined;
@@ -1334,6 +1379,11 @@ export class AiAgentLoop {
         this.liveTabPreview = remaining[0].liveTabPreview;
         this.error = remaining[0].error;
         this.status = "idle";
+        this.requestStartedAt = Date.now();
+        this.lastActivityAt = 0;
+        this.lastContextUsedTokens = 0;
+        this.lastCachedProvider = undefined;
+        this.lastCachedModel = undefined;
         this.publish();
         return;
       }
@@ -1344,18 +1394,20 @@ export class AiAgentLoop {
   }
 
   clearSession(): void {
-    this.stop();
-    disposePersistentCliSession(threadPromptCacheKey(this.sessionId));
+    const prevSessionId = this.sessionId;
+    this.stop({ skipQueueStop: true });
+    disposePersistentCliSession(threadPromptCacheKey(prevSessionId));
     if (this.threadQueue) {
-      void this.threadQueue.clearChat().catch(() => {});
+      void this.threadQueue.clearChat("web", undefined, prevSessionId).catch(() => {});
     }
-    forgetSentMemory(this.sessionId, this.sentMemory);
-    this.chatSessions.delete(this.sessionId);
+    forgetSentMemory(prevSessionId, this.sentMemory);
+    this.chatSessions.delete(prevSessionId);
     this.sessionId = `chat-${crypto.randomUUID().slice(0, 8)}`;
     this.messages = [];
     this.liveTabPreview = undefined;
     this.error = undefined;
     this.requestStartedAt = Date.now();
+    this.lastActivityAt = 0;
     this.lastContextUsedTokens = 0;
     this.lastCachedProvider = undefined;
     this.lastCachedModel = undefined;
@@ -1371,9 +1423,6 @@ export class AiAgentLoop {
     if (!clean) return;
     this.pendingSteer = clean;
     this.coordinatorGuard.incrementRevision();
-    if (this.threadQueue && this.activeTurnId) {
-      void this.threadQueue.submitInput({ text: clean, immediate: true }).catch(() => {});
-    }
     this.messages.push({
       id: crypto.randomUUID(),
       role: "user",
@@ -1419,7 +1468,7 @@ export class AiAgentLoop {
     return true;
   }
 
-  stop(): void {
+  stop(opts: { skipQueueStop?: boolean } = {}): void {
     if (this.activeTurnId) {
       cancelTurnOperations([this.activeTurnId]);
     }
@@ -1440,12 +1489,12 @@ export class AiAgentLoop {
       this.activeAbort.abort(new DOMException("Stopped by user", "AbortError"));
       this.activeAbort = null;
     }
-    if (this.threadQueue) {
-      void this.threadQueue.stopAll().catch(() => {});
+    if (this.threadQueue && !opts.skipQueueStop) {
+      void this.threadQueue.stopAll(this.sessionId, this.sessionId).catch(() => {});
     }
     this.status = "idle";
     for (const tab of this.tabPool.listTabs()) {
-      if (tab.pageControl.kind === "agent") {
+      if (tab.pageControl.kind === "agent" && tab.pageControl.agentId === this.sessionId) {
         tab.releaseAgentDrive();
       }
     }
@@ -1494,7 +1543,7 @@ export class AiAgentLoop {
         return;
       }
       if (this.threadQueue) {
-        const res = await this.threadQueue.submitInput({ text: trimmed });
+        const res = await this.threadQueue.submitInput({ text: trimmed, threadId: this.sessionId });
         if (res.kind === "slash") {
           const summary =
             res.command === "/tasks"
@@ -1595,7 +1644,9 @@ export class AiAgentLoop {
     });
     this.publish();
 
+    const runSessionId = this.sessionId;
     const controller = new AbortController();
+    let turnFailed = false;
     this.activeAbort = controller;
     this.activeTurnId = turnId;
 
@@ -1634,6 +1685,7 @@ export class AiAgentLoop {
           timestamp: Date.now(),
         });
       } else {
+        turnFailed = true;
         const rawErr = err instanceof Error ? err.message : String(err);
         this.error = formatUiSafeAiError(rawErr);
         this.status = "error";
@@ -1659,28 +1711,31 @@ export class AiAgentLoop {
         try {
           const finalTurnStatus = controller.signal.aborted
             ? "cancelled"
-            : this.status === "error"
+            : turnFailed
               ? "failed"
               : "succeeded";
           this.database.primary.run(
             `UPDATE turns
              SET status = ?, finished_at = COALESCE(finished_at, ?)
-             WHERE id = ? AND owner_id = 'owner-local' AND status = 'running'`,
+             WHERE id = ? AND thread_id = ? AND owner_id = 'owner-local' AND status = 'running'`,
             finalTurnStatus,
             new Date().toISOString(),
             turnId,
+            runSessionId,
           );
         } catch {
           // Non-fatal turn status cleanup.
         }
       }
-      if (this.status !== "error") {
-        this.status = "idle";
-      }
-      this.tabPool.setCompanionActivity?.("idle");
-      for (const tab of this.tabPool.listTabs()) {
-        if (tab.pageControl && tab.pageControl.kind !== "available") {
-          tab.releaseAgentDrive?.();
+      if (this.sessionId === runSessionId && (this.activeTurnId === null || this.activeTurnId === turnId)) {
+        if (this.status !== "error") {
+          this.status = "idle";
+        }
+        this.tabPool.setCompanionActivity?.("idle");
+        for (const tab of this.tabPool.listTabs()) {
+          if (tab.pageControl?.kind === "agent" && tab.pageControl.agentId === runSessionId) {
+            tab.releaseAgentDrive?.();
+          }
         }
       }
       this.publish();
@@ -2348,21 +2403,32 @@ export class AiAgentLoop {
           ...(out.isError ? { error: out.output } : {}),
         });
 
-        const spilled = await this.contextOutput
-          .spillIfOversized({
-            toolName: tc.name,
-            text: out.output,
-            maxBytes: parallelBudget.toolOutput.maxBytes,
-            maxTokens: parallelBudget.toolOutput.maxTokens,
-            previewCharacters: previewBudget,
-            isError: out.isError,
-            signal,
-          })
-          .catch(() => ({ text: out.output, spilled: false }));
+        const safeToolOut = redactSecretText(out.output, this.collectLiveSecrets?.() ?? []);
+        const spilled = this.isActiveIncognito()
+          ? (() => {
+              const limitChars = Math.min(parallelBudget.toolOutput.maxBytes, 16_000);
+              return safeToolOut.length > limitChars
+                ? {
+                    text: `${safeToolOut.slice(0, limitChars)}\n[truncated in memory; Incognito skips disk spillover]`,
+                    spilled: false,
+                  }
+                : { text: safeToolOut, spilled: false };
+            })()
+          : await this.contextOutput
+              .spillIfOversized({
+                toolName: tc.name,
+                text: safeToolOut,
+                maxBytes: parallelBudget.toolOutput.maxBytes,
+                maxTokens: parallelBudget.toolOutput.maxTokens,
+                previewCharacters: previewBudget,
+                isError: out.isError,
+                signal,
+              })
+              .catch(() => ({ text: safeToolOut, spilled: false }));
 
         this.status = "running";
         toolLogs[i].status = out.isError ? "error" : "complete";
-        toolLogs[i].output = out.output.slice(0, 600);
+        toolLogs[i].output = safeToolOut.slice(0, 600);
         toolLogs[i].finishedAt = Date.now();
         if (!out.isError) {
           this.recordCreatedFileFromToolOutput(assistantMsg, tc.name, out.output);
@@ -3132,7 +3198,7 @@ export class AiAgentLoop {
             (result.usage.cacheWriteTokens ?? 0) +
             result.usage.outputTokens;
       }
-      if (this.traces?.active()) {
+      if (this.traces?.active() && !this.isActiveIncognito()) {
         this.traces.record({
           id: crypto.randomUUID(),
           name: "agent_turn",
@@ -3160,7 +3226,7 @@ export class AiAgentLoop {
       }
       return result;
     } catch (err) {
-      if (this.traces?.active()) {
+      if (this.traces?.active() && !this.isActiveIncognito()) {
         this.traces.record({
           id: crypto.randomUUID(),
           name: "agent_turn",
@@ -3385,7 +3451,6 @@ export class AiAgentLoop {
         "fetch_content",
         "external_mcp_servers",
         "external_mcp_tools",
-        "external_mcp_call",
         "list_workflow_scripts",
       ]);
       const getWorkerTools = () =>
@@ -3503,6 +3568,11 @@ export class AiAgentLoop {
                   });
                   for (const g of loadedRes.loaded) workerLoadedGroups.add(g);
                   out = { output: loadedRes.output };
+                } else if (task.readOnly && !readOnlyAllowedSet.has(tc.name)) {
+                  out = {
+                    output: `Tool "${tc.name}" is not permitted in a read-only subagent.`,
+                    isError: true,
+                  };
                 } else {
                   if (!task.readOnly) {
                     const lazyGroup = getToolGroupForName(tc.name);
@@ -3660,7 +3730,7 @@ export class AiAgentLoop {
           if (assignedTab && !assignedTab.isInternalPage()) {
             const snapped = assignedTab.getSnapshot();
             if (snapped.effectiveMode !== "takeover") {
-              if (delegatedTabWasHeldByParent) {
+              if (delegatedTabWasHeldByParent && !req.signal?.aborted) {
                 assignedTab.releaseAgentDrive?.();
                 assignedTab.driveForAgent?.(req.sessionId, req.sessionId);
               } else if (assignedTab.pageControl.kind === "agent" && assignedTab.pageControl.agentId === workerSessionId) {

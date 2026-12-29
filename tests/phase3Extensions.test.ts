@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -160,8 +161,37 @@ describe("Feature A: Toolbar-Pinned Chrome Extensions & Native Popups", () => {
       },
     ]);
 
-    // CRX3 wrap
-    const headerPayload = Buffer.from("dummy-protobuf");
+    // CRX3 wrap with valid RSA signature
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pubDer = publicKey.export({ format: "der", type: "spki" });
+    const encodeVarint = (n: number): Buffer => {
+      const out: number[] = [];
+      let v = n;
+      while (v >= 0x80) {
+        out.push((v & 0x7f) | 0x80);
+        v = Math.floor(v / 128);
+      }
+      out.push(v);
+      return Buffer.from(out);
+    };
+    const pbBytes = (fieldNum: number, data: Buffer): Buffer =>
+      Buffer.concat([encodeVarint(fieldNum * 8 + 2), encodeVarint(data.length), data]);
+    const signedHeaderData = Buffer.from([
+      0x0a,
+      0x10,
+      ...crypto.createHash("sha256").update(pubDer).digest().subarray(0, 16),
+    ]);
+    const sizeBuf = Buffer.alloc(4);
+    sizeBuf.writeUInt32LE(signedHeaderData.length, 0);
+    const crx3Sig = crypto.sign(
+      "sha256",
+      Buffer.concat([Buffer.from("CRX3 SignedData\0", "ascii"), sizeBuf, signedHeaderData, zip]),
+      privateKey,
+    );
+    const headerPayload = Buffer.concat([
+      pbBytes(2, Buffer.concat([pbBytes(1, pubDer), pbBytes(2, crx3Sig)])),
+      pbBytes(10000, signedHeaderData),
+    ]);
     const crx3Header = Buffer.alloc(12 + headerPayload.length);
     crx3Header.write("Cr24", 0, "ascii");
     crx3Header.writeUInt32LE(3, 4);
@@ -170,13 +200,21 @@ describe("Feature A: Toolbar-Pinned Chrome Extensions & Native Popups", () => {
     const crx3Buf = Buffer.concat([crx3Header, zip]);
     expect(parseCrxBufferToZip(crx3Buf).equals(zip)).toBe(true);
 
-    // CRX2 wrap
-    const crx2Header = Buffer.alloc(16 + 4 + 6);
+    // Reject unsigned dummy CRX3 header
+    const dummyCrx3 = Buffer.alloc(12 + 5);
+    dummyCrx3.write("Cr24", 0, "ascii");
+    dummyCrx3.writeUInt32LE(3, 4);
+    dummyCrx3.writeUInt32LE(5, 8);
+    expect(() => parseCrxBufferToZip(Buffer.concat([dummyCrx3, zip]))).toThrow();
+
+    // CRX2 wrap with valid RSA-SHA1 signature
+    const crx2Sig = crypto.sign("sha1", zip, privateKey);
+    const crx2Header = Buffer.alloc(16);
     crx2Header.write("Cr24", 0, "ascii");
     crx2Header.writeUInt32LE(2, 4);
-    crx2Header.writeUInt32LE(4, 8);
-    crx2Header.writeUInt32LE(6, 12);
-    const crx2Buf = Buffer.concat([crx2Header, zip]);
+    crx2Header.writeUInt32LE(pubDer.length, 8);
+    crx2Header.writeUInt32LE(crx2Sig.length, 12);
+    const crx2Buf = Buffer.concat([crx2Header, pubDer, crx2Sig, zip]);
     expect(parseCrxBufferToZip(crx2Buf).equals(zip)).toBe(true);
 
     const outDir = path.join(makeTempDir(), "unpacked");

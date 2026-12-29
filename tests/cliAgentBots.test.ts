@@ -162,7 +162,7 @@ describe("CLI Agent Bot Options (Antigravity, Claude, Codex, Gemini, OpenCode, C
         streamEvents: true,
         prompt: "Review",
       }),
-    ).toEqual(["run", "--auto", "--format", "json", "--model", "anthropic/claude-sonnet-4-5"]);
+    ).toEqual(["run", "--format", "json", "--model", "anthropic/claude-sonnet-4-5"]);
 
     expect(() =>
       host.resolveExecutable({

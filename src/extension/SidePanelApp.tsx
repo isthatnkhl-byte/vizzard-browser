@@ -147,12 +147,11 @@ export const SidePanelApp: React.FC = () => {
     try {
       await api.invoke("settings:update", {
         ai: {
-          ...settings.ai,
           provider: providerDraft,
           model: modelDraft.trim() || settings.ai.model,
-          baseUrl: baseUrlDraft.trim() || undefined,
+          ...(providerDraft === "compatible" ? { baseUrl: baseUrlDraft.trim() || undefined } : {}),
           ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
-        },
+        } as unknown as BrowserSettings["ai"],
       });
       setApiKeyDraft("");
       setSaveNote("Saved.");
@@ -301,7 +300,7 @@ export const SidePanelApp: React.FC = () => {
           )}
           {health?.mcpStatus?.enabled && (
             <div style={{ fontSize: "10px", opacity: 0.78, wordBreak: "break-all" }}>
-              MCP: {health.mcpStatus.endpoint} | Token: {health.mcpStatus.token}
+              MCP: {health.mcpStatus.endpoint} | Token: configured
             </div>
           )}
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>

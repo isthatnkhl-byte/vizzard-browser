@@ -6,7 +6,6 @@ import {
   clipboard,
   dialog,
   Menu,
-  net,
   screen,
   shell,
   WebContentsView,
@@ -58,9 +57,9 @@ import {
   isGoogleAuthSignInUrl,
   isYouTubePlaybackUrl,
 } from "./sessionManager";
-import { installWebMcpOnWebContents } from "./webMcp";
+import { installWebMcpOnWebContents, registerWebMcpOnNewDocument } from "./webMcp";
 import { TabListenerService, type TabListener } from "../core/tabListenerService";
-import { WITHOUT_PASSKEYS_SCRIPT } from "../network/ssrfGuard";
+import { assertPublicAgentUrl, WITHOUT_PASSKEYS_SCRIPT } from "../network/ssrfGuard";
 import { extractSiteExceptionKey, type AdblockEngine } from "./adblockEngine";
 import { sampleTopStripThemeColor } from "./tabThemeSampler";
 import { AgentDomService } from "./agentDom";
@@ -87,8 +86,8 @@ import {
   buildPopupBrowserWindowOptions,
   classifyWindowOpenRequest,
 } from "./popupHelper";
-import { buildStudioUrl, isStudioSupportedDocument } from "./documentStudio";
-import { buildReaderUrl, isReaderSupportedDocument } from "../documents/filePreview";
+import { isStudioSupportedDocument } from "./documentStudio";
+import { isReaderSupportedDocument } from "../documents/filePreview";
 import {
   applyTabWebRtcPolicy,
   enforceWebRtcPrivacyPolicy,
@@ -247,28 +246,95 @@ export function pickPreferredFaviconUrl(urls: string[]): string | undefined {
   return (
     valid.find((u) => /\.png(\?|$|#)/i.test(u)) ||
     valid.find((u) => /\.ico(\?|$|#)/i.test(u)) ||
-    valid.find((u) => /\.svg(\?|$|#)/i.test(u)) ||
-    valid[0]
+    valid.find((u) => /\.webp(\?|$|#)/i.test(u)) ||
+    valid.find((u) => /\.jpe?g(\?|$|#)/i.test(u)) ||
+    valid.find((u) => !/\.svg(\?|$|#)/i.test(u))
   );
 }
 
-async function resolveFaviconToDataUrl(rawUrl: string): Promise<string | undefined> {
-  if (!rawUrl || rawUrl.startsWith("data:")) return rawUrl || undefined;
-  const cached = faviconDataCache.get(rawUrl);
-  if (cached) return cached;
-  try {
-    const res = await net.fetch(rawUrl, { signal: AbortSignal.timeout(5000) });
-    if (!res.ok) return undefined;
-    const contentType = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-    if (!contentType.startsWith("image/")) return undefined;
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength === 0 || buf.byteLength > 512 * 1024) return undefined;
-    const dataUrl = `data:${contentType};base64,${buf.toString("base64")}`;
-    if (faviconDataCache.size >= 512) {
-      faviconDataCache.clear();
+async function readFaviconStreamBounded(res: Response, maxBytes: number): Promise<Buffer | null> {
+  const declared = Number(res.headers.get("content-length") || "0");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const arr = await res.arrayBuffer();
+    return arr.byteLength > 0 && arr.byteLength <= maxBytes ? Buffer.from(arr) : null;
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
     }
-    faviconDataCache.set(rawUrl, dataUrl);
-    return dataUrl;
+    chunks.push(Buffer.from(value));
+  }
+  return total > 0 ? Buffer.concat(chunks, total) : null;
+}
+
+async function resolveFaviconToDataUrl(
+  rawUrl: string,
+  opts?: { sessionFetch?: typeof fetch; vpnActive?: boolean; isIncognito?: boolean; workspaceId?: string },
+): Promise<string | undefined> {
+  if (!rawUrl) return undefined;
+  if (rawUrl.startsWith("data:")) {
+    return /^data:image\/(?:png|jpeg|jpg|webp|gif|x-icon|vnd\.microsoft\.icon);base64,/i.test(rawUrl)
+      ? rawUrl
+      : undefined;
+  }
+  const cacheKey = `${opts?.workspaceId ?? "default"}::${rawUrl}`;
+  if (!opts?.isIncognito) {
+    const cached = faviconDataCache.get(cacheKey);
+    if (cached) return cached;
+  }
+  // Never fall back to unproxied net.fetch (prevents bypassing workspace Tor/VPN/Kill Switch).
+  if (!opts?.sessionFetch) return undefined;
+  const fetcher = opts.sessionFetch;
+  let currentUrl = rawUrl;
+  try {
+    for (let hop = 0; hop <= 3; hop += 1) {
+      const check = await assertPublicAgentUrl(currentUrl, { vpnActive: opts?.vpnActive });
+      if (!check.ok) return undefined;
+      const res = await fetcher(check.url.href, {
+        redirect: "manual",
+        credentials: "omit",
+        signal: AbortSignal.timeout(5000),
+      } as RequestInit);
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        await res.body?.cancel().catch(() => {});
+        if (!loc || hop === 3) return undefined;
+        currentUrl = new URL(loc, check.url.href).href;
+        continue;
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return undefined;
+      }
+      const contentType = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+      if (!/^image\/(?:png|jpeg|jpg|webp|gif|x-icon|vnd\.microsoft\.icon)$/.test(contentType)) {
+        await res.body?.cancel().catch(() => {});
+        return undefined;
+      }
+      const buf = await readFaviconStreamBounded(res, 512 * 1024);
+      if (!buf) return undefined;
+      const dataUrl = `data:${contentType};base64,${buf.toString("base64")}`;
+      if (!opts?.isIncognito) {
+        if (faviconDataCache.size >= 512) {
+          faviconDataCache.clear();
+        }
+        faviconDataCache.set(cacheKey, dataUrl);
+      }
+      return dataUrl;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -360,6 +426,7 @@ export class TabRuntime {
   private lastAppliedRadius: number | null = null;
   private htmlFullscreen = false;
   private cachedPreviewDataUrl: string | undefined;
+  private previewGeneration = 0;
   private cachedPreviewAt = 0;
   private previewCaptureInFlight: Promise<string | undefined> | null = null;
 
@@ -855,13 +922,30 @@ export class TabRuntime {
     }
   }
 
+  clearCachedPreview(): void {
+    this.previewGeneration += 1;
+    this.cachedPreviewDataUrl = undefined;
+    this.cachedPreviewAt = 0;
+  }
+
   getCachedPreview(): string | undefined {
+    if (isIncognitoWorkspace(this.workspaceId) || this.agentDOM.isPrivateDocumentLocked()) {
+      return undefined;
+    }
     return this.cachedPreviewDataUrl;
   }
 
   async capturePreview(opts?: { force?: boolean; maxAgeMs?: number }): Promise<string | undefined> {
-    if (this.released || this.isHibernated || this.isInternalPage() || this.errorInfo !== null) {
-      return this.cachedPreviewDataUrl;
+    if (
+      this.released ||
+      this.isHibernated ||
+      this.isInternalPage() ||
+      this.errorInfo !== null ||
+      isIncognitoWorkspace(this.workspaceId) ||
+      this.agentDOM.isPrivateDocumentLocked()
+    ) {
+      this.clearCachedPreview();
+      return undefined;
     }
     const maxAgeMs = opts?.maxAgeMs ?? 1500;
     if (!opts?.force && this.cachedPreviewDataUrl && Date.now() - this.cachedPreviewAt < maxAgeMs) {
@@ -873,9 +957,18 @@ export class TabRuntime {
     const wc = this.getAliveWebContents();
     if (!wc) return this.cachedPreviewDataUrl;
 
+    const gen = this.previewGeneration;
     this.previewCaptureInFlight = (async () => {
       try {
         const img = await wc.capturePage();
+        if (
+          this.previewGeneration !== gen ||
+          this.released ||
+          isIncognitoWorkspace(this.workspaceId) ||
+          this.agentDOM.isPrivateDocumentLocked()
+        ) {
+          return undefined;
+        }
         if (!img || (typeof img.isEmpty === "function" && img.isEmpty())) {
           return this.cachedPreviewDataUrl;
         }
@@ -993,20 +1086,11 @@ export class TabRuntime {
     const wc = this.getAliveWebContents();
     if (!wc) return;
     let targetUrl = fromHistory ? url : this.resolveNavigationTargetWithHttpsOnly(url);
-    if (
-      !targetUrl.startsWith("vizzard://") &&
-      !targetUrl.includes("#raw") &&
-      isStudioSupportedDocument(targetUrl, { remoteOnlyRich: true })
-    ) {
-      targetUrl = buildStudioUrl(targetUrl);
-    } else if (
-      !targetUrl.startsWith("vizzard://") &&
-      !targetUrl.includes("#raw") &&
-      isReaderSupportedDocument(targetUrl, { remoteOnlyRich: true })
-    ) {
-      targetUrl = buildReaderUrl(targetUrl);
+    if (/^(?:javascript|vbscript|data):/i.test(targetUrl.trim())) {
+      targetUrl = "about:blank";
     }
     this.url = targetUrl;
+    this.clearCachedPreview();
     this.pwaCandidate = undefined;
     this.onionLocationUrl = undefined;
     this.errorInfo = null;
@@ -1798,6 +1882,7 @@ export class TabRuntime {
     });
     wc.on("did-start-navigation", (_ev, navUrl, isInPlace, isMainFrame) => {
       if (!isMainFrame || isInPlace) return;
+      this.clearCachedPreview();
       if (!navUrl || navUrl === "about:blank" || navUrl.startsWith("vizzard://") || navUrl.startsWith("browzzer://")) {
         this.clearTopTheme(true);
       }
@@ -1832,6 +1917,13 @@ export class TabRuntime {
       this.adblock.setWebContentsAgentControlled(wc, mode === "agent");
       if (mode === "agent" && !this.isInternalPage()) {
         void wc.executeJavaScript(WITHOUT_PASSKEYS_SCRIPT, true).catch(() => {});
+        const cdp = (this.agentDOM as unknown as { cdp?: { ensureAttached?: () => Promise<void>; send?: (m: string, p?: Record<string, unknown>) => Promise<unknown> } }).cdp;
+        if (cdp?.ensureAttached && cdp?.send) {
+          void cdp
+            .ensureAttached()
+            .then(() => registerWebMcpOnNewDocument(wc, (method, params) => cdp.send!(method, params)))
+            .catch(() => {});
+        }
       }
     }
     this.tabListenerService.notifyModeChange(mode);
@@ -1907,13 +1999,11 @@ export class TabRuntime {
         return;
       }
       if (!navUrl.includes("#raw") && isStudioSupportedDocument(navUrl, { remoteOnlyRich: true })) {
-        event.preventDefault();
-        this.navigate(buildStudioUrl(navUrl), navUrl);
+        // P1-01: Do not auto-route untrusted web navigations/redirects into privileged Studio PDF parser.
         return;
       }
       if (!navUrl.includes("#raw") && isReaderSupportedDocument(navUrl, { remoteOnlyRich: true })) {
-        event.preventDefault();
-        this.navigate(buildReaderUrl(navUrl), navUrl);
+        // P1-01: Do not auto-route untrusted web navigations/redirects into privileged File Reader parser.
         return;
       }
       if (
@@ -2023,6 +2113,7 @@ export class TabRuntime {
 
     wc.on("did-start-navigation", (_ev, navUrl, isInPlace, isMainFrame) => {
       if (!isMainFrame || isInPlace || this.isInternalPage()) return;
+      this.clearCachedPreview();
       this.syncNavigationUserAgent(navUrl);
       this.onionLocationUrl = undefined;
       this.lastHttpStatus = null;
@@ -2052,11 +2143,26 @@ export class TabRuntime {
     const updateFaviconFromSource = (rawFaviconUrl: string) => {
       if (!rawFaviconUrl || rawFaviconUrl === this.faviconSourceUrl || this.released) return;
       this.faviconSourceUrl = rawFaviconUrl;
-      void resolveFaviconToDataUrl(rawFaviconUrl).then((dataUrl) => {
+      const isIncog = isIncognitoWorkspace(this.workspaceId);
+      const sesFetch =
+        !wc.isDestroyed() && wc.session && typeof wc.session.fetch === "function"
+          ? (wc.session.fetch.bind(wc.session) as unknown as typeof fetch)
+          : undefined;
+      const wsNetCfg = this.getSettings().networkConfig;
+      const wsVpnActive =
+        isIncog ||
+        Boolean(wsNetCfg?.vpnMode && wsNetCfg.vpnMode !== "off") ||
+        wsNetCfg?.proxyMode === "manual";
+      void resolveFaviconToDataUrl(rawFaviconUrl, {
+        sessionFetch: sesFetch,
+        vpnActive: wsVpnActive,
+        isIncognito: isIncog,
+        workspaceId: this.workspaceId,
+      }).then((dataUrl) => {
         if (this.released || this.faviconSourceUrl !== rawFaviconUrl) return;
-        const nextIcon = dataUrl || rawFaviconUrl;
-        if (nextIcon !== this.faviconUrl) {
-          this.faviconUrl = nextIcon;
+        // Never fall back to raw remote favicon URLs (prevents UI/overlay ambient fetches bypassing workspace Tor/VPN).
+        if (dataUrl && dataUrl !== this.faviconUrl) {
+          this.faviconUrl = dataUrl;
           this.onSnapshotChanged();
         }
       });
@@ -2136,7 +2242,13 @@ export class TabRuntime {
         this.onSnapshotChanged();
       }
       syncAudibleState();
-      if (this.lastAppliedVisible === true && !this.isInternalPage() && !this.errorInfo) {
+      if (
+        this.lastAppliedVisible === true &&
+        !this.isInternalPage() &&
+        !this.errorInfo &&
+        !isIncognitoWorkspace(this.workspaceId) &&
+        !this.agentDOM.isPrivateDocumentLocked()
+      ) {
         setTimeout(() => {
           if (!this.released && this.lastAppliedVisible === true) {
             void this.capturePreview({ force: true });

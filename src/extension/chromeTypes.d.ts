@@ -90,5 +90,11 @@ declare global {
       create(name: string, alarmInfo: { periodInMinutes?: number }): void;
       onAlarm: ChromeBridgeEvent<(alarm: { name: string }) => void>;
     };
+    storage?: {
+      local?: {
+        get(keys: string[] | string): Promise<Record<string, unknown>>;
+        set(items: Record<string, unknown>): Promise<void>;
+      };
+    };
   };
 }

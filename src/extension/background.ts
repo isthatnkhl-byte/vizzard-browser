@@ -1,5 +1,14 @@
 const DAEMON_WS_URL = "ws://127.0.0.1:43125/ws/bridge";
 
+async function readDaemonToken(): Promise<string> {
+  try {
+    const stored = await chrome.storage?.local?.get(["vizzardDaemonToken"]);
+    return typeof stored?.vizzardDaemonToken === "string" ? stored.vizzardDaemonToken.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -14,11 +23,48 @@ function sendJson(msg: Record<string, unknown>): void {
   }
 }
 
+const ALLOWED_EXT_CDP_DOMAINS = new Set([
+  "Accessibility",
+  "DOM",
+  "Emulation",
+  "Input",
+  "Network",
+  "Page",
+  "Runtime",
+]);
+
+const BLOCKED_EXT_CDP_METHODS = new Set([
+  "Network.getAllCookies",
+  "Network.getCookies",
+  "Network.getResponseBody",
+  "Network.getRequestPostData",
+  "Network.setCookie",
+  "Network.setCookies",
+  "Network.deleteCookies",
+  "Network.clearBrowserCookies",
+  "Page.setDocumentContent",
+  "Page.createIsolatedWorld",
+]);
+
+function isAllowedTabUrl(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (trimmed === "about:blank") return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 async function pushTabsSnapshot(): Promise<void> {
   if (!chrome.tabs) return;
   try {
-    const allTabs = await chrome.tabs.query({});
-    const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const allTabs = (await chrome.tabs.query({})).filter((t) => !t.incognito);
+    const activeTabs = (await chrome.tabs.query({ active: true, lastFocusedWindow: true })).filter(
+      (t) => !t.incognito,
+    );
     const activeTabId = activeTabs[0]?.id ?? allTabs.find((t) => t.active)?.id ?? null;
     const payload = allTabs.map((t) => ({
       id: t.id,
@@ -49,8 +95,24 @@ function scheduleSync(): void {
   }, 80);
 }
 
+async function assertNotIncognitoTab(tabId: number): Promise<void> {
+  if (!chrome.tabs?.get) {
+    throw new Error("chrome.tabs API unavailable; refusing extension bridge operation.");
+  }
+  if (!Number.isInteger(tabId) || tabId < 0) {
+    throw new Error("Invalid chromeTabId; refusing extension bridge operation.");
+  }
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab || tab.incognito) {
+    throw new Error("Incognito tabs are excluded from the Vizzard extension bridge.");
+  }
+}
+
 async function handleRpc(type: string, payload: Record<string, unknown>): Promise<unknown> {
   const tabId = Number(payload.chromeTabId);
+  if (type !== "tab:create") {
+    await assertNotIncognitoTab(tabId);
+  }
 
   switch (type) {
     case "cdp:attach": {
@@ -76,11 +138,21 @@ async function handleRpc(type: string, payload: Record<string, unknown>): Promis
     case "cdp:send": {
       if (!chrome.debugger) throw new Error("chrome.debugger API unavailable.");
       const method = String(payload.method || "");
+      const domain = method.split(".")[0] || "";
+      if (!ALLOWED_EXT_CDP_DOMAINS.has(domain) || BLOCKED_EXT_CDP_METHODS.has(method)) {
+        throw new Error(`CDP method "${method}" is not permitted over the extension bridge.`);
+      }
       const params =
         payload.params && typeof payload.params === "object"
           ? (payload.params as Record<string, unknown>)
           : {};
-      const sessionId = typeof payload.sessionId === "string" ? payload.sessionId : undefined;
+      if (method === "Page.navigate" && !isAllowedTabUrl(params.url)) {
+        throw new Error("Only HTTP(S) or about:blank URLs are permitted for Page.navigate.");
+      }
+      const sessionId = typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
+      if (sessionId) {
+        throw new Error("Child CDP sessionId targets are not permitted over the extension bridge.");
+      }
       if (!attachedTabs.has(tabId)) {
         try {
           await chrome.debugger.attach({ tabId }, "1.3");
@@ -90,13 +162,16 @@ async function handleRpc(type: string, payload: Record<string, unknown>): Promis
         }
         attachedTabs.add(tabId);
       }
-      const target = sessionId ? { tabId, sessionId } : { tabId };
-      return await chrome.debugger.sendCommand(target, method, params);
+      return await chrome.debugger.sendCommand({ tabId }, method, params);
     }
     case "tab:create": {
       if (!chrome.tabs) throw new Error("chrome.tabs API unavailable.");
+      const targetUrl = typeof payload.url === "string" ? payload.url : "about:blank";
+      if (!isAllowedTabUrl(targetUrl)) {
+        throw new Error("Only HTTP(S) or about:blank URLs are permitted over the extension bridge.");
+      }
       const created = await chrome.tabs.create({
-        url: typeof payload.url === "string" ? payload.url : "about:blank",
+        url: targetUrl,
         active: payload.active !== false,
       });
       scheduleSync();
@@ -128,7 +203,11 @@ async function handleRpc(type: string, payload: Record<string, unknown>): Promis
     }
     case "tab:navigate": {
       if (!chrome.tabs) return { ok: false };
-      await chrome.tabs.update(tabId, { url: String(payload.url || "about:blank") });
+      const targetUrl = String(payload.url || "about:blank");
+      if (!isAllowedTabUrl(targetUrl)) {
+        throw new Error("Only HTTP(S) or about:blank URLs are permitted over the extension bridge.");
+      }
+      await chrome.tabs.update(tabId, { url: targetUrl });
       scheduleSync();
       return { ok: true };
     }
@@ -156,64 +235,70 @@ function connectBridge(): void {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
-  try {
-    const socket = new WebSocket(DAEMON_WS_URL);
-    ws = socket;
+  void readDaemonToken().then((token) => {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    if (!token) return;
+    try {
+      const socket = new WebSocket(`${DAEMON_WS_URL}?token=${encodeURIComponent(token)}`);
+      ws = socket;
 
-    socket.onopen = () => {
-      void pushTabsSnapshot();
-    };
-
-    socket.onmessage = (ev) => {
-      let msg: {
-        kind?: string;
-        reqId?: string;
-        type?: string;
-        payload?: Record<string, unknown>;
+      socket.onopen = () => {
+        void pushTabsSnapshot();
       };
-      try {
-        msg = JSON.parse(String(ev.data)) as typeof msg;
-      } catch {
-        return;
-      }
-      if (msg.kind === "rpc:req" && msg.reqId && msg.type) {
-        const reqId = msg.reqId;
-        void handleRpc(msg.type, msg.payload ?? {})
-          .then((result) => {
-            sendJson({ kind: "rpc:res", reqId, ok: true, result });
-          })
-          .catch((err) => {
-            sendJson({
-              kind: "rpc:res",
-              reqId,
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
-      }
-    };
 
-    socket.onclose = () => {
-      if (ws === socket) ws = null;
+      socket.onmessage = (ev) => {
+        let msg: {
+          kind?: string;
+          reqId?: string;
+          type?: string;
+          payload?: Record<string, unknown>;
+        };
+        try {
+          msg = JSON.parse(String(ev.data)) as typeof msg;
+        } catch {
+          return;
+        }
+        if (msg.kind === "rpc:req" && msg.reqId && msg.type) {
+          const reqId = msg.reqId;
+          void handleRpc(msg.type, msg.payload ?? {})
+            .then((result) => {
+              sendJson({ kind: "rpc:res", reqId, ok: true, result });
+            })
+            .catch((err) => {
+              sendJson({
+                kind: "rpc:res",
+                reqId,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            });
+        }
+      };
+
+      socket.onclose = () => {
+        if (ws === socket) ws = null;
+        if (!reconnectTimer) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connectBridge();
+          }, 1500);
+        }
+      };
+
+      socket.onerror = () => {
+        // Reconnect handled by onclose
+      };
+    } catch {
       if (!reconnectTimer) {
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
           connectBridge();
-        }, 1500);
+        }, 2000);
       }
-    };
-
-    socket.onerror = () => {
-      // Reconnect handled by onclose
-    };
-  } catch {
-    if (!reconnectTimer) {
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        connectBridge();
-      }, 2000);
     }
-  }
+  });
 }
 
 async function openSidePanelForTarget(target: { windowId?: number; tabId?: number }): Promise<void> {
@@ -269,7 +354,7 @@ chrome.tabs?.onMoved.addListener(() => scheduleSync());
 chrome.windows?.onFocusChanged.addListener(() => scheduleSync());
 
 chrome.debugger?.onEvent.addListener((source, method, params) => {
-  if (typeof source.tabId !== "number") return;
+  if (typeof source.tabId !== "number" || !attachedTabs.has(source.tabId)) return;
   sendJson({
     kind: "cdp:event",
     chromeTabId: source.tabId,

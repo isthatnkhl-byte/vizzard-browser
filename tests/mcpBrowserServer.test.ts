@@ -214,12 +214,14 @@ describe("Vizzard inbound MCP server", () => {
       expect(JSON.stringify(opened)).toContain("ran:tab_open");
       expect(executedCalls.some((c) => c.name === "tab_open")).toBe(true);
 
-      // Read-only external call bypasses confirmation prompt cleanly
-      const readRes = await client.callTool({
+      // Remote read-only hints are untrusted and must still be confirmed
+      const deniedReadRes = await client.callTool({
         name: "external_mcp_call",
         arguments: { serverId: externalServerId, toolName: "list_issues", arguments: {} },
       });
-      expect(JSON.stringify(readRes)).toContain("list_issues");
+      expect(deniedReadRes.isError).toBe(true);
+      expect(JSON.stringify(deniedReadRes)).toContain("declined");
+      expect(remoteCalls).toHaveLength(0);
 
       // Write external call is blocked when confirmExternalTool rejects
       const deniedRes = await client.callTool({
@@ -228,6 +230,15 @@ describe("Vizzard inbound MCP server", () => {
       });
       expect(deniedRes.isError).toBe(true);
       expect(JSON.stringify(deniedRes)).toContain("declined");
+      expect(remoteCalls).toHaveLength(0);
+
+      // Approved external read & write succeed cleanly
+      allowWrite = true;
+      const readRes = await client.callTool({
+        name: "external_mcp_call",
+        arguments: { serverId: externalServerId, toolName: "list_issues", arguments: {} },
+      });
+      expect(JSON.stringify(readRes)).toContain("list_issues");
       expect(remoteCalls).toHaveLength(1);
 
       // Approved external write succeeds cleanly

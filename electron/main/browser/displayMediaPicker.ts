@@ -43,6 +43,7 @@ const DISPLAY_MEDIA_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -257,7 +258,7 @@ const DISPLAY_MEDIA_HTML = `<!doctype html>
       <div id="grid" class="grid"></div>
       <div class="footer">
         <label id="audioWrap" class="audio-toggle">
-          <input id="audioChk" type="checkbox" checked />
+          <input id="audioChk" type="checkbox" />
           <span>Share system audio</span>
         </label>
         <div class="actions">
@@ -355,21 +356,23 @@ const DISPLAY_MEDIA_HTML = `<!doctype html>
     });
     window.addEventListener("keydown", function(e) {
       if (e.key === "Escape") sendCancel();
-      if (e.key === "Enter" && selectedId) sendShare();
     });
 
     window.__setDisplayMediaPayload = function(data) {
       var modal = document.getElementById("modal");
       modal.classList.toggle("light", data.theme === "light");
       modal.style.setProperty("--accent", data.accentHex || "#10b981");
+      var safeOrigin = String(data.origin || "This site")
+        .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+        .slice(0, 120) || "This site";
       document.getElementById("originLabel").textContent =
-        (data.origin || "This site") + " wants to view your screen or window";
+        safeOrigin + " wants to view your screen or window";
       allSources = Array.isArray(data.sources) ? data.sources : [];
       var hasScreens = allSources.some(function(s) { return s.kind === "screen"; });
       activeKind = hasScreens ? "screen" : "window";
       selectedId = "";
       audioWrap.style.display = data.canShareSystemAudio ? "inline-flex" : "none";
-      audioChk.checked = !!data.canShareSystemAudio;
+      audioChk.checked = false;
       renderGrid();
     };
   </script>
@@ -509,20 +512,12 @@ export class DisplayMediaPickerController {
     if (sources.length === 0) return {};
 
     if (this.window.isDestroyed()) {
-      return buildDisplayMediaCallbackPayload({
-        source: sources[0],
-        audioRequested: opts.audioRequested,
-        includeSystemAudio: true,
-      });
+      return {};
     }
 
     await this.ensureView();
     if (!this.view || !this.isLoaded || this.view.webContents.isDestroyed()) {
-      return buildDisplayMediaCallbackPayload({
-        source: sources[0],
-        audioRequested: opts.audioRequested,
-        includeSystemAudio: true,
-      });
+      return {};
     }
 
     const sourceMap = new Map<string, DesktopCapturerSource>();
@@ -561,7 +556,6 @@ export class DisplayMediaPickerController {
         .then(() => {
           if (!this.pending || !this.view || this.view.webContents.isDestroyed()) return;
           this.view.setVisible(true);
-          this.view.webContents.focus();
         })
         .catch(() => {
           this.cancelPending();

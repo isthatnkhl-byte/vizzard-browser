@@ -47,7 +47,7 @@ describe("Vizzard Chrome Extension Daemon & chrome.debugger AgentDOM Bridge", ()
     expect(daemon.mcpStatus.token).toBeTruthy();
 
     const cdpCalls: Array<{ type: string; method?: string; chromeTabId?: number }> = [];
-    const ws = new WebSocket(`ws://127.0.0.1:${daemon.daemonPort}/ws/bridge`);
+    const ws = new WebSocket(`ws://127.0.0.1:${daemon.daemonPort}/ws/bridge?token=${encodeURIComponent(daemon.authToken)}`);
 
     await new Promise<void>((resolve, reject) => {
       ws.on("open", () => resolve());
@@ -149,7 +149,9 @@ describe("Vizzard Chrome Extension Daemon & chrome.debugger AgentDOM Bridge", ()
 
     await new Promise((r) => setTimeout(r, 80));
 
-    const healthRes = await fetch(`${daemon.daemonUrl}/api/health`);
+    const healthRes = await fetch(`${daemon.daemonUrl}/api/health`, {
+      headers: { Authorization: `Bearer ${daemon.authToken}` },
+    });
     const health = (await healthRes.json()) as {
       ok: boolean;
       bridgeConnected: boolean;
@@ -175,7 +177,10 @@ describe("Vizzard Chrome Extension Daemon & chrome.debugger AgentDOM Bridge", ()
     // Test settings:update & key masking
     const updRes = await fetch(`${daemon.daemonUrl}/api/invoke`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${daemon.authToken}`,
+      },
       body: JSON.stringify({
         channel: "settings:update",
         payload: { ai: { provider: "openai", model: "gpt-4o-mini", apiKey: "sk-test-secret-123" } },

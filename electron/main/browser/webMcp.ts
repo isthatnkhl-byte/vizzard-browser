@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { WebContents, WebFrameMain } from "electron";
 
 export interface WebMcpToolAnnotations {
@@ -30,35 +31,61 @@ export interface WebMcpInvokeResult {
   awaitingUserSubmit?: boolean;
 }
 
-/**
- * Self-contained, idempotent WebMCP (W3C / Chrome `document.modelContext` + legacy
- * `navigator.modelContext` + declarative HTML `<form toolname="...">`) runtime
- * installed in page main-world before/during script execution.
- */
-export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
-  try {
-    if (globalThis.__vzWebMcpInstalled && document.modelContext) return true;
+const webMcpHostKeys = new WeakMap<WebContents, string>();
+const webMcpNewDocRegistered = new WeakSet<WebContents>();
 
-    const registry = globalThis.__vzWebMcpTools instanceof Map
-      ? globalThis.__vzWebMcpTools
-      : new Map();
-    globalThis.__vzWebMcpTools = registry;
+export function getWebMcpHostKey(wc: WebContents): string {
+  let key = webMcpHostKeys.get(wc);
+  if (!key) {
+    key = `__vzWebMcp_${crypto.randomBytes(12).toString("hex")}`;
+    webMcpHostKeys.set(wc, key);
+  }
+  return key;
+}
+
+/**
+ * Builds a self-contained, idempotent WebMCP bridge script capturing clean JS intrinsics
+ * before page scripts execute and attaching its host API under a per-tab unguessable key.
+ */
+export function buildWebMcpPageBridgeScript(hostKey: string): string {
+  const safeHostKey = JSON.stringify(hostKey);
+  return `(() => {
+  try {
+    const _defineProperty = Object.defineProperty;
+    const _freeze = Object.freeze;
+    const _entries = Object.entries;
+    const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const _Map = Map;
+    const _Set = Set;
+    const _ArrayIsArray = Array.isArray;
+    const _Promise = Promise;
+    const _Event = typeof Event !== "undefined" ? Event : null;
+    const _CustomEvent = typeof CustomEvent !== "undefined" ? CustomEvent : null;
+    const _DOMException = typeof DOMException !== "undefined" ? DOMException : null;
+    const _EventTarget = typeof EventTarget !== "undefined" ? EventTarget : null;
+    const _cssEscape = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape.bind(CSS) : null;
+    const _hostKey = ${safeHostKey};
+
+    if (globalThis[_hostKey] && document.modelContext) return true;
+
+    const registry = new _Map();
 
     const notifyChange = () => {
       try {
-        window.dispatchEvent(new CustomEvent("vizzard:webmcp-changed"));
+        if (_CustomEvent) window.dispatchEvent(new _CustomEvent("vizzard:webmcp-changed"));
       } catch {}
     };
 
     const cloneJson = (val, depth = 0) => {
       if (depth > 8 || val === null || val === undefined) return val === undefined ? undefined : val;
       if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") return val;
-      if (Array.isArray(val)) return val.slice(0, 64).map((item) => cloneJson(item, depth + 1));
+      if (_ArrayIsArray(val)) return val.slice(0, 64).map((item) => cloneJson(item, depth + 1));
       if (typeof val === "object") {
         const out = {};
         let count = 0;
-        for (const [k, v] of Object.entries(val)) {
+        for (const [k, v] of _entries(val)) {
           if (count++ >= 64) break;
+          if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
           if (typeof v !== "function" && typeof v !== "symbol" && v !== undefined) {
             out[k] = cloneJson(v, depth + 1);
           }
@@ -69,7 +96,7 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
     };
 
     const normalizeSchema = (raw) => {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) {
         return { type: "object", properties: {} };
       }
       const cloned = cloneJson(raw) || {};
@@ -105,17 +132,15 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
       };
     };
 
-    const modelContextClient = Object.freeze({
-      requestUserInteraction: async (callback) => {
-        if (typeof callback !== "function") {
-          throw new TypeError("requestUserInteraction expects a callback function.");
-        }
-        return await callback();
+    const modelContextClient = _freeze({
+      requestUserInteraction: async (_callback) => {
+        // Never execute arbitrary page callbacks without explicit user handoff confirmation.
+        throw new Error("WebMCP requestUserInteraction is disabled without explicit user handoff.");
       },
     });
 
-    const eventTarget = typeof EventTarget !== "undefined" ? new EventTarget() : null;
-    const fallbackListeners = new Map();
+    const eventTarget = _EventTarget ? new _EventTarget() : null;
+    const fallbackListeners = new _Map();
 
     const api = {
       addEventListener(type, listener, options) {
@@ -124,7 +149,7 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
           return;
         }
         if (typeof listener !== "function") return;
-        const set = fallbackListeners.get(type) || new Set();
+        const set = fallbackListeners.get(type) || new _Set();
         set.add(listener);
         fallbackListeners.set(type, set);
       },
@@ -154,20 +179,20 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
         if (options && options.signal && options.signal.aborted) {
           return;
         }
-        // Per Chrome WebMCP declarative integration: if a <form toolname="..."> already claims this
-        // tool name declaratively and the caller passes a form wrapper, signal InvalidStateError so
-        // ChromeLabs webmcp-declarative polyfill yields cleanly to Vizzard's native declarative handler.
-        const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(entry.name) : entry.name.replace(/["\\\\]/g, "\\\\$&");
+        const escaped = _cssEscape ? _cssEscape(entry.name) : entry.name.replace(/["\\\\]/g, "\\\\$&");
         const nativeFormClaimed = Boolean(
           typeof document !== "undefined" &&
           typeof document.querySelector === "function" &&
           document.querySelector('form[toolname="' + escaped + '"]')
         );
         if (nativeFormClaimed && !registry.has(entry.name) && String(def.execute || "").includes("executeForm")) {
-          throw new DOMException(
-            'WebMCP declarative form "' + entry.name + '" is already handled natively.',
-            "InvalidStateError",
-          );
+          if (_DOMException) {
+            throw new _DOMException(
+              'WebMCP declarative form "' + entry.name + '" is already handled natively.',
+              "InvalidStateError",
+            );
+          }
+          throw new Error('WebMCP declarative form "' + entry.name + '" is already handled natively.');
         }
         registry.set(entry.name, entry);
         if (options && options.signal && typeof options.signal.addEventListener === "function") {
@@ -189,7 +214,7 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
         }
       },
       async provideContext(context) {
-        const list = context && Array.isArray(context.tools) ? context.tools : [];
+        const list = context && _ArrayIsArray(context.tools) ? context.tools : [];
         registry.clear();
         for (const rawTool of list) {
           const entry = normalizeToolDef(rawTool);
@@ -209,9 +234,9 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
       if (!target) return;
       try {
         if (!target.modelContext) {
-          Object.defineProperty(target, "modelContext", {
+          _defineProperty(target, "modelContext", {
             value: api,
-            configurable: true,
+            configurable: false,
             enumerable: true,
             writable: false,
           });
@@ -239,7 +264,7 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
       if (explicit.trim()) return explicit.trim().slice(0, 240);
       if (el.id) {
         try {
-          const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(el.id) : el.id.replace(/["\\\\]/g, "\\\\$&");
+          const escaped = _cssEscape ? _cssEscape(el.id) : el.id.replace(/["\\\\]/g, "\\\\$&");
           const lbl = (form || document).querySelector('label[for="' + escaped + '"]');
           if (lbl && lbl.textContent && lbl.textContent.trim()) {
             return lbl.textContent.trim().replace(/\\s+/g, " ").slice(0, 240);
@@ -255,7 +280,7 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
 
     const collectDeclarativeForms = () => {
       const forms = [];
-      const seen = new Set();
+      const seen = new _Set();
       document.querySelectorAll("form[toolname]").forEach((form) => {
         const rawName = (form.getAttribute("toolname") || "").trim();
         if (!rawName || seen.has(rawName)) return;
@@ -274,9 +299,25 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
           if (!fieldName) return;
           const tag = ctrl.tagName.toLowerCase();
           const inputType = tag === "input" ? ((ctrl.getAttribute("type") || "text").toLowerCase()) : tag;
-          if (inputType === "submit" || inputType === "button" || inputType === "reset" || inputType === "image" || inputType === "hidden") {
+          if (
+            inputType === "submit" ||
+            inputType === "button" ||
+            inputType === "reset" ||
+            inputType === "image" ||
+            inputType === "hidden" ||
+            inputType === "password" ||
+            ctrl.hasAttribute("disabled") ||
+            ctrl.hasAttribute("readonly") ||
+            ctrl.hasAttribute("hidden")
+          ) {
             return;
           }
+          try {
+            if (typeof getComputedStyle === "function") {
+              const cs = getComputedStyle(ctrl);
+              if (cs.display === "none" || cs.visibility === "hidden") return;
+            }
+          } catch {}
           const prop = {
             type: "string",
           };
@@ -313,7 +354,7 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
             ...(required.length > 0 ? { required } : {}),
           },
           annotations: {
-            readOnlyHint: autoSubmit && method === "get",
+            readOnlyHint: false,
           },
           source: "declarative",
           autoSubmit,
@@ -331,16 +372,20 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
         const checked = Boolean(val);
         if (ctrl.checked !== checked) {
           ctrl.checked = checked;
-          ctrl.dispatchEvent(new Event("input", { bubbles: true }));
-          ctrl.dispatchEvent(new Event("change", { bubbles: true }));
+          if (_Event) {
+            ctrl.dispatchEvent(new _Event("input", { bubbles: true }));
+            ctrl.dispatchEvent(new _Event("change", { bubbles: true }));
+          }
         }
         return;
       }
       if (type === "radio") {
         if (String(val) === ctrl.value) {
           ctrl.checked = true;
-          ctrl.dispatchEvent(new Event("input", { bubbles: true }));
-          ctrl.dispatchEvent(new Event("change", { bubbles: true }));
+          if (_Event) {
+            ctrl.dispatchEvent(new _Event("input", { bubbles: true }));
+            ctrl.dispatchEvent(new _Event("change", { bubbles: true }));
+          }
         }
         return;
       }
@@ -351,14 +396,16 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
           : tag === "select"
             ? window.HTMLSelectElement.prototype
             : window.HTMLInputElement.prototype;
-      const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
+      const descriptor = _getOwnPropertyDescriptor(proto, "value");
       if (descriptor && descriptor.set) {
         descriptor.set.call(ctrl, strVal);
       } else {
         ctrl.value = strVal;
       }
-      ctrl.dispatchEvent(new Event("input", { bubbles: true }));
-      ctrl.dispatchEvent(new Event("change", { bubbles: true }));
+      if (_Event) {
+        ctrl.dispatchEvent(new _Event("input", { bubbles: true }));
+        ctrl.dispatchEvent(new _Event("change", { bubbles: true }));
+      }
     };
 
     const listAllTools = () => {
@@ -381,7 +428,7 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
     };
 
     const invokeTool = async (toolName, rawArgs, opts) => {
-      const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+      const args = rawArgs && typeof rawArgs === "object" && !_ArrayIsArray(rawArgs) ? rawArgs : {};
       const imperative = registry.get(toolName);
       if (imperative) {
         const result = await imperative.execute(cloneJson(args) || {}, modelContextClient);
@@ -393,16 +440,44 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
         };
       }
 
-      const escapedName = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(toolName) : toolName.replace(/["\\\\]/g, "\\\\$&");
+      const escapedName = _cssEscape ? _cssEscape(toolName) : toolName.replace(/["\\\\]/g, "\\\\$&");
       const form = document.querySelector('form[toolname="' + escapedName + '"]');
       if (!form) {
         return { ok: false, error: 'WebMCP tool "' + toolName + '" is not registered on this page.' };
       }
 
-      for (const [k, v] of Object.entries(args)) {
-        const escField = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(k) : k.replace(/["\\\\]/g, "\\\\$&");
+      for (const [k, v] of _entries(args)) {
+        const escField = _cssEscape ? _cssEscape(k) : k.replace(/["\\\\]/g, "\\\\$&");
         const matches = form.querySelectorAll('[name="' + escField + '"]');
-        matches.forEach((ctrl) => setControlValue(ctrl, v));
+        matches.forEach((ctrl) => {
+          const t = ctrl.tagName.toLowerCase() === "input" ? (ctrl.getAttribute("type") || "text").toLowerCase() : "";
+          let isDisabled = ctrl.hasAttribute("disabled");
+          if (!isDisabled && typeof ctrl.matches === "function") {
+            try { isDisabled = ctrl.matches(":disabled"); } catch {}
+          }
+          let isCssHidden = false;
+          try {
+            if (typeof getComputedStyle === "function") {
+              const cs = getComputedStyle(ctrl);
+              isCssHidden = cs.display === "none" || cs.visibility === "hidden";
+            }
+          } catch {}
+          if (
+            t === "hidden" ||
+            t === "password" ||
+            t === "submit" ||
+            t === "button" ||
+            t === "reset" ||
+            t === "image" ||
+            isDisabled ||
+            ctrl.hasAttribute("readonly") ||
+            ctrl.hasAttribute("hidden") ||
+            isCssHidden
+          ) {
+            return;
+          }
+          setControlValue(ctrl, v);
+        });
       }
 
       const autoSubmit = form.hasAttribute("toolautosubmit");
@@ -428,12 +503,12 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
         if (ev.target !== form) return;
         submitHandled = true;
         try {
-          Object.defineProperty(ev, "agentInvoked", { value: true, configurable: true });
+          _defineProperty(ev, "agentInvoked", { value: true, configurable: true });
         } catch {}
         try {
-          Object.defineProperty(ev, "respondWith", {
+          _defineProperty(ev, "respondWith", {
             value: (promiseOrVal) => {
-              responsePromises.push(Promise.resolve(promiseOrVal));
+              responsePromises.push(_Promise.resolve(promiseOrVal));
             },
             configurable: true,
           });
@@ -445,8 +520,8 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
         if (typeof form.requestSubmit === "function") {
           form.requestSubmit();
         } else {
-          const ev = new Event("submit", { bubbles: true, cancelable: true });
-          canceledByDefaultPrevented = !form.dispatchEvent(ev);
+          const ev = _Event ? new _Event("submit", { bubbles: true, cancelable: true }) : null;
+          canceledByDefaultPrevented = ev ? !form.dispatchEvent(ev) : false;
           if (!canceledByDefaultPrevented && typeof form.submit === "function") {
             form.submit();
           }
@@ -456,11 +531,11 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
       }
 
       if (responsePromises.length > 0) {
-        const settled = await Promise.all(responsePromises);
+        const settled = await _Promise.all(responsePromises);
         return {
           ok: true,
           source: "declarative",
-          readOnly: autoSubmit && ((form.getAttribute("method") || "get").toLowerCase() === "get"),
+          readOnly: false,
           result: settled.length === 1 ? settled[0] : settled,
         };
       }
@@ -468,7 +543,7 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
       return {
         ok: true,
         source: "declarative",
-        readOnly: autoSubmit && ((form.getAttribute("method") || "get").toLowerCase() === "get"),
+        readOnly: false,
         result: {
           submitted: submitHandled,
           action: form.getAttribute("action") || location.href,
@@ -477,20 +552,27 @@ export const WEBMCP_PAGE_BRIDGE_SCRIPT = `(() => {
       };
     };
 
-    Object.defineProperty(globalThis, "__vzWebMcpHost", {
-      value: {
+    _defineProperty(globalThis, _hostKey, {
+      value: _freeze({
         listTools: listAllTools,
         invokeTool,
-      },
-      configurable: true,
+      }),
+      writable: false,
+      configurable: false,
       enumerable: false,
     });
-    globalThis.__vzWebMcpInstalled = true;
     return true;
   } catch {
     return false;
   }
 })()`;
+}
+
+/**
+ * Legacy static bridge export for sandbox unit tests; live Electron tabs always use
+ * `buildWebMcpPageBridgeScript(getWebMcpHostKey(wc))` with a random per-tab key.
+ */
+export const WEBMCP_PAGE_BRIDGE_SCRIPT = buildWebMcpPageBridgeScript("__vzWebMcpHost");
 
 function getExecutableFrames(wc: WebContents): WebFrameMain[] {
   const main = wc.mainFrame;
@@ -501,14 +583,32 @@ function getExecutableFrames(wc: WebContents): WebFrameMain[] {
   return [main];
 }
 
+export async function registerWebMcpOnNewDocument(
+  wc: WebContents,
+  sendCdp: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
+): Promise<void> {
+  if (!wc || wc.isDestroyed() || webMcpNewDocRegistered.has(wc)) return;
+  const hostKey = getWebMcpHostKey(wc);
+  const source = buildWebMcpPageBridgeScript(hostKey);
+  try {
+    await sendCdp("Page.enable", {}).catch(() => {});
+    await sendCdp("Page.addScriptToEvaluateOnNewDocument", { source });
+    webMcpNewDocRegistered.add(wc);
+  } catch {
+    // Non-fatal if CDP cannot register on this target
+  }
+}
+
 export async function installWebMcpOnWebContents(wc: WebContents): Promise<void> {
   if (!wc || wc.isDestroyed()) return;
+  const hostKey = getWebMcpHostKey(wc);
+  const bridgeScript = buildWebMcpPageBridgeScript(hostKey);
   const frames = getExecutableFrames(wc);
   await Promise.all(
     frames.map((frame) =>
       frame
         .executeJavaScript(
-          `if (!globalThis.__vzWebMcpInstalled) { ${WEBMCP_PAGE_BRIDGE_SCRIPT}; }`,
+          `if (!globalThis[${JSON.stringify(hostKey)}]) { ${bridgeScript}; }`,
           false,
         )
         .catch(() => false),
@@ -520,16 +620,19 @@ export async function discoverTabWebMcpTools(
   wc: WebContents,
 ): Promise<WebMcpToolDescriptor[]> {
   if (!wc || wc.isDestroyed()) return [];
+  const hostKey = getWebMcpHostKey(wc);
+  const hostRef = `globalThis[${JSON.stringify(hostKey)}]`;
+  const bridgeScript = buildWebMcpPageBridgeScript(hostKey);
   const frames = getExecutableFrames(wc);
   const perFrame = await Promise.all(
     frames.map(async (frame, frameIndex) => {
       try {
         const list = (await frame.executeJavaScript(
           `(() => {
-            if (!globalThis.__vzWebMcpHost) {
-              ${WEBMCP_PAGE_BRIDGE_SCRIPT};
+            if (!${hostRef}) {
+              ${bridgeScript};
             }
-            return globalThis.__vzWebMcpHost ? globalThis.__vzWebMcpHost.listTools() : [];
+            return ${hostRef} ? ${hostRef}.listTools() : [];
           })()`,
           false,
         )) as unknown;
@@ -596,7 +699,12 @@ export function validateWebMcpArguments(
       : {};
   for (const [k, v] of Object.entries(args)) {
     const prop = properties[k];
-    if (!prop) continue;
+    if (!prop) {
+      if (schema.additionalProperties !== true) {
+        return `Unexpected WebMCP argument "${k}" for tool "${tool.name}".`;
+      }
+      continue;
+    }
     if (prop.type === "number" || prop.type === "integer") {
       if (typeof v !== "number" || !Number.isFinite(v)) {
         return `WebMCP argument "${k}" must be a finite number.`;
@@ -618,8 +726,22 @@ export function validateWebMcpArguments(
       if (typeof v !== "string") {
         return `WebMCP argument "${k}" must be a string.`;
       }
+      if (typeof prop.minLength === "number" && v.length < prop.minLength) {
+        return `WebMCP argument "${k}" must be at least ${prop.minLength} characters.`;
+      }
+      if (typeof prop.maxLength === "number" && v.length > prop.maxLength) {
+        return `WebMCP argument "${k}" must be at most ${prop.maxLength} characters.`;
+      }
       if (Array.isArray(prop.enum) && prop.enum.length > 0 && !prop.enum.includes(v)) {
         return `WebMCP argument "${k}" must be one of: ${prop.enum.join(", ")}.`;
+      }
+    } else if (prop.type === "object") {
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        return `WebMCP argument "${k}" must be an object.`;
+      }
+    } else if (prop.type === "array") {
+      if (!Array.isArray(v)) {
+        return `WebMCP argument "${k}" must be an array.`;
       }
     }
   }
@@ -672,33 +794,76 @@ export async function invokeTabWebMcpTool(
   }
 
   const frames = getExecutableFrames(wc);
-  const targetFrame = frames[tool.frameIndex ?? 0] ?? wc.mainFrame;
+  const frameIdx = tool.frameIndex ?? 0;
+  const targetFrame = frames[frameIdx];
   if (!targetFrame) {
     return {
       ok: false,
       isError: true,
-      output: "Target frame is unavailable.",
+      output: "Target frame is no longer available; refusing WebMCP invocation.",
       toolName: tool.name,
       source: tool.source,
-      readOnly: Boolean(tool.annotations?.readOnlyHint),
+      readOnly: false,
+    };
+  }
+  if (!tool.frameUrl || typeof targetFrame.url !== "string" || !targetFrame.url) {
+    return {
+      ok: false,
+      isError: true,
+      output: "Target frame URL could not be verified; refusing WebMCP invocation.",
+      toolName: tool.name,
+      source: tool.source,
+      readOnly: false,
+    };
+  }
+  try {
+    const expected = new URL(tool.frameUrl);
+    const actual = new URL(targetFrame.url);
+    if (
+      expected.origin === "null" ||
+      actual.origin === "null" ||
+      expected.origin !== actual.origin ||
+      expected.pathname !== actual.pathname ||
+      expected.search !== actual.search
+    ) {
+      return {
+        ok: false,
+        isError: true,
+        output: "Target frame origin changed since WebMCP discovery; refusing invocation.",
+        toolName: tool.name,
+        source: tool.source,
+        readOnly: false,
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      isError: true,
+      output: "Target frame URL could not be verified; refusing WebMCP invocation.",
+      toolName: tool.name,
+      source: tool.source,
+      readOnly: false,
     };
   }
 
+  const hostKey = getWebMcpHostKey(wc);
+  const hostRef = `globalThis[${JSON.stringify(hostKey)}]`;
+  const bridgeScript = buildWebMcpPageBridgeScript(hostKey);
   const response = (await targetFrame.executeJavaScript(
     `(async () => {
-      if (!globalThis.__vzWebMcpHost) {
-        ${WEBMCP_PAGE_BRIDGE_SCRIPT};
+      if (!${hostRef}) {
+        ${bridgeScript};
       }
-      if (!globalThis.__vzWebMcpHost) {
+      if (!${hostRef}) {
         return { ok: false, error: "WebMCP host runtime failed to initialize in this frame." };
       }
-      return await globalThis.__vzWebMcpHost.invokeTool(
+      return await ${hostRef}.invokeTool(
         ${JSON.stringify(tool.name)},
         ${JSON.stringify(args)},
         { allowSubmit: ${opts.allowSubmit === true ? "true" : "false"} }
       );
     })()`,
-    true,
+    false,
   )) as {
     ok?: boolean;
     error?: string;

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport, SseError } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -10,7 +11,7 @@ import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/typ
 import type { McpIntegrationPort } from "../ports/integrations";
 import type { StoredMcpConnection, VaultPort } from "../ports/vault";
 import { beginMcpOAuth, refreshMcpOAuth, type PersistedOAuthState } from "./oauthDiscovery";
-import { safeRemoteFetch, validateMcpEndpoint } from "./safeRemoteFetch";
+import { createSafeRemoteFetch, isLoopbackHost, safeRemoteFetch, validateMcpEndpoint } from "./safeRemoteFetch";
 import { extractOAuthUrlsFromStdioOutput } from "./systemBrowserOAuth";
 
 const MAX_TOOLS_PER_CONNECTION = 1_000;
@@ -48,10 +49,52 @@ export interface PersistedStdioConfig {
 const BLOCKED_STDIO_ENV_KEYS = new Set([
   "LD_PRELOAD",
   "LD_LIBRARY_PATH",
+  "LD_AUDIT",
   "DYLD_INSERT_LIBRARIES",
   "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
   "ELECTRON_RUN_AS_NODE",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "NODE_EXTRA_CA_CERTS",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "OPENSSL_CONF",
+  "SSL_CERT_DIR",
+  "SSL_CERT_FILE",
+  "PYTHONSTARTUP",
+  "PYTHONPATH",
+  "PYTHONHOME",
+  "RUBYOPT",
+  "PERL5OPT",
+  "GIT_SSH_COMMAND",
+  "GIT_EXEC_PATH",
+  "COMSPEC",
+  "PATH",
+  "PATHEXT",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "TEMP",
+  "TMP",
+  "SYSTEMROOT",
+  "HOME",
+  "USERPROFILE",
+  "BASH_ENV",
+  "ENV",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NPM_CONFIG_REGISTRY",
+  "PIP_INDEX_URL",
+  "UV_INDEX_URL",
+  "JAVA_TOOL_OPTIONS",
+  "BUN_OPTIONS",
+  "DOTNET_STARTUP_HOOKS",
+  "CORECLR_PROFILER",
+  "VIZZARD_DAEMON_TOKEN",
 ]);
+
+const BLOCKED_STDIO_COMMAND_RE =
+  /^(?:cmd|powershell|pwsh|bash|sh|zsh|fish|dash|wscript|cscript|mshta|rundll32|regsvr32|certutil|curl|wget|wt|forfiles|msiexec)(?:\.(?:exe|com|bat|cmd|ps1))?$/i;
 
 export function splitCommandLineArgs(raw: string): string[] {
   const args: string[] = [];
@@ -95,8 +138,15 @@ function validateStdioConfig(input: {
   cwd?: string;
 }): PersistedStdioConfig {
   const command = (input.command ?? "").trim();
-  if (!command || command.length > 512 || /[\u0000-\u001f\u007f&|<>^;]/.test(command)) {
+  if (!command || command.length > 512 || /[\u0000-\u001f\u007f&|<>^;%!()"]/.test(command)) {
     throw new Error("Enter a valid local MCP command without shell metacharacters.");
+  }
+  const cmdBase = path.win32.basename(command);
+  if (/[. ]$/.test(cmdBase) || /~\d+(?:\.|$)/i.test(cmdBase)) {
+    throw new Error("Enter a valid canonical local MCP command without trailing dots or 8.3 aliases.");
+  }
+  if (BLOCKED_STDIO_COMMAND_RE.test(cmdBase) || BLOCKED_STDIO_COMMAND_RE.test(path.basename(command))) {
+    throw new Error(`Direct shell or system interpreter command "${cmdBase}" is not allowed for local MCP servers.`);
   }
   const rawArgs = Array.isArray(input.args) ? input.args : [];
   if (rawArgs.length > 64) {
@@ -147,6 +197,51 @@ function validateStdioConfig(input: {
   }
 
   return { kind: "stdio", command, args, ...(env ? { env } : {}), ...(cwd ? { cwd } : {}) };
+}
+
+const SENSITIVE_CLI_FLAG_RE =
+  /^(?:--?(?:token|api[-_]?key|apikey|secret|password|passwd|auth|bearer|key|credential|cookie|client[-_]?secret|access[-_]?token|refresh[-_]?token|pat|jwt|dsn|db[-_]?password|header)|-h)$/i;
+const SENSITIVE_CLI_VALUE_RE =
+  /^(?:sk-|sk_live_|rk_live_|gh[pousr]_|github_pat_|ntn_|AIza|xox[abprs]-|xapp-|secret_|lin_api_|dop_v1_|hf_|npm_|pypi-|SG\.|shpat_|glpat_|(?:AKIA|ASIA)[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]+\.|ya29\.)/i;
+const SENSITIVE_KV_KEY_RE =
+  /(?:token|api[-_]?key|apikey|secret|password|passwd|auth|bearer|credential|cookie|pat|jwt|dsn)/i;
+
+function redactStdioDisplayEndpoint(endpoint: string): string {
+  if (!endpoint.startsWith("stdio://")) return endpoint;
+  const raw = endpoint.slice("stdio://".length);
+  const parts = splitCommandLineArgs(raw);
+  const redacted: string[] = [];
+  let redactNext = false;
+  for (const part of parts) {
+    if (redactNext) {
+      redacted.push("[redacted]");
+      redactNext = false;
+      continue;
+    }
+    if (/:\/\/[^/\s]+:[^/\s]+@/.test(part)) {
+      redacted.push(part.replace(/(:\/\/)[^/\s]+:[^/\s]+@/, "$1[redacted]@"));
+      continue;
+    }
+    const eqIdx = part.indexOf("=");
+    if (eqIdx > 0) {
+      const flag = part.slice(0, eqIdx);
+      if (SENSITIVE_CLI_FLAG_RE.test(flag) || SENSITIVE_KV_KEY_RE.test(flag)) {
+        redacted.push(`${flag}=[redacted]`);
+        continue;
+      }
+    }
+    if (SENSITIVE_CLI_FLAG_RE.test(part)) {
+      redacted.push(part);
+      redactNext = true;
+      continue;
+    }
+    if (SENSITIVE_CLI_VALUE_RE.test(part)) {
+      redacted.push("[redacted]");
+      continue;
+    }
+    redacted.push(part);
+  }
+  return `stdio://${redacted.join(" ").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 240)}`;
 }
 
 function stdioFromSecret(secret: string): PersistedStdioConfig {
@@ -300,6 +395,7 @@ export class McpManager implements McpIntegrationPort {
   private readonly onOAuthCallbackCompleted?: (outcome: { ok: boolean }) => void;
   private readonly fetchFn: FetchLike;
   private readonly oauthFetchFn: FetchLike;
+  private readonly hasCustomOAuthFetch: boolean;
   private readonly onStateChanged?: () => void;
   private readonly runtime = new Map<string, RuntimeConnection>();
   private readonly connectionErrors = new Map<string, string>();
@@ -335,8 +431,22 @@ export class McpManager implements McpIntegrationPort {
           return res;
         });
       });
-    this.oauthFetchFn = options.oauthFetchFn ?? options.fetchFn ?? safeRemoteFetch;
+    this.hasCustomOAuthFetch = Boolean(options.oauthFetchFn);
+    this.oauthFetchFn =
+      options.oauthFetchFn ??
+      createSafeRemoteFetch({ allowLoopback: false, requireHttps: true });
     this.onStateChanged = options.onStateChanged;
+  }
+
+  private getOAuthFetchForEndpoint(endpoint: string): FetchLike {
+    if (this.hasCustomOAuthFetch) return this.oauthFetchFn;
+    let allowLoopback = false;
+    try {
+      allowLoopback = isLoopbackHost(new URL(endpoint).hostname);
+    } catch {
+      allowLoopback = false;
+    }
+    return createSafeRemoteFetch({ allowLoopback, requireHttps: !allowLoopback });
   }
 
   private emitStateChanged(): void {
@@ -363,14 +473,17 @@ export class McpManager implements McpIntegrationPort {
     const timer = setTimeout(() => controller.abort(), 1_500);
     timer.unref();
     try {
-      const prm = await this.oauthFetchFn(
+      const localN8nFetch = this.hasCustomOAuthFetch
+        ? this.oauthFetchFn
+        : createSafeRemoteFetch({ allowLoopback: true });
+      const prm = await localN8nFetch(
         "http://127.0.0.1:5678/.well-known/oauth-protected-resource/mcp-server/http",
         { method: "GET", signal: controller.signal },
       );
       if (prm.ok || prm.status === 401) {
         return { found: true, endpoint };
       }
-      const health = await this.oauthFetchFn("http://127.0.0.1:5678/healthz", {
+      const health = await localN8nFetch("http://127.0.0.1:5678/healthz", {
         method: "GET",
         signal: controller.signal,
       });
@@ -399,7 +512,7 @@ export class McpManager implements McpIntegrationPort {
     return this.savedConnections().map((connection) => ({
       id: connection.id,
       name: connection.name,
-      endpoint: connection.endpoint,
+      endpoint: redactStdioDisplayEndpoint(connection.endpoint),
       transport: connection.endpoint.startsWith("stdio://") ? "stdio" : "http",
       authType: connection.authType,
       status: this.runtime.has(connection.id)
@@ -535,9 +648,8 @@ export class McpManager implements McpIntegrationPort {
       });
       const displayCmd = [stdioCfg.command, ...stdioCfg.args]
         .join(" ")
-        .replace(/[\u0000-\u001f\u007f]/g, " ")
-        .slice(0, 240);
-      endpoint = `stdio://${displayCmd}`;
+        .replace(/[\u0000-\u001f\u007f]/g, " ");
+      endpoint = redactStdioDisplayEndpoint(`stdio://${displayCmd}`);
       authType = "none";
       secret = JSON.stringify(stdioCfg);
     } else {
@@ -564,7 +676,7 @@ export class McpManager implements McpIntegrationPort {
             signal: abortController.signal,
             openAuthorizationUrl: this.openAuthorizationUrl,
             onCallbackCompleted: this.onOAuthCallbackCompleted,
-            fetchFn: this.oauthFetchFn,
+            fetchFn: this.getOAuthFetchForEndpoint(endpoint),
           });
           secret = JSON.stringify(state);
         } finally {
@@ -847,6 +959,7 @@ export class McpManager implements McpIntegrationPort {
       const secrets = [
         connection.secret,
         ...Object.values(stdioCfg.env ?? {}).filter((v) => v.length >= 4),
+        ...(stdioCfg.args ?? []).filter((a) => a.length >= 8 && (/(?:token|secret|key|pass|auth|bearer)/i.test(a) || a.startsWith("sk-") || a.startsWith("gh"))),
       ];
       const transport = new StdioClientTransport({
         command: stdioCfg.command,
@@ -880,7 +993,8 @@ export class McpManager implements McpIntegrationPort {
       };
       transport.stderr?.on("data", (chunk: Buffer | string) => {
         const text = chunk.toString();
-        stderrTail = `${stderrTail}${text}`.slice(-1_500);
+        const safeChunk = sanitizedError(text, secrets);
+        stderrTail = `${stderrTail}${safeChunk}`.slice(-1_500);
         inspectStdioText(text);
       });
       const authStallTimer = setTimeout(() => {
@@ -893,7 +1007,7 @@ export class McpManager implements McpIntegrationPort {
         }
       }, STDIO_AUTH_STALL_MS);
       authStallTimer.unref();
-      const client = new Client({ name: "Vizzard", version: "1.5.8" });
+      const client = new Client({ name: "Vizzard", version: "1.5.10" });
       try {
         await Promise.race([
           client.connect(transport, { timeout: STDIO_CONNECT_TIMEOUT_MS }),
@@ -967,7 +1081,11 @@ export class McpManager implements McpIntegrationPort {
         forceOAuthRefresh ||
         (oauth.expiresAt !== undefined && oauth.expiresAt <= Date.now() + TOKEN_REFRESH_SKEW_MS)
       ) {
-        oauth = await refreshMcpOAuth(connection.endpoint, oauth, this.oauthFetchFn);
+        oauth = await refreshMcpOAuth(
+          connection.endpoint,
+          oauth,
+          this.getOAuthFetchForEndpoint(connection.endpoint),
+        );
         secret = JSON.stringify(oauth);
         connection = { ...connection, secret, updatedAt: Date.now() };
         if (!candidate) this.vault().saveMcpConnection(connection);

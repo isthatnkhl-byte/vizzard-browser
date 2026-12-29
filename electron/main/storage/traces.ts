@@ -95,6 +95,14 @@ export function createSqliteModelTraces(opts: {
 
     record(trace: ModelTrace): void {
       if (database.isClosed() || queued >= QUEUE_LIMIT) return;
+      if (
+        (trace.metadata?.incognito as unknown) === true ||
+        trace.metadata?.incognito === 1 ||
+        trace.metadata?.incognito === "true" ||
+        String(trace.metadata?.sessionId || "").startsWith("incognito:")
+      ) {
+        return;
+      }
       queued++;
       try {
         const turnId =

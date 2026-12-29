@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { isIP } from "node:net";
 import path from "node:path";
 import type { WorkAdmissionPort } from "../ports/locks";
 import type {
@@ -16,6 +17,9 @@ import type {
 } from "../ports/tasks";
 import { logFailure } from "../ports/failureLog";
 import { lockKey, startTurnLease } from "../core/locks";
+import { readResponseTextBounded, safePublicFetchResolved } from "../mcp/safeRemoteFetch";
+import { isPublicAddress } from "../network/ssrfGuard";
+import type { KeepOutStore } from "../security/keepOutStore";
 import { afterCommit } from "../storage/transaction";
 import { ensureSqliteThread } from "../storage/traces";
 import { abortTurns, cancelTurnsInTx, withTurnCancellation } from "./turnCancellation";
@@ -356,22 +360,22 @@ export function validateWakeCheck(raw: unknown): TaskWakeCheck | null | undefine
       );
     }
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-    const privateIpv4 =
-      /^(?:127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host);
-    const privateIpv6 =
-      host === "::1" || host === "::" || /^(?:fe80:|fc00:|fd00:|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.)/i.test(host);
+    if (parsed.port && parsed.port !== "443") {
+      throw validationError("wakeCheck url_change only permits default HTTPS port 443.");
+    }
     if (
+      !host ||
       host === "localhost" ||
       host.endsWith(".local") ||
       host.endsWith(".internal") ||
       host.endsWith(".localhost") ||
-      privateIpv4 ||
-      privateIpv6
+      (isIP(host) !== 0 && !isPublicAddress(host))
     ) {
       throw validationError("wakeCheck url_change must target a public host.");
     }
   } else {
     if (
+      target.includes("\0") ||
       target.startsWith("/") ||
       target.startsWith("\\") ||
       /^[A-Za-z]:/.test(target) ||
@@ -543,6 +547,7 @@ export interface TaskCoordinatorOptions {
   database: VizzardDatabasePort;
   ownerId?: string;
   taskFilesRoot?: string;
+  keepOutStore?: KeepOutStore;
   workAdmission?: WorkAdmissionPort;
   evaluateWakeCheck?: EvaluateWakeCheckFn;
   worker?: BackgroundTaskWorker;
@@ -560,6 +565,7 @@ export class TaskCoordinator implements TaskPort {
   private readonly db: VizzardDatabasePort;
   private readonly ownerId: string;
   private readonly taskFilesRoot?: string;
+  private readonly keepOutStore?: KeepOutStore;
   private readonly workAdmission?: WorkAdmissionPort;
   private readonly evaluateWakeCheckFn: EvaluateWakeCheckFn;
   private worker?: BackgroundTaskWorker;
@@ -573,6 +579,7 @@ export class TaskCoordinator implements TaskPort {
     this.db = options.database;
     this.ownerId = options.ownerId ?? "owner-local";
     this.taskFilesRoot = options.taskFilesRoot;
+    this.keepOutStore = options.keepOutStore;
     this.workAdmission = options.workAdmission;
     this.worker = options.worker;
     this.onTaskDone = options.onTaskDone;
@@ -635,15 +642,36 @@ export class TaskCoordinator implements TaskPort {
   ): Promise<WakeCheckOutcome> {
     if (check.kind === "file_exists") {
       const root = this.taskFilesRoot ?? process.cwd();
-      const targetPath = path.resolve(root, check.target);
-      const rel = path.relative(root, targetPath);
+      const realRoot = fs.realpathSync(root);
+      const targetPath = path.resolve(realRoot, check.target);
+      const rel = path.relative(realRoot, targetPath);
       if (rel.startsWith("..") || path.isAbsolute(rel)) {
         throw new Error("Target path escapes allowed task root.");
       }
-      if (!fs.existsSync(targetPath)) {
-        return { changed: false, baseline: "missing" };
+      // Reject symlinked ancestor directories before stat'ing the leaf.
+      const relParts = rel.split(path.sep).filter(Boolean);
+      let walkPath = realRoot;
+      for (let i = 0; i < relParts.length; i += 1) {
+        walkPath = path.join(walkPath, relParts[i]!);
+        let segmentStat: fs.Stats;
+        try {
+          segmentStat = fs.lstatSync(walkPath);
+        } catch (statErr) {
+          if ((statErr as NodeJS.ErrnoException)?.code === "ENOENT") {
+            return { changed: false, baseline: "missing" };
+          }
+          throw statErr;
+        }
+        if (segmentStat.isSymbolicLink()) {
+          throw new Error("Symlink targets are blocked for file_exists wake checks.");
+        }
       }
-      const stat = fs.statSync(targetPath);
+      const realTarget = fs.realpathSync(targetPath);
+      const realRel = path.relative(realRoot, realTarget);
+      if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+        throw new Error("Resolved target path escapes allowed task root.");
+      }
+      const stat = fs.lstatSync(realTarget);
       const nextBaseline = `exists:${stat.size}:${Math.floor(stat.mtimeMs)}`;
       if (!check.baseline || check.baseline === "missing") {
         return {
@@ -661,65 +689,106 @@ export class TaskCoordinator implements TaskPort {
           };
     }
 
+    const validatedCheck = validateWakeCheck(check);
+    if (!validatedCheck || validatedCheck.kind !== "url_change") {
+      throw new Error("Invalid wake_check URL target.");
+    }
+    this.keepOutStore?.assertAllowed(validatedCheck.target);
     const reqHeaders: Record<string, string> = {};
-    if (check.etag) reqHeaders["If-None-Match"] = check.etag;
-    if (check.lastModified) reqHeaders["If-Modified-Since"] = check.lastModified;
+    if (validatedCheck.etag) reqHeaders["If-None-Match"] = validatedCheck.etag;
+    if (validatedCheck.lastModified) reqHeaders["If-Modified-Since"] = validatedCheck.lastModified;
 
-    const res = await fetch(check.target, {
-      method: "GET",
-      headers: reqHeaders,
-      redirect: "error",
-      signal,
-    });
-    const nextEtag = res.headers.get("etag") ?? check.etag;
-    const nextLastMod = res.headers.get("last-modified") ?? check.lastModified;
+    const MAX_WAKE_CHECK_BYTES = 1024 * 1024;
+    const timeoutSignal = AbortSignal.timeout(15_000);
+    let probeSignal: AbortSignal = timeoutSignal;
+    let detachAbort: (() => void) | undefined;
+    if (signal) {
+      if (typeof AbortSignal.any === "function") {
+        probeSignal = AbortSignal.any([signal, timeoutSignal]);
+      } else {
+        const combined = new AbortController();
+        const relay = () => combined.abort();
+        if (signal.aborted || timeoutSignal.aborted) combined.abort();
+        else {
+          signal.addEventListener("abort", relay, { once: true });
+          timeoutSignal.addEventListener("abort", relay, { once: true });
+          detachAbort = () => {
+            signal.removeEventListener("abort", relay);
+            timeoutSignal.removeEventListener("abort", relay);
+          };
+        }
+        probeSignal = combined.signal;
+      }
+    }
 
-    if (res.status === 304) {
-      return {
-        changed: false,
-        baseline: check.baseline,
-        ...(nextEtag ? { etag: nextEtag } : {}),
-        ...(nextLastMod ? { lastModified: nextLastMod } : {}),
-      };
-    }
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} polling ${check.target}`);
-    }
-    const rawText = await res.text();
-    // Strip transient script/style noise & collapse whitespace for clean diff hashing
-    const normalized = rawText
-      .replace(/<script[\s\S]*?<\/script>/gi, "")
-      .replace(/<style[\s\S]*?<\/style>/gi, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 64_000);
-    const nextHash = crypto
-      .createHash("sha256")
-      .update(normalized)
-      .digest("hex")
-      .slice(0, 32);
-    if (!check.baseline) {
-      return {
-        changed: false,
-        baseline: nextHash,
-        ...(nextEtag ? { etag: nextEtag } : {}),
-        ...(nextLastMod ? { lastModified: nextLastMod } : {}),
-      };
-    }
-    return check.baseline === nextHash
-      ? {
+    let res: Response;
+    try {
+      res = await safePublicFetchResolved(
+        validatedCheck.target,
+        {
+          method: "GET",
+          headers: reqHeaders,
+          redirect: "error",
+          signal: probeSignal,
+        },
+        { maxResponseBytes: MAX_WAKE_CHECK_BYTES },
+      );
+      const rawEtag = res.headers.get("etag") ?? validatedCheck.etag;
+      const rawLastMod = res.headers.get("last-modified") ?? validatedCheck.lastModified;
+      const nextEtag = rawEtag && rawEtag.length <= 256 ? rawEtag : undefined;
+      const nextLastMod = rawLastMod && rawLastMod.length <= 128 ? rawLastMod : undefined;
+
+      if (res.status === 304) {
+        await res.body?.cancel().catch(() => {});
+        return {
+          changed: false,
+          baseline: validatedCheck.baseline,
+          ...(nextEtag ? { etag: nextEtag } : {}),
+          ...(nextLastMod ? { lastModified: nextLastMod } : {}),
+        };
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`HTTP ${res.status} polling ${validatedCheck.target}`);
+      }
+      const rawText = await readResponseTextBounded(res, MAX_WAKE_CHECK_BYTES, probeSignal);
+      // Strip transient script/style noise & collapse whitespace for clean diff hashing
+      const normalized = rawText
+        .replace(/<script[\s\S]*?<\/script>/gi, "")
+        .replace(/<style[\s\S]*?<\/style>/gi, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 64_000);
+      const nextHash = crypto
+        .createHash("sha256")
+        .update(normalized)
+        .digest("hex")
+        .slice(0, 32);
+      if (!check.baseline) {
+        return {
           changed: false,
           baseline: nextHash,
           ...(nextEtag ? { etag: nextEtag } : {}),
           ...(nextLastMod ? { lastModified: nextLastMod } : {}),
-        }
-      : {
-          changed: true,
-          baseline: nextHash,
-          ...(nextEtag ? { etag: nextEtag } : {}),
-          ...(nextLastMod ? { lastModified: nextLastMod } : {}),
-          summary: `Content digest at ${check.target} changed (${check.baseline.slice(0, 8)} -> ${nextHash.slice(0, 8)}).`,
         };
+      }
+      return check.baseline === nextHash
+        ? {
+            changed: false,
+            baseline: nextHash,
+            ...(nextEtag ? { etag: nextEtag } : {}),
+            ...(nextLastMod ? { lastModified: nextLastMod } : {}),
+          }
+        : {
+            changed: true,
+            baseline: nextHash,
+            ...(nextEtag ? { etag: nextEtag } : {}),
+            ...(nextLastMod ? { lastModified: nextLastMod } : {}),
+            summary: `Content digest at ${check.target} changed (${check.baseline.slice(0, 8)} -> ${nextHash.slice(0, 8)}).`,
+          };
+    } finally {
+      detachAbort?.();
+    }
   }
 
   private readQuietHoursTx(tx: DatabaseClientPort): QuietHoursConfig {

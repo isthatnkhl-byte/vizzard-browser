@@ -42,6 +42,12 @@ class HumanControlMockDebugger extends EventEmitter implements CdpDebuggerLike {
     if (method === "Page.getFrameTree") {
       return { frameTree: { frame: { id: "main", loaderId: "loader-1" }, childFrames: [] } };
     }
+    if (method === "Page.createIsolatedWorld") {
+      return { executionContextId: 1 };
+    }
+    if (method === "Runtime.evaluate") {
+      return { result: { value: 0 } };
+    }
     if (method === "Accessibility.getFullAXTree") {
       return {
         nodes: [

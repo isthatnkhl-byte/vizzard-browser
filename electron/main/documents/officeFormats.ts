@@ -162,6 +162,9 @@ export function readZipEntriesFromBuffer(zipBuf: Buffer): Map<string, Buffer> {
   }
 
   const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  if (totalEntries > 2000) {
+    throw new Error("Office archive exceeds maximum allowed entry count.");
+  }
   const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
   const entries = new Map<string, Buffer>();
 
@@ -187,6 +190,9 @@ export function readZipEntriesFromBuffer(zipBuf: Buffer): Map<string, Buffer> {
     cursor += 46 + fileNameLen + extraLen + commentLen;
 
     if (!name || name.endsWith("/")) continue;
+    if (name.startsWith("/") || name.includes("..") || name.includes("\0")) {
+      throw new Error("Office archive contains an unsafe entry path.");
+    }
     totalUncompressed += uncompressedSize;
     if (totalUncompressed > MAX_UNCOMPRESSED) {
       throw new Error("Archive exceeds safe uncompressed size limit.");
@@ -204,11 +210,25 @@ export function readZipEntriesFromBuffer(zipBuf: Buffer): Map<string, Buffer> {
     if (dataStart + compressedSize > zipBuf.length) continue;
 
     const slice = zipBuf.subarray(dataStart, dataStart + compressedSize);
+    const remainingBudget = MAX_UNCOMPRESSED - totalUncompressed + uncompressedSize;
+    const entryMaxBytes = Math.min(48 * 1024 * 1024, Math.max(0, remainingBudget));
+    let outBuf: Buffer;
     if (method === 0) {
-      entries.set(name, Buffer.from(slice));
+      if (slice.length > entryMaxBytes) {
+        throw new Error("Archive exceeds safe uncompressed size limit.");
+      }
+      outBuf = Buffer.from(slice);
     } else if (method === 8) {
-      entries.set(name, zlib.inflateRawSync(slice, { maxOutputLength: 48 * 1024 * 1024 }));
+      outBuf = zlib.inflateRawSync(slice, { maxOutputLength: entryMaxBytes });
+    } else {
+      continue;
     }
+    // Track ACTUAL decompressed bytes rather than trusting central directory metadata.
+    totalUncompressed = totalUncompressed - uncompressedSize + outBuf.length;
+    if (totalUncompressed > MAX_UNCOMPRESSED) {
+      throw new Error("Archive exceeds safe uncompressed size limit.");
+    }
+    entries.set(name, outBuf);
   }
   return entries;
 }
@@ -1036,52 +1056,86 @@ export function parseCsvText(raw: string, delimiter: "," | "\t"): string[][] {
 
 // ─── Safe File Output Resolution ──────────────────────────────────────────────
 
+const ALLOWED_OUTPUT_EXTENSIONS = new Set([
+  ".md",
+  ".markdown",
+  ".mdx",
+  ".txt",
+  ".csv",
+  ".tsv",
+  ".json",
+  ".html",
+  ".xml",
+  ".docx",
+  ".pptx",
+  ".xlsx",
+]);
+
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?$/i;
+
 export function resolveSafeOutputFilePath(opts: {
   fileName: string;
   defaultExt: string;
   baseDir?: string;
 }): string {
   const rawName = (opts.fileName || `document_${crypto.randomUUID().slice(0, 6)}`).trim();
-  if (/[\u0000-\u001f\u007f]/.test(rawName)) {
-    throw new Error("File path contains invalid control characters.");
+  if (/[\u0000-\u001f\u007f\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/.test(rawName)) {
+    throw new Error("File path contains invalid control or bidi characters.");
+  }
+  if (path.isAbsolute(rawName) || rawName.startsWith("\\\\") || /^[a-zA-Z]:/.test(rawName)) {
+    throw new Error("Absolute output paths are not permitted; specify a filename relative to the Vizzard output directory.");
+  }
+  if (rawName.includes(":")) {
+    throw new Error("Output filename must not contain alternate data stream or drive separators.");
   }
 
   const rootDir = opts.baseDir
     ? path.resolve(opts.baseDir)
     : path.join(os.homedir(), "Downloads", "Vizzard");
   fs.mkdirSync(rootDir, { recursive: true });
+  const rootStat = fs.lstatSync(rootDir);
+  if (rootStat.isSymbolicLink()) {
+    throw new Error("Vizzard output directory must not be a symbolic link.");
+  }
+  const canonicalRoot = fs.realpathSync(rootDir);
 
-  // Strip directory components if caller only gave a filename or relative subpath
-  const isAbsolute = path.isAbsolute(rawName);
-  let targetPath = isAbsolute
-    ? path.resolve(rawName)
-    : path.resolve(rootDir, rawName.replace(/^[/\\]+/, ""));
-
-  if (!isAbsolute) {
-    const rel = path.relative(rootDir, targetPath);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
-      throw new Error("Relative output path cannot escape the Vizzard output directory.");
-    }
-  } else {
-    const lower = targetPath.toLowerCase();
-    const blockedPrefixes = [
-      "c:\\windows",
-      "c:\\program files",
-      "c:\\program files (x86)",
-      "/etc/",
-      "/usr/",
-      "/bin/",
-      "/sbin/",
-      "/system/",
-    ];
-    if (blockedPrefixes.some((p) => lower.startsWith(p))) {
-      throw new Error("Cannot write agent files into protected OS directories.");
+  const normalizedRel = rawName.replace(/^[/\\]+/, "");
+  const segments = normalizedRel.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0) {
+    throw new Error("Output filename cannot be empty.");
+  }
+  for (const seg of segments) {
+    if (seg === "." || seg === ".." || /[. ]$/.test(seg) || WINDOWS_RESERVED_NAME_RE.test(seg)) {
+      throw new Error(`Unsafe output path segment: "${seg}".`);
     }
   }
 
-  if (!path.extname(targetPath)) {
+  let targetPath = path.resolve(canonicalRoot, ...segments);
+  const rel = path.relative(canonicalRoot, targetPath);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error("Relative output path cannot escape the Vizzard output directory.");
+  }
+
+  const ext = path.extname(targetPath).toLowerCase();
+  if (!ext) {
+    const safeDefaultExt = opts.defaultExt.toLowerCase();
+    if (!ALLOWED_OUTPUT_EXTENSIONS.has(safeDefaultExt)) {
+      throw new Error(`Disallowed output extension: ${safeDefaultExt}`);
+    }
     targetPath = `${targetPath}${opts.defaultExt}`;
+  } else if (!ALLOWED_OUTPUT_EXTENSIONS.has(ext)) {
+    throw new Error(`Disallowed output extension: ${ext}`);
   }
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+
+  const parentDir = path.dirname(targetPath);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const canonicalParent = fs.realpathSync(parentDir);
+  const parentRel = path.relative(canonicalRoot, canonicalParent);
+  if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
+    throw new Error("Output parent directory resolves outside the Vizzard output directory.");
+  }
+  if (fs.existsSync(targetPath) && fs.lstatSync(targetPath).isSymbolicLink()) {
+    throw new Error("Refusing to overwrite symbolic link output path.");
+  }
   return targetPath;
 }

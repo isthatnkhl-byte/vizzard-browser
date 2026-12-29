@@ -6,6 +6,7 @@ import {
   parseWireGuardEndpoint,
   validateCidr,
 } from "./wireguardParser";
+import { isPublicAddress } from "./ssrfGuard";
 
 export interface WarpRegistrationResult {
   deviceId: string;
@@ -41,20 +42,21 @@ export function generateWireGuardKeyPair(): { privateKey: string; publicKey: str
  * Blocks loopback / link-local / private peer endpoints returned in untrusted WARP API payloads.
  */
 export function isPrivateOrLoopbackPeerHost(rawHost: string): boolean {
-  const host = (rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host || host === "localhost" || host === "::1" || host === "::" || host === "0.0.0.0") {
+  const host = (rawHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "::1" ||
+    host === "::" ||
+    host === "0.0.0.0"
+  ) {
     return true;
   }
-  if (net.isIPv4(host)) {
-    const parts = host.split(".").map(Number);
-    const [a, b] = parts;
-    if (a === 127 || a === 10 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-  }
-  if (net.isIPv6(host)) {
-    if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) return true;
+  if (net.isIP(host) !== 0 && !isPublicAddress(host)) {
+    return true;
   }
   return false;
 }
@@ -122,6 +124,7 @@ export async function registerAnonymousWarpProfile(opts?: {
     try {
       const res = await fetchImpl(regUrl, {
         method: "POST",
+        redirect: "error",
         signal: controller.signal,
         headers: {
           "Content-Type": "application/json",
@@ -159,7 +162,40 @@ export async function registerAnonymousWarpProfile(opts?: {
         throw new Error(`WARP registration failed (${res.status} ${res.statusText}).`);
       }
 
-      const data = (await res.json()) as {
+      const maxBytes = 256 * 1024;
+      const contentLen = Number(res.headers.get("content-length") || "0");
+      if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error("WARP registration response exceeded 256 KiB limit.");
+      }
+      let rawText: string;
+      const reader = res.body?.getReader();
+      if (reader) {
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+              await reader.cancel().catch(() => {});
+              throw new Error("WARP registration response exceeded 256 KiB limit.");
+            }
+            chunks.push(Buffer.from(value));
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        rawText = Buffer.concat(chunks, totalBytes).toString("utf8");
+      } else {
+        rawText = await res.text();
+        if (Buffer.byteLength(rawText, "utf8") > maxBytes) {
+          throw new Error("WARP registration response exceeded 256 KiB limit.");
+        }
+      }
+      const data = JSON.parse(rawText) as {
         id?: string;
         config?: {
           interface?: { addresses?: { v4?: string; v6?: string } };

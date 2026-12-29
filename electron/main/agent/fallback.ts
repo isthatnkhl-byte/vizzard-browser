@@ -5,6 +5,7 @@ import {
   isRetryableModelFailure,
   ModelCooldownTracker,
   modelFailure,
+  redactSecretText,
 } from "./failureTaxonomy";
 import { resolveCandidateConfigs, type CatalogModelSpec } from "./modelCatalog";
 
@@ -177,7 +178,8 @@ export async function* streamWithFallback(opts: {
       thrownError ??
       failedEvent?.error ??
       new Error("Model stream ended unexpectedly before completion.");
-    const errMsg = errObj instanceof Error ? errObj.message : String(errObj);
+    const rawErrMsg = errObj instanceof Error ? errObj.message : String(errObj);
+    const errMsg = redactSecretText(rawErrMsg);
     const overflow = isContextOverflowMessage(errMsg);
     const failure = modelFailure(errMsg, overflow);
 

@@ -13,10 +13,11 @@ import {
 } from "../electron/main/agent/toolExecutor";
 import { resolveModelSpec } from "../electron/main/agent/modelCatalog";
 import {
-  WEBMCP_PAGE_BRIDGE_SCRIPT,
+  buildWebMcpPageBridgeScript,
   discoverTabWebMcpTools,
   formatWebMcpPromptSummary,
   formatWebMcpResultText,
+  getWebMcpHostKey,
   invokeTabWebMcpTool,
   validateWebMcpArguments,
   type WebMcpToolDescriptor,
@@ -258,7 +259,15 @@ describe("WebMCP runtime & Gemini HTTP 400 payload hardening", () => {
 
   it("installs document.modelContext + navigator.modelContext, supports imperative registerTool/AbortSignal and declarative HTML form[toolname] with SubmitEvent.agentInvoked/respondWith", async () => {
     const ctx = createWebMcpDomSandbox();
-    vm.runInContext(WEBMCP_PAGE_BRIDGE_SCRIPT, ctx);
+    const mockFrame = {
+      url: "https://travel.example.com/",
+      executeJavaScript: async (code: string) => vm.runInContext(code, ctx),
+    };
+    const mockWebContents = {
+      isDestroyed: () => false,
+      mainFrame: { ...mockFrame, framesInSubtree: [mockFrame] },
+    } as unknown as Parameters<typeof discoverTabWebMcpTools>[0];
+    vm.runInContext(buildWebMcpPageBridgeScript(getWebMcpHostKey(mockWebContents as never)), ctx);
 
     // 1. Register imperative tool via document.modelContext + abortable tool via navigator.modelContext
     await vm.runInContext(
@@ -299,15 +308,6 @@ describe("WebMCP runtime & Gemini HTTP 400 payload hardening", () => {
       });`,
       ctx,
     );
-
-    const mockFrame = {
-      url: "https://travel.example.com/",
-      executeJavaScript: async (code: string) => vm.runInContext(code, ctx),
-    };
-    const mockWebContents = {
-      isDestroyed: () => false,
-      mainFrame: { ...mockFrame, framesInSubtree: [mockFrame] },
-    } as unknown as Parameters<typeof discoverTabWebMcpTools>[0];
 
     const discovered = await discoverTabWebMcpTools(mockWebContents);
     expect(discovered.map((t) => t.name)).toEqual([

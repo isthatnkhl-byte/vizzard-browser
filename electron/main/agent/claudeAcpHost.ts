@@ -183,7 +183,7 @@ export const CLI_AGENT_PRESETS: Record<CliAgentProviderKind, CliAgentPreset> = {
     defaultExecutable: "opencode",
     defaultModel: "anthropic/claude-sonnet-4-5",
     buildArgs(opts) {
-      const args = ["run", "--auto"];
+      const args = ["run"];
       if (opts.streamEvents) {
         args.push("--format", "json");
       }
@@ -348,7 +348,7 @@ export function parseCliToolCallsFromText(
   };
 
   let cleaned = rawText.replace(
-    /```(?:vizzard_tool_call|vizzard-tool-call|tool_call)\s*\r?\n([\s\S]*?)```/gi,
+    /```(?:vizzard_tool_call|vizzard-tool-call)\s*\r?\n([\s\S]*?)```/gi,
     (full, body: string) => {
       const calls = tryParseJsonCalls(body);
       if (calls.length > 0) {
@@ -371,20 +371,7 @@ export function parseCliToolCallsFromText(
     },
   );
 
-  if (allowedToolNames && allowedToolNames.size > 0) {
-    cleaned = cleaned.replace(
-      /```json\s*\r?\n([\s\S]*?)```/gi,
-      (full, body: string) => {
-        const calls = tryParseJsonCalls(body);
-        if (calls.length > 0) {
-          toolCalls.push(...calls);
-          return "";
-        }
-        return full;
-      },
-    );
-  }
-
+  // Never parse generic ```json fences as tool calls (untrusted webpage snippets often contain JSON).
   return {
     cleanText: cleaned.replace(/\n{3,}/g, "\n\n").trim(),
     toolCalls,
@@ -627,6 +614,16 @@ interface PersistentTurnState {
   emittedAnyDelta: boolean;
 }
 
+const MAX_CLI_STDERR_CHARS = 64 * 1024;
+const MAX_CLI_STDOUT_CHARS = 2 * 1024 * 1024;
+const MAX_CLI_LINE_BUF_CHARS = 4 * 1024 * 1024;
+
+function appendBoundedTail(current: string, chunk: string, maxChars: number): string {
+  if (!chunk) return current;
+  const combined = current + chunk;
+  return combined.length > maxChars ? combined.slice(combined.length - maxChars) : combined;
+}
+
 interface PersistentCliSession {
   key: string;
   configSignature: string;
@@ -719,9 +716,18 @@ export function resolveCliSpawnCommand(
     }
   }
   const lower = resolved.toLowerCase();
-  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
-    const quoteCmd = (v: string) =>
-      /[\s"&|<>^()]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  const cmdName = path.win32.basename(resolved);
+  const withoutAds = lower.replace(/^[a-z]:/, "").split(":")[0]!.replace(/[. ]+$/, "");
+  if (withoutAds.endsWith(".cmd") || withoutAds.endsWith(".bat")) {
+    if (/[. ]$/.test(cmdName) || resolved.replace(/^[A-Za-z]:/, "").includes(":")) {
+      throw new Error("Blocked trailing-dot or ADS path in Windows .cmd/.bat CLI executable.");
+    }
+    for (const part of [resolved, ...args]) {
+      if (/["&|<>^()%!\r\n\0]/.test(part)) {
+        throw new Error("Blocked unsafe metacharacter in Windows .cmd/.bat CLI argument.");
+      }
+    }
+    const quoteCmd = (v: string) => (/\s/.test(v) ? `"${v}"` : v);
     const comspec = process.env.ComSpec || "cmd.exe";
     const cmdLine = [quoteCmd(resolved), ...args.map(quoteCmd)].join(" ");
     return {
@@ -733,8 +739,52 @@ export function resolveCliSpawnCommand(
   return { file: resolved, args };
 }
 
+function buildMinimalCliEnv(apiKeyEnvVar?: string, apiKey?: string): NodeJS.ProcessEnv {
+  const allow = [
+    "PATH",
+    "Path",
+    "PATHEXT",
+    "SystemRoot",
+    "WINDIR",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "NO_COLOR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+  ];
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of allow) {
+    if (process.env[k] !== undefined) env[k] = process.env[k];
+  }
+  if (apiKey?.trim() && apiKeyEnvVar) {
+    env[apiKeyEnvVar] = apiKey.trim();
+  }
+  return env;
+}
 function killCliProcess(child: ChildProcessWithoutNullStreams, graceful: boolean): void {
+  const safeDirectKill = () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill();
+      } catch {
+        // Ignore kill error on already exited child
+      }
+    }
+  };
   if (graceful) {
+    if (child.exitCode !== null || child.signalCode !== null) return;
     try {
       child.stdin.end();
     } catch {
@@ -743,6 +793,7 @@ function killCliProcess(child: ChildProcessWithoutNullStreams, graceful: boolean
     const forceTimer = setTimeout(() => {
       killCliProcess(child, false);
     }, 1_200);
+    child.once("exit", () => clearTimeout(forceTimer));
     forceTimer.unref?.();
     return;
   }
@@ -751,18 +802,23 @@ function killCliProcess(child: ChildProcessWithoutNullStreams, graceful: boolean
   } catch {
     // Ignore
   }
-  if (process.platform === "win32" && typeof child.pid === "number" && child.exitCode === null) {
+  if (
+    process.platform === "win32" &&
+    typeof child.pid === "number" &&
+    child.exitCode === null &&
+    child.signalCode === null
+  ) {
     try {
-      execFile("taskkill", ["/T", "/F", "/PID", String(child.pid)], { windowsHide: true }, () => {});
+      // Wait for taskkill /T to walk the process tree before falling back to direct child.kill().
+      execFile("taskkill", ["/T", "/F", "/PID", String(child.pid)], { windowsHide: true }, () => {
+        safeDirectKill();
+      });
+      return;
     } catch {
-      // Fallback to child.kill() below
+      // Fallback to direct kill below if taskkill fails to launch
     }
   }
-  try {
-    child.kill();
-  } catch {
-    // Ignore kill error on already exited child
-  }
+  safeDirectKill();
 }
 
 function clearPersistentTurnTimers(turn: PersistentTurnState): void {
@@ -1014,10 +1070,7 @@ export class ClaudeAcpHost {
       evictOverflowSessions();
     }
     const args = this.buildCliArgs(opts);
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    if (opts.apiKey?.trim() && preset.apiKeyEnvVar) {
-      env[preset.apiKeyEnvVar] = opts.apiKey.trim();
-    }
+    const env = buildMinimalCliEnv(preset.apiKeyEnvVar, opts.apiKey);
     const cmd = resolveCliSpawnCommand(exe, args);
     const child = spawn(cmd.file, cmd.args, {
       env,
@@ -1123,6 +1176,9 @@ export class ClaudeAcpHost {
       session.lineBuf += chunk;
       const lines = session.lineBuf.split(/\r?\n/);
       session.lineBuf = lines.pop() ?? "";
+      if (session.lineBuf.length > MAX_CLI_LINE_BUF_CHARS) {
+        session.lineBuf = session.lineBuf.slice(session.lineBuf.length - MAX_CLI_LINE_BUF_CHARS);
+      }
       for (const line of lines) {
         handleLine(line);
       }
@@ -1132,7 +1188,8 @@ export class ClaudeAcpHost {
       if (session.pending && !session.pending.settled) {
         armTurnSilence(session.pending);
       }
-      session.stderr += typeof d === "string" ? d : session.stderrDecoder.write(d);
+      const chunk = typeof d === "string" ? d : session.stderrDecoder.write(d);
+      session.stderr = appendBoundedTail(session.stderr, chunk, MAX_CLI_STDERR_CHARS);
     });
 
     child.on("error", (err) => {
@@ -1164,8 +1221,12 @@ export class ClaudeAcpHost {
     child.on("close", (code) => {
       const stdoutTail = session.stdoutDecoder.end();
       const stderrTail = session.stderrDecoder.end();
-      if (stdoutTail) session.lineBuf += stdoutTail;
-      if (stderrTail) session.stderr += stderrTail;
+      if (stdoutTail) {
+        session.lineBuf = appendBoundedTail(session.lineBuf, stdoutTail, MAX_CLI_LINE_BUF_CHARS);
+      }
+      if (stderrTail) {
+        session.stderr = appendBoundedTail(session.stderr, stderrTail, MAX_CLI_STDERR_CHARS);
+      }
       if (session.lineBuf.trim()) {
         handleLine(session.lineBuf);
         session.lineBuf = "";
@@ -1205,6 +1266,9 @@ export class ClaudeAcpHost {
     allowEffortRetry: boolean,
     allowDeniedRetry: boolean,
   ): Promise<AttemptOutcome> {
+    if (opts.signal?.aborted) {
+      return Promise.reject(new DOMException(`${preset.label} run aborted`, "AbortError"));
+    }
     const persistent = opts.persistent!;
     const configSignature = computePersistentConfigSignature(preset, exe, opts);
     const signature = computePersistentSignature(configSignature, opts);
@@ -1314,6 +1378,11 @@ export class ClaudeAcpHost {
         emittedAnyDelta: false,
       };
 
+      if (opts.signal?.aborted) {
+        activeSession.busy = false;
+        armSessionIdleTimer(activeSession);
+        return reject(new DOMException(`${preset.label} run aborted`, "AbortError"));
+      }
       const onAbort = () => {
         if (turn.settled) return;
         turn.settled = true;
@@ -1411,11 +1480,12 @@ export class ClaudeAcpHost {
         );
       }
       return new Promise((resolve, reject) => {
-        const args = this.buildCliArgs(attemptOpts);
-        const env: NodeJS.ProcessEnv = { ...process.env };
-        if (attemptOpts.apiKey?.trim() && preset.apiKeyEnvVar) {
-          env[preset.apiKeyEnvVar] = attemptOpts.apiKey.trim();
+        if (attemptOpts.signal?.aborted) {
+          reject(new DOMException(`${preset.label} run aborted`, "AbortError"));
+          return;
         }
+        const args = this.buildCliArgs(attemptOpts);
+        const env = buildMinimalCliEnv(preset.apiKeyEnvVar, attemptOpts.apiKey);
         const cmd = resolveCliSpawnCommand(exe, args);
         const child = spawn(cmd.file, cmd.args, {
           env,
@@ -1451,7 +1521,7 @@ export class ClaudeAcpHost {
           silenceTimer = setTimeout(() => {
             silenceTimedOut = true;
             try {
-              child.kill();
+              killCliProcess(child, false);
             } catch {
               // Ignore kill error on already exited child
             }
@@ -1500,11 +1570,14 @@ export class ClaudeAcpHost {
         child.stdout.on("data", (d: Buffer | string) => {
           armSilence();
           const chunk = typeof d === "string" ? d : stdoutDecoder.write(d);
-          stdout += chunk;
+          stdout = appendBoundedTail(stdout, chunk, MAX_CLI_STDOUT_CHARS);
           if (!parseNdjsonLines) return;
           lineBuf += chunk;
           const lines = lineBuf.split(/\r?\n/);
           lineBuf = lines.pop() ?? "";
+          if (lineBuf.length > MAX_CLI_LINE_BUF_CHARS) {
+            lineBuf = lineBuf.slice(lineBuf.length - MAX_CLI_LINE_BUF_CHARS);
+          }
           for (const line of lines) {
             processNdjsonLine(line);
           }
@@ -1512,12 +1585,13 @@ export class ClaudeAcpHost {
 
         child.stderr.on("data", (d: Buffer | string) => {
           armSilence();
-          stderr += typeof d === "string" ? d : stderrDecoder.write(d);
+          const chunk = typeof d === "string" ? d : stderrDecoder.write(d);
+          stderr = appendBoundedTail(stderr, chunk, MAX_CLI_STDERR_CHARS);
         });
 
         const onAbort = () => {
           clearSilence();
-          child.kill();
+          killCliProcess(child, false);
           reject(new DOMException(`${preset.label} run aborted`, "AbortError"));
         };
         attemptOpts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -1541,11 +1615,11 @@ export class ClaudeAcpHost {
           const stdoutTail = stdoutDecoder.end();
           const stderrTail = stderrDecoder.end();
           if (stdoutTail) {
-            stdout += stdoutTail;
-            lineBuf += stdoutTail;
+            stdout = appendBoundedTail(stdout, stdoutTail, MAX_CLI_STDOUT_CHARS);
+            lineBuf = appendBoundedTail(lineBuf, stdoutTail, MAX_CLI_LINE_BUF_CHARS);
           }
           if (stderrTail) {
-            stderr += stderrTail;
+            stderr = appendBoundedTail(stderr, stderrTail, MAX_CLI_STDERR_CHARS);
           }
           if (lineBuf.trim() && parseNdjsonLines) {
             processNdjsonLine(lineBuf);
@@ -1571,7 +1645,7 @@ export class ClaudeAcpHost {
               deniedTools.size > 0 ||
               Boolean(lastToolError) ||
               /no output produced|permission.*headless mode/i.test(stderr);
-            const hasVizzardToolBlock = /```(?:vizzard_tool_call|vizzard-tool-call|tool_call)\b|<vizzard_tool_call>/i.test(
+            const hasVizzardToolBlock = /```(?:vizzard_tool_call|vizzard-tool-call)\b|<vizzard_tool_call>/i.test(
               finalText,
             );
 
@@ -1639,6 +1713,9 @@ export class ClaudeAcpHost {
     let allowDeniedRetry = true;
 
     while (true) {
+      if (currentOpts.signal?.aborted) {
+        throw new DOMException(`${preset.label} run aborted`, "AbortError");
+      }
       const outcome = await runAttempt(currentOpts, currentPrompt, allowEffortRetry, allowDeniedRetry);
       if (outcome.kind === "ok") {
         return outcome.text;
@@ -1764,8 +1841,20 @@ export class ClaudeAcpHost {
       }
     };
 
+    const streamAbort = new AbortController();
+    const onOuterAbort = () => {
+      streamAbort.abort(opts.signal?.reason ?? new DOMException("CLI stream aborted", "AbortError"));
+    };
+    if (opts.signal?.aborted) {
+      onOuterAbort();
+    } else {
+      opts.signal?.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    let streamFinished = false;
+
     void this.runPrompt({
       ...opts,
+      signal: streamAbort.signal,
       streamEvents: opts.streamEvents ?? true,
       onDelta: (delta) => {
         if (!delta) return;
@@ -1779,53 +1868,62 @@ export class ClaudeAcpHost {
       },
     })
       .then((text) => {
+        streamFinished = true;
         flushStreamingFilter(true);
         const preferredRaw = text && text.length > rawAccum.length ? text : rawAccum || text;
         queue.push({ type: "__end__", rawText: preferredRaw });
         wake();
       })
       .catch((error) => {
+        streamFinished = true;
         queue.push({ type: "__error__", error });
         wake();
       });
 
     let parsedCalls: ParsedCliToolCall[] = [];
 
-    while (true) {
-      if (queue.length === 0) {
-        await new Promise<void>((resolve) => {
-          notify = resolve;
-        });
-      }
-      const next = queue.shift();
-      if (!next) continue;
-      if (next.type === "__error__") {
-        throw next.error;
-      }
-      if (next.type === "__end__") {
-        const parsed = parseCliToolCallsFromText(next.rawText, allowedTools);
-        parsedCalls = parsed.toolCalls;
-        if (parsed.cleanText) {
-          if (emittedTextLen === 0) {
-            yield { type: "text_delta", textDelta: parsed.cleanText };
-          } else if (parsed.cleanText.length > rawAccum.length && parsed.cleanText.startsWith(rawAccum)) {
-            yield { type: "text_delta", textDelta: parsed.cleanText.slice(rawAccum.length) };
-          }
+    try {
+      while (true) {
+        if (queue.length === 0) {
+          await new Promise<void>((resolve) => {
+            notify = resolve;
+          });
         }
-        break;
+        const next = queue.shift();
+        if (!next) continue;
+        if (next.type === "__error__") {
+          throw next.error;
+        }
+        if (next.type === "__end__") {
+          const parsed = parseCliToolCallsFromText(next.rawText, allowedTools);
+          parsedCalls = parsed.toolCalls;
+          if (parsed.cleanText) {
+            if (emittedTextLen === 0) {
+              yield { type: "text_delta", textDelta: parsed.cleanText };
+            } else if (parsed.cleanText.length > rawAccum.length && parsed.cleanText.startsWith(rawAccum)) {
+              yield { type: "text_delta", textDelta: parsed.cleanText.slice(rawAccum.length) };
+            }
+          }
+          break;
+        }
+        yield next;
       }
-      yield next;
-    }
 
-    for (const tc of parsedCalls) {
-      yield {
-        type: "tool_call",
-        toolCall: {
-          id: tc.id,
-          name: tc.name,
-          input: tc.input,
-        },
-      };
+      for (const tc of parsedCalls) {
+        yield {
+          type: "tool_call",
+          toolCall: {
+            id: tc.id,
+            name: tc.name,
+            input: tc.input,
+          },
+        };
+      }
+    } finally {
+      opts.signal?.removeEventListener("abort", onOuterAbort);
+      if (!streamFinished && !streamAbort.signal.aborted) {
+        streamAbort.abort(new DOMException("CLI stream closed early", "AbortError"));
+      }
     }
 
     yield {

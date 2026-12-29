@@ -41,6 +41,13 @@ function sanitizeTorValue(val: string): string {
  * per-destination circuit isolation, strict loopback SocksPolicy, and CookieAuthentication.
  * Refuses to fall back silently when censorship bridges are explicitly requested but missing.
  */
+function quoteTorPath(rawPath: string): string {
+  const cleaned = sanitizeTorValue(rawPath);
+  const normalized = process.platform === "win32" ? cleaned.replace(/\\/g, "/") : cleaned;
+  if (!/[\s"#;\\]/.test(normalized)) return normalized;
+  return `"${normalized.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
 export function renderTorrc(opts: TorrcOptions): string {
   if (!Number.isInteger(opts.socksPort) || opts.socksPort < 1024 || opts.socksPort > 65535) {
     throw new Error(`Invalid Tor SocksPort: ${opts.socksPort}`);
@@ -56,8 +63,8 @@ export function renderTorrc(opts: TorrcOptions): string {
     `ControlPort 127.0.0.1:${opts.controlPort}`,
     "CookieAuthentication 1",
     "CookieAuthFileGroupReadable 0",
-    `CookieAuthFile ${sanitizeTorValue(opts.cookieAuthFile)}`,
-    `DataDirectory ${sanitizeTorValue(opts.dataDir)}`,
+    `CookieAuthFile ${quoteTorPath(opts.cookieAuthFile)}`,
+    `DataDirectory ${quoteTorPath(opts.dataDir)}`,
     "ClientOnly 1",
     "DNSPort 0",
     "AutomapHostsOnResolve 1",
@@ -79,7 +86,7 @@ export function renderTorrc(opts: TorrcOptions): string {
     if (opts.bridgeMode === "snowflake") {
       lines.push(
         "UseBridges 1",
-        `ClientTransportPlugin snowflake exec ${sanitizeTorValue(opts.lyrebirdPath)}`,
+        `ClientTransportPlugin snowflake exec ${quoteTorPath(opts.lyrebirdPath)}`,
         "Bridge snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.l.google.com:19302,stun:stun.antisip.com:3478,stun:stun.bluesip.net:3478,stun:stun.dus.net:3478,stun:stun.epygi.com:3478,stun:stun.sonetel.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.voys.nl:3478 utls-imitate=hellorandomizedalpn",
       );
     }

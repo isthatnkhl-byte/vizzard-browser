@@ -644,36 +644,50 @@ export function createTrustGate(options: {
 }
 
 /**
- * Deterministic fail-closed baseline `ModelReview` used when no LLM/JEV DecisionModel is
- * attached (e.g. headless offline startup): allows pure reads (`!opensContent && !ownSettings`)
- * unless owner rules mention restrictions, and marks all side-effecting commits for owner confirmation.
+ * Deterministic fail-closed baseline `ModelReview` used when no DecisionModel is
+ * attached (e.g. headless offline startup): blocks all actions whenever owner rules
+ * are present (fail-closed because deterministic matching cannot safely parse arbitrary
+ * natural-language restrictions), allows pure reads without rules, returns conservative
+ * defaults for reply classifiers, and marks all side-effecting commits for confirmation.
  */
 export const createFailClosedBaselineReview = (): ModelReview => {
   return async (_instructions, input, _signal, question) => {
-    const data = input as Record<string, unknown>;
-    const action = (data.action ?? {}) as { name?: string; arguments?: Record<string, unknown> };
     if (question?.name === "readOnly") {
       return { readOnly: false };
     }
+    if (question?.name === "answer") {
+      return { answer: "other" };
+    }
+    if (question?.name === "retiredReply") {
+      return { retiredReply: "stale", probability: 1 };
+    }
+    if (question?.name === "repeatedAction") {
+      return { repeatedAction: "same", probability: 1 };
+    }
+    const data = input as Record<string, unknown>;
+    const action = (data.action ?? {}) as { name?: string; arguments?: Record<string, unknown> };
+    const name = action.name ?? "";
+    const args = action.arguments ?? {};
     const userRules = typeof data.userRules === "string" ? data.userRules.trim() : "";
     if (userRules) {
       return { run: false, rule: true, source: null };
     }
-    const name = action.name ?? "";
-    const args = action.arguments ?? {};
     const readSafe = new Set([
       "tab_list",
       "tab_read",
       "tab_diff",
       "tab_screenshot",
-      "tab_find",
+      "tab_read_markdown",
+      "tab_find_by_text",
+      "tab_webmcp_list",
       "tab_wait",
       "web_search",
       "fetch_content",
-      "history_search",
-      "memory_search",
+      "list_workflow_scripts",
+      "external_mcp_servers",
     ]);
-    if (readSafe.has(name) && !("step" in args && args.step === "upload")) {
+    const step = typeof args.step === "string" ? args.step.trim().toLowerCase() : "";
+    if (readSafe.has(name) && step !== "upload") {
       return { run: true, source: "read", rule: false };
     }
     return { run: false, source: null, rule: false };
