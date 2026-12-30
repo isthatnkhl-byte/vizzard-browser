@@ -704,3 +704,27 @@ export function withoutSecretKeys(value: unknown, seen = new WeakSet<object>()):
   }
   return out;
 }
+
+const SECRET_TOKEN_ONLY_RE = new RegExp(TOKEN_SHAPES, "i");
+
+/**
+ * Returns true if `text` contains recognizable API/token shapes, URL userinfo credentials,
+ * auth headers, secret JSON/query assignments, or a Luhn-valid payment card number.
+ */
+export function containsSecretOrCard(text: string): boolean {
+  if (!text) return false;
+  if (
+    SECRET_TOKEN_ONLY_RE.test(text) ||
+    new RegExp(PRIVATE_USER_INFO_RE.source, "i").test(text) ||
+    new RegExp(PRIVATE_HEADER_RE.source, "i").test(text) ||
+    new RegExp(PRIVATE_JSON_SECRET_RE.source, "i").test(text) ||
+    new RegExp(PRIVATE_QUERY_RE.source, "i").test(text)
+  ) {
+    return true;
+  }
+  const cardRe = new RegExp(CARD_CANDIDATE_RE.source, "gu");
+  for (let m = cardRe.exec(text); m; m = cardRe.exec(text)) {
+    if (isLuhnCard(m[0])) return true;
+  }
+  return false;
+}

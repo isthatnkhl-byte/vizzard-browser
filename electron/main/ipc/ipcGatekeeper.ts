@@ -424,6 +424,59 @@ export function validateIpcPayload(
       validateRequestText(obj.id, { fieldName: "id", maxLength: 36 });
       return;
     }
+    case "memory:get-state":
+    case "memory:lint":
+    case "memory:export-markdown":
+    case "memory:import-markdown":
+    case "memory:reflect-now":
+      return;
+    case "favicons:resolve": {
+      const obj = assertPlainRecord(payload, channel);
+      if (obj.url !== undefined) validateRequestText(obj.url, { fieldName: "url", maxLength: 4_096, allowEmpty: true });
+      if (obj.pageUrl !== undefined) validateRequestText(obj.pageUrl, { fieldName: "pageUrl", maxLength: 4_096, allowEmpty: true });
+      if (obj.workspaceId !== undefined) validateRequestText(obj.workspaceId, { fieldName: "workspaceId", maxLength: 128, allowEmpty: true });
+      return;
+    }
+    case "memory:confirm":
+    case "memory:archive":
+    case "memory:restore":
+    case "memory:delete": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.id, { fieldName: "id", maxLength: 128 });
+      return;
+    }
+    case "memory:add": {
+      const obj = assertPlainRecord(payload, channel);
+      const allowedAreas = new Set(["about", "preferences", "people", "routines", "lessons"]);
+      if (typeof obj.area !== "string" || !allowedAreas.has(obj.area)) {
+        throw new Error("memory:add requires a valid memory area.");
+      }
+      validateRequestText(obj.text, { fieldName: "text", maxLength: 4_000 });
+      if (obj.title !== undefined) validateRequestText(obj.title, { fieldName: "title", maxLength: 120, allowEmpty: true });
+      if (obj.slug !== undefined) validateRequestText(obj.slug, { fieldName: "slug", maxLength: 48, allowEmpty: true });
+      if (obj.abstract !== undefined) validateRequestText(obj.abstract, { fieldName: "abstract", maxLength: 120, allowEmpty: true });
+      if (obj.expires !== undefined && (typeof obj.expires !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(obj.expires))) {
+        throw new Error("memory:add expires must be YYYY-MM-DD.");
+      }
+      return;
+    }
+    case "memory:update": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.id, { fieldName: "id", maxLength: 128 });
+      if (obj.text !== undefined) validateRequestText(obj.text, { fieldName: "text", maxLength: 4_000 });
+      if (obj.title !== undefined) validateRequestText(obj.title, { fieldName: "title", maxLength: 120, allowEmpty: true });
+      if (obj.abstract !== undefined) validateRequestText(obj.abstract, { fieldName: "abstract", maxLength: 120, allowEmpty: true });
+      if (obj.area !== undefined) {
+        const allowedAreas = new Set(["about", "preferences", "people", "routines", "lessons"]);
+        if (typeof obj.area !== "string" || !allowedAreas.has(obj.area)) {
+          throw new Error("memory:update requires a valid memory area.");
+        }
+      }
+      if (obj.expires !== undefined && obj.expires !== null && (typeof obj.expires !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(obj.expires))) {
+        throw new Error("memory:update expires must be YYYY-MM-DD or null.");
+      }
+      return;
+    }
     case "chat:send": {
       const obj = assertPlainRecord(payload, "chat:send");
       validateRequestText(obj.prompt, {

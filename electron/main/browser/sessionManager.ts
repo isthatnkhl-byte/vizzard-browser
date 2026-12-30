@@ -436,6 +436,7 @@ export interface SessionHookOptions {
   uiShellWcId: number;
   normalizeUserAgent: (raw: string) => string;
   nativeElectronUserAgent?: string;
+  getGoogleAuthMode?: () => GoogleAuthUserAgentMode;
   getVpnMode?: (targetSession: Session) => VpnBackendKind;
   onDownload: (event: any, item: DownloadItem, webContents: WebContents) => void;
   checkPermission?: (params: {
@@ -462,6 +463,26 @@ function extractPermissionOrigin(webContents: WebContents | null, requestingUrl?
     // Fallback
   }
   return candidate || "unknown";
+}
+
+export type GoogleAuthUserAgentMode = "chromium" | "firefox";
+
+export function getGoogleAuthUserAgentMode(
+  env: NodeJS.ProcessEnv = process.env,
+): GoogleAuthUserAgentMode {
+  return String(env.VIZZARD_GOOGLE_AUTH_MODE || "").trim().toLowerCase() === "firefox"
+    ? "firefox"
+    : "chromium";
+}
+
+export function getGoogleAuthFirefoxUserAgent(platform: NodeJS.Platform = process.platform): string {
+  if (platform === "darwin") {
+    return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0";
+  }
+  if (platform === "linux") {
+    return "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+  }
+  return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 }
 
 export function getGoogleAuthUserAgent(platform: NodeJS.Platform = process.platform): string {
@@ -638,6 +659,21 @@ function splitQuotedBrandList(raw: string): string[] {
 }
 
 /**
+ * Strips unbranded Electron/Vizzard tokens from Client Hints without fabricating "Google Chrome",
+ * keeping HTTP `Sec-CH-UA` headers consistent with unpatched `navigator.userAgentData.brands`
+ * on Google Sign-In origins.
+ */
+export function stripUnbrandedClientHintsHeader(headerName: string, rawValue: string): string {
+  const lower = headerName.toLowerCase();
+  if (lower !== "sec-ch-ua" && lower !== "sec-ch-ua-full-version-list") {
+    return rawValue;
+  }
+  return splitQuotedBrandList(rawValue)
+    .filter((item) => !/^"(?:Electron|Vizzard)";/i.test(item))
+    .join(", ");
+}
+
+/**
  * Rewrites Chromium Client Hints (`sec-ch-ua` and `sec-ch-ua-full-version-list`) so
  * unbranded Electron/Vizzard signatures do not diverge from the desktop Chrome User-Agent.
  */
@@ -775,6 +811,11 @@ export function ensureSessionHooks(
         type: "frame",
         filePath: framePreloadPath,
         matches: ["http://*/*", "https://*/*"],
+        excludeMatches: [
+          "*://accounts.google.com/*",
+          "*://*.accounts.google.com/*",
+          "*://accounts.youtube.com/*",
+        ],
       });
     }
   } catch {
@@ -878,11 +919,14 @@ export function ensureSessionHooks(
     const rawUaKey = Object.keys(reqHeaders).find((k) => k.toLowerCase() === "user-agent");
     const rawUaVal = rawUaKey && typeof reqHeaders[rawUaKey] === "string" ? String(reqHeaders[rawUaKey]) : "";
     const isMobileUa = /\b(?:Android|iPhone|iPad|Mobile)\b/i.test(rawUaVal);
-    const isFirefoxUa = /\bFirefox\/\d+/i.test(rawUaVal);
+    const isGoogleAuth = isGoogleAuthSignInUrl(details.url);
+    const googleAuthMode = opts.getGoogleAuthMode?.() ?? getGoogleAuthUserAgentMode();
+    const forceFirefoxGoogleAuth = isGoogleAuth && googleAuthMode === "firefox";
+    const isFirefoxUa = forceFirefoxGoogleAuth || /\bFirefox\/\d+/i.test(rawUaVal);
     const isYtPlayback =
       !isMobileUa &&
       !isFirefoxUa &&
-      !isGoogleAuthSignInUrl(details.url) &&
+      !isGoogleAuth &&
       (isYouTubePlaybackUrl(details.url) || isYouTubePlaybackUrl(details.referrer || ""));
 
     if (isYtPlayback) {
@@ -891,10 +935,14 @@ export function ensureSessionHooks(
         mutated[rawUaKey] = nativeElectronUa;
       }
     } else {
+      if (forceFirefoxGoogleAuth) {
+        mutated ??= { ...reqHeaders };
+        mutated[rawUaKey || "User-Agent"] = getGoogleAuthFirefoxUserAgent();
+      }
       for (const headerKey of Object.keys(reqHeaders)) {
         const lower = headerKey.toLowerCase();
         const val = reqHeaders[headerKey];
-        if (lower === "user-agent" && typeof val === "string" && /Electron|Vizzard/i.test(val)) {
+        if (lower === "user-agent" && !forceFirefoxGoogleAuth && typeof val === "string" && /Electron|Vizzard/i.test(val)) {
           mutated ??= { ...reqHeaders };
           mutated[headerKey] = opts.normalizeUserAgent(val);
         } else if (lower.startsWith("sec-ch-ua")) {
@@ -906,7 +954,9 @@ export function ensureSessionHooks(
             typeof val === "string" &&
             !isMobileUa
           ) {
-            const normalized = normalizeClientHintsHeader(lower, val, chromeFullVer);
+            const normalized = isGoogleAuth
+              ? stripUnbrandedClientHintsHeader(lower, val)
+              : normalizeClientHintsHeader(lower, val, chromeFullVer);
             if (normalized !== val) {
               mutated ??= { ...reqHeaders };
               mutated[headerKey] = normalized;

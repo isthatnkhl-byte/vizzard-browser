@@ -41,7 +41,7 @@ import {
   type MessageSearchPage,
 } from "../storage/fts";
 import { ensureSqliteThread } from "../storage/traces";
-import { requeueReadOnlyTurnFenced, TURN_READ_ONLY_RETRY_DELAY_MS } from "../core/locks";
+import { requeueReadOnlyTurnFenced } from "../core/locks";
 import { AdmissionPausedError, StepAdmissions } from "./admissions";
 import { TaskCoordinator } from "./tasks";
 import { createToolProgress, type ToolBatchOutcome } from "./toolProgress";
@@ -446,6 +446,26 @@ export interface SendMessageRunOptions {
  * Agentic Cloud Loop + `ChatRequestBuilder` + Active-Tab Injector,
  * running locally against your chosen LLM provider (Anthropic, OpenAI, Gemini, Ollama, Claude ACP).
  */
+function parseAgentReactionPrefix(raw: string): {
+  reaction?: "thumbs_up" | "salute";
+  text: string;
+  pendingPrefix: boolean;
+} {
+  const match = /^\s*\[react:(thumbs_up|salute)\]\s*/i.exec(raw);
+  if (match) {
+    return {
+      reaction: match[1].toLowerCase() as "thumbs_up" | "salute",
+      text: raw.slice(match[0].length),
+      pendingPrefix: false,
+    };
+  }
+  const trimmedStart = raw.trimStart();
+  if (trimmedStart.startsWith("[") && trimmedStart.length < 22 && !trimmedStart.includes("]")) {
+    return { text: "", pendingPrefix: true };
+  }
+  return { text: raw, pendingPrefix: false };
+}
+
 function formatUiSafeAiError(raw: string): string {
   const cleaned = raw.trim();
   const phaseMatch = /\s*\[request phase: [^\]]+\]/i.exec(cleaned);
@@ -551,6 +571,9 @@ export class AiAgentLoop {
   private liveTabPreview: LiveTabPreview | undefined;
   private status: ChatLoopState["status"] = "idle";
   private error: string | undefined;
+  private retryCountdownSec = 0;
+  private retryTotalSec = 0;
+  private retryReason: string | undefined;
   private activeAbort: AbortController | null = null;
   private activeTurnId: string | null = null;
   private readonly subagentAborts = new Map<string, AbortController>();
@@ -1049,6 +1072,9 @@ export class AiAgentLoop {
       sessionId: this.sessionId,
       status: this.status,
       error: this.error,
+      ...(this.retryCountdownSec > 0 ? { retryCountdownSec: this.retryCountdownSec } : {}),
+      ...(this.retryCountdownSec > 0 && this.retryTotalSec > 0 ? { retryTotalSec: this.retryTotalSec } : {}),
+      ...(this.retryCountdownSec > 0 && this.retryReason ? { retryReason: this.retryReason } : {}),
       activeTabId: this.tabPool.getActiveTabId(),
       messages: this.messages,
       sessions,
@@ -1628,13 +1654,14 @@ export class AiAgentLoop {
     const turnId = crypto.randomUUID();
     const userTimestamp = Date.now();
     this.coordinatorGuard.incrementRevision([userMsgId]);
-    this.messages.push({
+    const userMsg: ChatMessageView = {
       id: userMsgId,
       role: "user",
       text: trimmed,
       ...(attachments ? { attachments } : {}),
       timestamp: userTimestamp,
-    });
+    };
+    this.messages.push(userMsg);
     this.persistSqlMessage({
       id: userMsgId,
       role: "user",
@@ -2009,7 +2036,20 @@ export class AiAgentLoop {
             stableCache: ctx.stableCache,
             moveOwnerFirst: ctx.moveOwnerFirst,
             onTextDelta: (accumulated) => {
-              assistantMsg.text = accumulated;
+              if (step === 0) {
+                const parsed = parseAgentReactionPrefix(accumulated);
+                if (parsed.reaction) {
+                  const latestUser = [...this.messages].reverse().find((m) => m.role === "user");
+                  if (latestUser && !latestUser.reaction) {
+                    latestUser.reaction = parsed.reaction;
+                    this.publish();
+                  }
+                }
+                if (parsed.pendingPrefix) return;
+                assistantMsg.text = parsed.text;
+              } else {
+                assistantMsg.text = accumulated;
+              }
               emitLightweightStreamUpdate(false);
             },
             onThinkingDelta: (accumulatedThinking) => {
@@ -2024,23 +2064,97 @@ export class AiAgentLoop {
           trailingStreamTimer = null;
         }
         const idx = this.messages.indexOf(assistantMsg);
-        if (idx !== -1 && !assistantMsg.text && !assistantMsg.toolCalls?.length) {
-          this.messages.splice(idx, 1);
-          this.publish();
-        } else {
-          assistantMsg.streaming = false;
-        }
-
-        const failure = modelFailure(err instanceof Error ? err.message : String(err));
-        const isTransient =
+        const rawErrMsg = err instanceof Error ? err.message : String(err);
+        const failure = modelFailure(rawErrMsg);
+        const isRateOrQuota429 =
           failure.kind === "rate_limited" ||
-          failure.kind === "timeout" ||
-          failure.kind === "unavailable";
+          failure.kind === "quota_exhausted" ||
+          /\b(?:429|RESOURCE_EXHAUSTED)\b/i.test(rawErrMsg);
+        const isBillingHardStop =
+          !isRateOrQuota429 &&
+          /\b(?:HTTP\s*402|payment required|account suspended|credit balance is too low|insufficient funds|billing account (?:is )?(?:disabled|closed|inactive))\b/i.test(
+            rawErrMsg,
+          );
+        const isPermanentFailure =
+          failure.kind === "authentication" ||
+          failure.kind === "permission" ||
+          failure.kind === "tools_unsupported" ||
+          failure.kind === "context_too_large" ||
+          isBillingHardStop ||
+          (failure.kind === "invalid_request" && !/\b(?:429|5\d{2}|RESOURCE_EXHAUSTED|timeout|overloaded)\b/i.test(rawErrMsg));
+        const isSuddenDrop =
+          /\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|terminated|fetch failed|timed out|timeout|stream (?:closed|aborted|ended|reset)|overloaded|RESOURCE_EXHAUSTED|HTTP\s*(?:429|500|502|503|504|529))\b/i.test(
+            rawErrMsg,
+          );
+        const shouldRetryCall =
+          !signal.aborted &&
+          !isPermanentFailure &&
+          (isRateOrQuota429 ||
+            failure.kind === "timeout" ||
+            failure.kind === "unavailable" ||
+            failure.kind === "unknown" ||
+            isSuddenDrop);
 
-        if (isTransient && !hasCommittedSideEffect && !signal.aborted && !assistantMsg.text) {
+        if (shouldRetryCall) {
           const activeTurnId = this.activeTurnId;
           const activeLease = activeTurnId ? this.threadQueue?.getActiveLease(activeTurnId) : undefined;
-          if (this.database && !this.database.isClosed() && activeTurnId && activeLease) {
+          const reasonLabel =
+            failure.kind === "rate_limited" ||
+            failure.kind === "quota_exhausted" ||
+            /\b429\b|RESOURCE_EXHAUSTED|quota|rate.?limit/i.test(rawErrMsg)
+              ? "Model quota exhausted"
+              : failure.kind === "timeout"
+                ? "Request timed out"
+                : failure.kind === "unavailable"
+                  ? "Provider unavailable"
+                  : "Model stopped suddenly";
+
+          if (readOnlyRetries < 5) {
+            // Drop the incomplete assistant bubble from this failed provider call (zero tool calls ran for it).
+            if (idx !== -1 && !assistantMsg.toolCalls?.length) {
+              this.messages.splice(idx, 1);
+            } else {
+              assistantMsg.streaming = false;
+            }
+            readOnlyRetries += 1;
+            // Progressive linear backoff: 5s, 10s, 15s, 20s, 25s across up to 5 retries
+            const waitMs =
+              runOpts?.retryDelayMs !== undefined
+                ? runOpts.retryDelayMs
+                : readOnlyRetries * 5_000;
+            if (waitMs > 0) {
+              if (waitMs >= 1000) {
+                const totalSec = Math.ceil(waitMs / 1000);
+                this.retryTotalSec = totalSec;
+                this.retryReason = reasonLabel;
+                try {
+                  for (let rem = totalSec; rem >= 1; rem -= 1) {
+                    if (signal.aborted) break;
+                    this.retryCountdownSec = rem;
+                    this.publish();
+                    const stepMs = rem === 1 ? waitMs - (totalSec - 1) * 1000 : 1000;
+                    await delayAbortable(Math.max(1, stepMs), signal);
+                  }
+                } finally {
+                  this.retryCountdownSec = 0;
+                  this.retryTotalSec = 0;
+                  this.retryReason = undefined;
+                  this.publish();
+                }
+              } else {
+                await delayAbortable(waitMs, signal);
+              }
+            }
+            if (signal.aborted) throw err;
+            step -= 1;
+            continue;
+          }
+
+          if (!hasCommittedSideEffect && this.database && !this.database.isClosed() && activeTurnId && activeLease) {
+            if (idx !== -1 && !assistantMsg.text && !assistantMsg.toolCalls?.length) {
+              this.messages.splice(idx, 1);
+              this.publish();
+            }
             const requeued = this.database.transactionSync((tx) =>
               requeueReadOnlyTurnFenced(tx, {
                 turnId: activeTurnId,
@@ -2053,18 +2167,19 @@ export class AiAgentLoop {
               return;
             }
           }
-          if (readOnlyRetries < 1) {
-            readOnlyRetries += 1;
-            const waitMs = runOpts?.retryDelayMs ?? Math.min(250, TURN_READ_ONLY_RETRY_DELAY_MS);
-            if (waitMs > 0) {
-              await delayAbortable(waitMs, signal);
-            }
-            step -= 1;
-            continue;
-          }
+        }
+
+        if (idx !== -1 && !assistantMsg.text && !assistantMsg.toolCalls?.length) {
+          this.messages.splice(idx, 1);
+          this.publish();
+        } else {
+          assistantMsg.streaming = false;
         }
         throw err;
       }
+
+      // Reset per-step transient retry budget after a successful provider response
+      readOnlyRetries = 0;
 
       if (trailingStreamTimer) {
         clearTimeout(trailingStreamTimer);
@@ -2074,6 +2189,19 @@ export class AiAgentLoop {
       assistantMsg.streaming = false;
       assistantMsg.modelUsed = modelReply.model ?? ai.model;
       assistantMsg.thinkingText = modelReply.thinkingText || assistantMsg.thinkingText;
+
+      let stepReaction: "thumbs_up" | "salute" | undefined;
+      if (step === 0 && modelReply.text) {
+        const parsedReply = parseAgentReactionPrefix(modelReply.text);
+        if (parsedReply.reaction) {
+          stepReaction = parsedReply.reaction;
+          const latestUser = [...this.messages].reverse().find((m) => m.role === "user");
+          if (latestUser) {
+            latestUser.reaction = parsedReply.reaction;
+          }
+          modelReply = { ...modelReply, text: parsedReply.text };
+        }
+      }
 
       if (modelReply.text.trim().length > 0) {
         this.coordinatorGuard.markReplied();
@@ -2152,7 +2280,25 @@ export class AiAgentLoop {
         startedAt: Date.now(),
       }));
 
-      assistantMsg.text = modelReply.text;
+      const trimmedStepText = modelReply.text.trim();
+      if (step === 0 && (stepReaction || trimmedStepText.length > 0) && trimmedStepText.length > 0 && trimmedStepText.length <= 180) {
+        const msgIdx = this.messages.indexOf(assistantMsg);
+        const ackMsg: ChatMessageView = {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          text: trimmedStepText,
+          isAck: true,
+          timestamp: Date.now(),
+        };
+        if (msgIdx !== -1) {
+          this.messages.splice(msgIdx, 0, ackMsg);
+        } else {
+          this.messages.push(ackMsg);
+        }
+        assistantMsg.text = "";
+      } else {
+        assistantMsg.text = modelReply.text;
+      }
       assistantMsg.toolCalls = toolLogs;
       this.publish();
 
@@ -2880,7 +3026,12 @@ export class AiAgentLoop {
 
     const [taskRecords, recalledBrief, mcpSnap, activeRead] = await Promise.all([
       this.tasks?.read ? this.tasks.read().catch(() => []) : Promise.resolve([]),
-      !opts?.memoryBrief && this.recallMemory && stepNum === 0 && rawPrompt.trim() && !skipScreenshotForCasualTurn
+      !opts?.memoryBrief &&
+      this.recallMemory &&
+      !this.isActiveIncognito() &&
+      stepNum === 0 &&
+      rawPrompt.trim() &&
+      !skipScreenshotForCasualTurn
         ? this.recallMemory(rawPrompt, opts?.threadId || this.sessionId, signal).catch(() => null)
         : Promise.resolve(null),
       this.collectMcpSnapshot(opts?.mcpCacheKey, rawPrompt),

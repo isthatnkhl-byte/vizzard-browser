@@ -1225,6 +1225,21 @@ export class BrowserControlMcpServer {
     );
 
     server.registerTool(
+      "mark_workflow_script",
+      {
+        title: "Mark workflow script worked or stale",
+        description: "After running a saved script, judge whether it achieved its real purpose: mark `worked` to keep it active or `stale` to immediately scrape it out.",
+        inputSchema: {
+          name: z.string().min(1).max(128),
+          outcome: z.enum(["worked", "stale"]),
+          reason: z.string().max(400).optional(),
+        },
+        annotations: actionAnnotations,
+      },
+      async (args) => execute("mark_workflow_script", args),
+    );
+
+    server.registerTool(
       "save_agent_skill",
       {
         title: "Save reusable /command skill",

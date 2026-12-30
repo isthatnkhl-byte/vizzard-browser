@@ -53,6 +53,8 @@ export function shouldDisableBackgroundThrottling(state: {
   return state.visible || state.inPip || state.audible || state.agentControlled || state.loading;
 }
 import {
+  getGoogleAuthFirefoxUserAgent,
+  getGoogleAuthUserAgentMode,
   getNativeElectronUserAgent,
   isGoogleAuthSignInUrl,
   isYouTubePlaybackUrl,
@@ -279,13 +281,71 @@ async function readFaviconStreamBounded(res: Response, maxBytes: number): Promis
   return total > 0 ? Buffer.concat(chunks, total) : null;
 }
 
-async function resolveFaviconToDataUrl(
+function sniffFaviconMimeType(buf: Buffer, rawContentType: string, urlPath: string): string | null {
+  const ct = (rawContentType || "").split(";")[0].trim().toLowerCase();
+  if (/^image\/(?:png|jpeg|jpg|webp|gif|avif|x-icon|vnd\.microsoft\.icon|ico|icon|svg\+xml)$/.test(ct)) {
+    if (ct === "image/jpg") return "image/jpeg";
+    if (ct === "image/ico" || ct === "image/icon") return "image/x-icon";
+    return ct;
+  }
+  if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00) {
+    return "image/x-icon";
+  }
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return "image/png";
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (buf.length >= 4 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+    return "image/gif";
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp";
+  }
+  const headText = buf.subarray(0, Math.min(buf.length, 256)).toString("utf8").trimStart();
+  if (/^(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(headText) || /\.svg(?:[?#]|$)/i.test(urlPath)) {
+    if (/<svg[\s>]/i.test(buf.toString("utf8"))) return "image/svg+xml";
+  }
+  if (/\.ico(?:[?#]|$)/i.test(urlPath) && (!ct || ct.includes("octet-stream"))) {
+    return "image/x-icon";
+  }
+  return null;
+}
+
+export function getCachedFaviconForPage(
+  pageUrl: string,
+  workspaceId?: string,
+): string | undefined {
+  if (!pageUrl) return undefined;
+  const ws = workspaceId ?? "default";
+  const direct = faviconDataCache.get(`${ws}::${pageUrl}`);
+  if (direct) return direct;
+  try {
+    const parsed = new URL(pageUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    const byIco = faviconDataCache.get(`${ws}::${parsed.origin}/favicon.ico`);
+    if (byIco) return byIco;
+    const host = parsed.hostname.replace(/^www\./i, "");
+    if (host) {
+      const byS2 = faviconDataCache.get(
+        `${ws}::https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64`,
+      );
+      if (byS2) return byS2;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export async function resolveFaviconToDataUrl(
   rawUrl: string,
   opts?: { sessionFetch?: typeof fetch; vpnActive?: boolean; isIncognito?: boolean; workspaceId?: string },
 ): Promise<string | undefined> {
   if (!rawUrl) return undefined;
   if (rawUrl.startsWith("data:")) {
-    return /^data:image\/(?:png|jpeg|jpg|webp|gif|x-icon|vnd\.microsoft\.icon);base64,/i.test(rawUrl)
+    return /^data:image\/(?:png|jpeg|jpg|webp|gif|avif|x-icon|vnd\.microsoft\.icon|ico|icon|svg\+xml);base64,/i.test(rawUrl)
       ? rawUrl
       : undefined;
   }
@@ -297,47 +357,74 @@ async function resolveFaviconToDataUrl(
   // Never fall back to unproxied net.fetch (prevents bypassing workspace Tor/VPN/Kill Switch).
   if (!opts?.sessionFetch) return undefined;
   const fetcher = opts.sessionFetch;
-  let currentUrl = rawUrl;
   try {
-    for (let hop = 0; hop <= 3; hop += 1) {
-      const check = await assertPublicAgentUrl(currentUrl, { vpnActive: opts?.vpnActive });
-      if (!check.ok) return undefined;
-      const res = await fetcher(check.url.href, {
-        redirect: "manual",
-        credentials: "omit",
-        signal: AbortSignal.timeout(5000),
-      } as RequestInit);
-      if (res.status >= 300 && res.status < 400) {
-        const loc = res.headers.get("location");
-        await res.body?.cancel().catch(() => {});
-        if (!loc || hop === 3) return undefined;
-        currentUrl = new URL(loc, check.url.href).href;
-        continue;
-      }
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
-        return undefined;
-      }
-      const contentType = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-      if (!/^image\/(?:png|jpeg|jpg|webp|gif|x-icon|vnd\.microsoft\.icon)$/.test(contentType)) {
-        await res.body?.cancel().catch(() => {});
-        return undefined;
-      }
-      const buf = await readFaviconStreamBounded(res, 512 * 1024);
-      if (!buf) return undefined;
-      const dataUrl = `data:${contentType};base64,${buf.toString("base64")}`;
-      if (!opts?.isIncognito) {
-        if (faviconDataCache.size >= 512) {
-          faviconDataCache.clear();
-        }
-        faviconDataCache.set(cacheKey, dataUrl);
-      }
-      return dataUrl;
+    const check = await assertPublicAgentUrl(rawUrl, { vpnActive: opts?.vpnActive });
+    if (!check.ok) return undefined;
+    // Electron's session.fetch rejects redirect:"manual" with "Redirect was cancelled",
+    // so follow redirects inside the workspace session and validate the final landed URL before reading.
+    const res = await fetcher(check.url.href, {
+      redirect: "follow",
+      credentials: "omit",
+      signal: AbortSignal.timeout(6000),
+    } as RequestInit);
+    const finalUrl = res.url || check.url.href;
+    const finalCheck = await assertPublicAgentUrl(finalUrl, { vpnActive: opts?.vpnActive });
+    if (!finalCheck.ok) {
+      await res.body?.cancel().catch(() => {});
+      return undefined;
     }
-    return undefined;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return undefined;
+    }
+    const buf = await readFaviconStreamBounded(res, 512 * 1024);
+    if (!buf) return undefined;
+    const mimeType = sniffFaviconMimeType(buf, res.headers.get("content-type") || "", finalCheck.url.pathname);
+    if (!mimeType) return undefined;
+    const dataUrl = `data:${mimeType};base64,${buf.toString("base64")}`;
+    if (!opts?.isIncognito) {
+      if (faviconDataCache.has(cacheKey)) {
+        faviconDataCache.delete(cacheKey);
+      } else if (faviconDataCache.size >= 128) {
+        const oldestKey = faviconDataCache.keys().next().value;
+        if (oldestKey !== undefined) faviconDataCache.delete(oldestKey);
+      }
+      faviconDataCache.set(cacheKey, dataUrl);
+    }
+    return dataUrl;
   } catch {
     return undefined;
   }
+}
+
+export async function resolveFaviconForPage(
+  input: { url?: string; pageUrl?: string },
+  opts?: { sessionFetch?: typeof fetch; vpnActive?: boolean; isIncognito?: boolean; workspaceId?: string },
+): Promise<string | undefined> {
+  const candidates: string[] = [];
+  if (input.url) candidates.push(input.url);
+  if (input.pageUrl) {
+    try {
+      const parsed = new URL(input.pageUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        candidates.push(`${parsed.origin}/favicon.ico`);
+        const host = parsed.hostname.replace(/^www\./i, "");
+        if (host) {
+          candidates.push(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64`);
+        }
+      }
+    } catch {
+      // Ignore malformed pageUrl
+    }
+  }
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    const dataUrl = await resolveFaviconToDataUrl(candidate, opts);
+    if (dataUrl) return dataUrl;
+  }
+  return undefined;
 }
 
 export class TabRuntime {
@@ -429,6 +516,7 @@ export class TabRuntime {
   private previewGeneration = 0;
   private cachedPreviewAt = 0;
   private previewCaptureInFlight: Promise<string | undefined> | null = null;
+  private previewCaptureTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: {
     id: string;
@@ -685,6 +773,7 @@ export class TabRuntime {
     this.isLoading = false;
     this.lastAppliedVisible = null;
     this.lastAppliedBounds = null;
+    this.clearCachedPreview();
 
     try {
       this.getWindow().contentView.removeChildView(viewToClose);
@@ -786,9 +875,11 @@ export class TabRuntime {
     const mode = this.getSettings().mobileEmulation ?? "none";
     if (mode !== "none") return;
     const desiredUa =
-      isYouTubePlaybackUrl(targetUrl) && !isGoogleAuthSignInUrl(targetUrl)
-        ? this.nativeElectronUserAgent || this.chromeUserAgent
-        : this.chromeUserAgent;
+      isGoogleAuthSignInUrl(targetUrl) && getGoogleAuthUserAgentMode() === "firefox"
+        ? getGoogleAuthFirefoxUserAgent()
+        : isYouTubePlaybackUrl(targetUrl) && !isGoogleAuthSignInUrl(targetUrl)
+          ? this.nativeElectronUserAgent || this.chromeUserAgent
+          : this.chromeUserAgent;
     if (desiredUa && wc.getUserAgent() !== desiredUa) {
       wc.setUserAgent(desiredUa);
     }
@@ -1110,7 +1201,9 @@ export class TabRuntime {
               ? "PDF Studio"
               : page === "reader"
                 ? "File Reader"
-                : `${page.charAt(0).toUpperCase()}${page.slice(1)}`;
+                : page === "memory"
+                  ? "Memory"
+                  : `${page.charAt(0).toUpperCase()}${page.slice(1)}`;
       this.isLoading = false;
       this.faviconUrl = undefined;
       this.faviconSourceUrl = undefined;
@@ -1882,6 +1975,10 @@ export class TabRuntime {
     });
     wc.on("did-start-navigation", (_ev, navUrl, isInPlace, isMainFrame) => {
       if (!isMainFrame || isInPlace) return;
+      if (this.previewCaptureTimer) {
+        clearTimeout(this.previewCaptureTimer);
+        this.previewCaptureTimer = null;
+      }
       this.clearCachedPreview();
       if (!navUrl || navUrl === "about:blank" || navUrl.startsWith("vizzard://") || navUrl.startsWith("browzzer://")) {
         this.clearTopTheme(true);
@@ -1893,6 +1990,10 @@ export class TabRuntime {
     if (this.released) return;
     this.released = true;
     this.clearTopThemeTimer();
+    if (this.previewCaptureTimer) {
+      clearTimeout(this.previewCaptureTimer);
+      this.previewCaptureTimer = null;
+    }
     this.agentDOM?.dispose();
     await this.tabListenerService.cleanup();
     try {
@@ -2140,7 +2241,7 @@ export class TabRuntime {
       this.onSnapshotChanged();
     });
 
-    const updateFaviconFromSource = (rawFaviconUrl: string) => {
+    const updateFaviconFromSource = (rawFaviconUrl: string, fallbacks: string[] = []) => {
       if (!rawFaviconUrl || rawFaviconUrl === this.faviconSourceUrl || this.released) return;
       this.faviconSourceUrl = rawFaviconUrl;
       const isIncog = isIncognitoWorkspace(this.workspaceId);
@@ -2153,14 +2254,23 @@ export class TabRuntime {
         isIncog ||
         Boolean(wsNetCfg?.vpnMode && wsNetCfg.vpnMode !== "off") ||
         wsNetCfg?.proxyMode === "manual";
-      void resolveFaviconToDataUrl(rawFaviconUrl, {
+      const opts = {
         sessionFetch: sesFetch,
         vpnActive: wsVpnActive,
         isIncognito: isIncog,
         workspaceId: this.workspaceId,
-      }).then((dataUrl) => {
+      };
+      void (async () => {
+        const tried = new Set<string>();
+        for (const candidate of [rawFaviconUrl, ...fallbacks]) {
+          if (!candidate || tried.has(candidate)) continue;
+          tried.add(candidate);
+          const dataUrl = await resolveFaviconToDataUrl(candidate, opts);
+          if (dataUrl) return dataUrl;
+        }
+        return resolveFaviconForPage({ pageUrl: this.url }, opts);
+      })().then((dataUrl) => {
         if (this.released || this.faviconSourceUrl !== rawFaviconUrl) return;
-        // Never fall back to raw remote favicon URLs (prevents UI/overlay ambient fetches bypassing workspace Tor/VPN).
         if (dataUrl && dataUrl !== this.faviconUrl) {
           this.faviconUrl = dataUrl;
           this.onSnapshotChanged();
@@ -2249,11 +2359,15 @@ export class TabRuntime {
         !isIncognitoWorkspace(this.workspaceId) &&
         !this.agentDOM.isPrivateDocumentLocked()
       ) {
-        setTimeout(() => {
+        if (this.previewCaptureTimer) {
+          clearTimeout(this.previewCaptureTimer);
+        }
+        this.previewCaptureTimer = setTimeout(() => {
+          this.previewCaptureTimer = null;
           if (!this.released && this.lastAppliedVisible === true) {
-            void this.capturePreview({ force: true });
+            void this.capturePreview({ maxAgeMs: 4000 });
           }
-        }, 180);
+        }, 350);
       }
     });
 
@@ -2309,7 +2423,7 @@ export class TabRuntime {
       if (this.isInternalPage() || favicons.length === 0) return;
       const preferred = pickPreferredFaviconUrl(favicons);
       if (preferred) {
-        updateFaviconFromSource(preferred);
+        updateFaviconFromSource(preferred, favicons.filter((u) => u !== preferred));
       }
     });
 
@@ -2346,6 +2460,11 @@ export class TabRuntime {
       this.title = nextTitle;
       if (urlChanged) {
         this.recordNavEntry(navUrl);
+        applyTabWebRtcPolicy(wc, {
+          workspaceId: this.workspaceId,
+          networkConfig: this.getSettings().networkConfig,
+          url: navUrl,
+        });
       }
       this.onNavigationCommitted(this.id, navUrl, nextTitle);
       if (urlChanged) {
@@ -2720,13 +2839,14 @@ export class TabPoolManager {
             return { action: "deny" };
           }
           if (decision.openAsPopup) {
+            const skipPreload = isGoogleAuthSignInUrl(url);
             return {
               action: "allow",
               overrideBrowserWindowOptions: buildPopupBrowserWindowOptions({
                 width: decision.width,
                 height: decision.height,
                 session: rt.view?.webContents.session,
-                preload: this.tabPreloadPath,
+                ...(skipPreload ? {} : { preload: this.tabPreloadPath }),
               }),
             };
           }
@@ -2741,11 +2861,21 @@ export class TabPoolManager {
             rt.workspaceId,
             this.getSettings(rt.workspaceId).networkConfig,
           );
+          const popupUrl = details?.url || "";
+          const isGoogleAuthPopup = isGoogleAuthSignInUrl(popupUrl);
+          const openerUa = rt.view && !rt.view.webContents.isDestroyed()
+            ? rt.view.webContents.getUserAgent()
+            : "";
+          const popupUserAgent = isGoogleAuthPopup
+            ? getGoogleAuthUserAgentMode() === "firefox"
+              ? getGoogleAuthFirefoxUserAgent()
+              : rt.userAgent || sanitizeDesktopChromeUserAgent(openerUa)
+            : openerUa || rt.userAgent;
           attachPopupWindowHandlers(childWindow, {
-            initialUrl: details?.url,
-            userAgent: rt.userAgent,
+            initialUrl: popupUrl,
+            userAgent: popupUserAgent,
             session: rt.view?.webContents.session,
-            preload: this.tabPreloadPath,
+            ...(isGoogleAuthPopup ? {} : { preload: this.tabPreloadPath }),
             webrtcStrict: strict,
             onTrackPopupWebContents: (popupWc) => {
               let set = this.popupWcByWorkspace.get(rt.workspaceId);
@@ -3159,7 +3289,7 @@ export class TabPoolManager {
       [...visibleIds].map(async (id) => {
         const tab = this.tabs.get(id);
         if (!tab || tab.isInternalPage()) return;
-        const dataUrl = await tab.capturePreview({ force: true }).catch(() => null);
+        const dataUrl = await tab.capturePreview({ maxAgeMs: 3000 }).catch(() => null);
         if (dataUrl) {
           thumbnails[id] = dataUrl;
         }
@@ -3953,7 +4083,7 @@ export class TabPoolManager {
 
   applyWebRtcPolicyForWorkspace(workspaceId: string, strict: boolean): void {
     const effectiveStrict = isIncognitoWorkspace(workspaceId) ? true : strict;
-    const netCfg = this.getSettings().networkConfig;
+    const netCfg = this.getSettings(workspaceId).networkConfig;
     for (const tab of this.tabs.values()) {
       if (tab.workspaceId === workspaceId && tab.view) {
         if (!effectiveStrict) {

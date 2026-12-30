@@ -238,11 +238,13 @@ export function shouldUseStrictWebRtc(
   networkConfig?: WorkspaceNetworkConfig,
 ): boolean {
   if (isIncognitoWorkspace(workspaceId)) return true;
-  if (networkConfig?.vpnWebRtcStrict === true) {
-    return true;
+  const tunnelOrProxyActive =
+    Boolean(networkConfig?.vpnMode && networkConfig.vpnMode !== "off") ||
+    networkConfig?.proxyMode === "manual";
+  if (!tunnelOrProxyActive) {
+    return false;
   }
-  return Boolean(networkConfig?.vpnMode && networkConfig.vpnMode !== "off") &&
-    networkConfig?.vpnWebRtcStrict !== false;
+  return networkConfig?.vpnWebRtcStrict !== false;
 }
 
 const REALTIME_CALL_HOST_RE =

@@ -74,15 +74,17 @@ export function buildCursorOverlayScript(opts: CursorOverlayScriptOptions): stri
     #__vz-ai-cursor-root{position:fixed;left:0;top:0;z-index:2147483647;pointer-events:none;will-change:transform;}
     #__vz-ai-cursor-root .__vz-ripple{position:absolute;left:2px;top:2px;width:28px;height:28px;border-radius:999px;opacity:0;pointer-events:none;}
     #__vz-ai-cursor-root .__vz-pointer-svg{display:block;filter:drop-shadow(0 2px 6px rgba(0,0,0,0.48));}
-    #__vz-ai-cursor-root .__vz-avatar{position:absolute;left:16px;top:18px;width:56px;height:56px;border-radius:999px;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 32% 24%,rgba(30,41,59,0.94),rgba(9,13,22,0.97));border:2.5px solid var(--vz-c,#3b82f6);box-shadow:0 8px 22px rgba(0,0,0,0.48),0 0 16px color-mix(in srgb,var(--vz-c,#3b82f6) 52%,transparent);overflow:hidden;transform-origin:center;animation:__vzAvatarFloat 2.4s ease-in-out infinite;}
+    #__vz-ai-cursor-root .__vz-avatar{position:absolute;left:16px;top:18px;width:56px;height:56px;border-radius:999px;display:flex;align-items:center;justify-content:center;background:#ffffff;border:2.5px solid var(--vz-c,#3b82f6);box-shadow:0 8px 22px rgba(0,0,0,0.34),0 0 0 1px rgba(15,23,42,0.12);overflow:hidden;transform-origin:center;transition:background-color 140ms ease,box-shadow 140ms ease;animation:__vzAvatarFloat 2.4s ease-in-out infinite;}
+    #__vz-ai-cursor-root .__vz-avatar[data-surface="dark"]{background:#ffffff;box-shadow:0 8px 24px rgba(0,0,0,0.52),0 0 0 1px rgba(255,255,255,0.22);}
+    #__vz-ai-cursor-root .__vz-avatar[data-surface="light"]{background:#f8fafc;box-shadow:0 8px 20px rgba(15,23,42,0.2),0 0 0 1px rgba(15,23,42,0.14);}
     #__vz-ai-cursor-root .__vz-avatar[data-activity="clicking"]{animation:__vzClickBounce 0.34s cubic-bezier(0.22,1,0.36,1);}
     #__vz-ai-cursor-root .__vz-orbit-ring{position:absolute;inset:2px;border-radius:999px;border:1.5px dashed transparent;pointer-events:none;opacity:0;}
     #__vz-ai-cursor-root .__vz-avatar[data-activity="thinking"] .__vz-orbit-ring,
     #__vz-ai-cursor-root .__vz-avatar[data-activity="searching"] .__vz-orbit-ring,
     #__vz-ai-cursor-root .__vz-avatar[data-activity="typing"] .__vz-orbit-ring,
-    #__vz-ai-cursor-root .__vz-avatar[data-activity="reading"] .__vz-orbit-ring{opacity:0.75;border-top-color:var(--vz-c,#3b82f6);border-right-color:rgba(255,255,255,0.45);animation:__vzOrbitSpin 1.8s linear infinite;}
+    #__vz-ai-cursor-root .__vz-avatar[data-activity="reading"] .__vz-orbit-ring{opacity:0.75;border-top-color:var(--vz-c,#3b82f6);border-right-color:rgba(15,23,42,0.22);animation:__vzOrbitSpin 1.8s linear infinite;}
     #__vz-ai-cursor-root .__vz-3d-frame{width:100%;height:100%;object-fit:cover;object-position:center 38%;transform:scale(1.12);display:block;pointer-events:none;border-radius:999px;}
-    #__vz-ai-cursor-root .__vz-fallback-orb{font:700 19px/1 system-ui,-apple-system,sans-serif;color:#ffffff;letter-spacing:-0.02em;text-shadow:0 2px 8px rgba(0,0,0,0.5);}
+    #__vz-ai-cursor-root .__vz-fallback-orb{font:700 19px/1 system-ui,-apple-system,sans-serif;color:#0f172a;letter-spacing:-0.02em;}
   `.replace(/\s+/g, " ").trim();
 
   const innerHtml = `
@@ -129,9 +131,61 @@ export function buildCursorOverlayScript(opts: CursorOverlayScriptOptions): stri
     if (arrow) arrow.setAttribute('fill', col);
 
     const avatar = root.querySelector('.__vz-avatar');
+    const parseColorLum = (raw) => {
+      if (!raw || raw === 'transparent') return null;
+      const m = raw.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/i);
+      if (!m) return null;
+      const a = m[4] === undefined ? 1 : Number(m[4]);
+      if (!Number.isFinite(a) || a < 0.15) return null;
+      const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+      return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+    };
+    const sampleSurface = (px, py) => {
+      try {
+        const vw = Math.max(1, window.innerWidth || 1);
+        const vh = Math.max(1, window.innerHeight || 1);
+        const radius = 28;
+        const pts = [
+          [px, py],
+          [px - radius, py],
+          [px + radius, py],
+          [px, py - radius],
+          [px, py + radius],
+        ];
+        const samples = [];
+        for (let i = 0; i < pts.length; i++) {
+          const sx = Math.max(0, Math.min(vw - 1, Math.round(pts[i][0])));
+          const sy = Math.max(0, Math.min(vh - 1, Math.round(pts[i][1])));
+          const stack = typeof document.elementsFromPoint === 'function' ? document.elementsFromPoint(sx, sy) : [];
+          let found = null;
+          for (let j = 0; j < stack.length; j++) {
+            const el = stack[j];
+            if (!el || el.id === ROOT_ID || el.id === '__vz-control-popup-host' || (el.closest && el.closest('#' + ROOT_ID + ', #__vz-control-popup-host'))) continue;
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const lum = parseColorLum(window.getComputedStyle(cur).backgroundColor);
+              if (lum !== null) { found = lum; break; }
+              cur = cur.parentElement;
+            }
+            if (found !== null) break;
+          }
+          if (found !== null) samples.push(found);
+        }
+        if (samples.length === 0) {
+          const rootBg = parseColorLum(window.getComputedStyle(document.body || document.documentElement).backgroundColor);
+          if (rootBg !== null) return rootBg < 0.45 ? 'dark' : 'light';
+          return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        const avg = samples.reduce((acc, v) => acc + v, 0) / samples.length;
+        return avg < 0.45 ? 'dark' : 'light';
+      } catch {
+        return 'light';
+      }
+    };
     if (avatar) {
       avatar.style.borderColor = col;
       avatar.setAttribute('data-activity', act);
+      avatar.setAttribute('data-surface', sampleSurface(tx, ty));
     }
 
     const w = window;

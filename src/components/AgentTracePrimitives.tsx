@@ -367,6 +367,8 @@ export function mergeConsecutiveAssistantMessages(
       prev &&
       prev.role === "assistant" &&
       msg.role === "assistant" &&
+      !prev.isAck &&
+      !msg.isAck &&
       !prev.text.trim() &&
       !prev.presentation;
     if (prevIsMergeableStep) {
@@ -1960,6 +1962,25 @@ export const AgentMessageCard: React.FC<{
           <div className="agent-msg-meta">
             <span>Sent {formatRelativeAge(message.timestamp)}</span>
           </div>
+          {message.reaction && (
+            <span
+              className="agent-user-reaction-pill"
+              title={message.reaction === "salute" ? "Salute" : "Got it"}
+              aria-label={message.reaction === "salute" ? "Salute reaction" : "Thumbs up reaction"}
+            >
+              {message.reaction === "salute" ? "🫡" : "👍"}
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (message.isAck) {
+    return (
+      <div className="agent-msg-row assistant">
+        <div className="agent-reply-cloud agent-ack-cloud">
+          <span className="agent-ack-text">{message.text}</span>
         </div>
       </div>
     );

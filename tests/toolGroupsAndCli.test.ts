@@ -374,7 +374,7 @@ describe("Thin CLI wrapper & docs/browser-mcp.md", () => {
     const registeredNames = [...serverSrc.matchAll(/server\.registerTool\(\s*"([^"]+)"/g)].map(
       (m) => m[1]!,
     );
-    expect(registeredNames.length).toBe(43);
+    expect(registeredNames.length).toBe(44);
     for (const toolName of registeredNames) {
       expect(doc, `Missing tool ${toolName} in docs/browser-mcp.md`).toContain(`\`${toolName}\``);
     }

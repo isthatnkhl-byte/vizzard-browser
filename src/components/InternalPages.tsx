@@ -69,6 +69,7 @@ import { AgentChatStage } from "./AgentChatStage";
 import { DocumentStudio } from "./DocumentStudio";
 import { FileReaderPreviewer } from "./FileReaderPreviewer";
 import { ExternalAppsPage, type McpConnectionSummaryUi } from "./ExternalAppsPage";
+import { MemoryPage } from "./MemoryPage";
 import { ParticleWordmark } from "./ParticleWordmark";
 import { SuggestionList } from "./SuggestionList";
 import { playMechanicalKeySound } from "../audio/mechanicalSound";
@@ -880,6 +881,10 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
     const accounts = profileState?.accounts ?? [];
     const activeGoogle =
       accounts.find((a) => a.id === profileState?.activeAccountId) ?? accounts[0] ?? null;
+
+    if (targetRoute === "memory") {
+      return <MemoryPage isIncognito={isIncognito} onNavigate={onNavigate} />;
+    }
 
     if (targetRoute === "external-apps") {
       return (

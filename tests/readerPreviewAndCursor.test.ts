@@ -228,6 +228,10 @@ describe("Smooth AI cursor glide & animated companion state circle", () => {
     expect(script).toContain("FAKE3DFRAME2");
     expect(script).toContain("__vzCursorMotion");
     expect(script).toContain("requestAnimationFrame");
+    expect(script).toContain("sampleSurface");
+    expect(script).toContain('data-surface=\\"dark\\"');
+    expect(script).toContain('data-surface=\\"light\\"');
+    expect(script).not.toContain("rgba(30,41,59,0.94)");
     expect(script).not.toContain("__vz-tag");
     expect(script).not.toContain("__vz-char-body");
     expect(script).not.toContain("ai cursor");

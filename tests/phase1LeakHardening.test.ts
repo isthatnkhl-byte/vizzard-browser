@@ -28,12 +28,14 @@ import {
   applyWorkspaceProxy,
   buildChromeUserAgentDataShimScript,
   ensureSessionHooks,
+  getGoogleAuthFirefoxUserAgent,
   GOOGLE_AUTH_USER_AGENT,
   isAuthOrIdentityFlowUrl,
   isGoogleAuthSignInUrl,
   isProtectedIdentityHost,
   isYouTubePlaybackUrl,
   normalizeClientHintsHeader,
+  stripUnbrandedClientHintsHeader,
   resolveDohHostResolverConfig,
 } from "../electron/main/browser/sessionManager";
 import {
@@ -576,7 +578,7 @@ describe("Phase 1 Deep Audit: Kill Switch, Leak Guards, WebRTC & Session Boundar
       "Mozilla/5.0 Chrome/156.0.8078.129 Safari/537.36",
     );
     expect(ytAuthResult.requestHeaders?.["Sec-CH-UA"]).toBe(
-      '"Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156"',
+      '"Not:A-Brand";v="8", "Chromium";v="156"',
     );
     expect(chResult.requestHeaders?.["Sec-CH-UA"]).toContain('"Google Chrome";v="156"');
     expect(chResult.requestHeaders?.["Sec-CH-UA-Full-Version-List"]).toContain(
@@ -590,10 +592,16 @@ describe("Phase 1 Deep Audit: Kill Switch, Leak Guards, WebRTC & Session Boundar
     expect(isAuthOrIdentityFlowUrl("https://custom-app.example.com/sso/saml?client_id=abc")).toBe(true);
     expect(isAuthOrIdentityFlowUrl("https://doubleclick.net/pagead/ads")).toBe(false);
 
-    // Google Sign-In keeps unified Chrome User-Agent & Chrome Client Hints cleanly without Electron/Firefox mismatch
+    // Google Sign-In default mode keeps unpatched Chromium brands matching navigator.userAgentData.brands
     expect(isGoogleAuthSignInUrl("https://accounts.google.com/v3/signin/identifier")).toBe(true);
     expect(isGoogleAuthSignInUrl("https://example.com/")).toBe(false);
     expect(GOOGLE_AUTH_USER_AGENT).toContain("Chrome/");
+    expect(
+      stripUnbrandedClientHintsHeader(
+        "sec-ch-ua",
+        '"Not:A-Brand";v="8", "Chromium";v="156", "Electron";v="45"',
+      ),
+    ).toBe('"Not:A-Brand";v="8", "Chromium";v="156"');
     const googleAuthHeaders = ses.fireBeforeSendHeaders({
       url: "https://accounts.google.com/v3/signin/identifier",
       requestHeaders: {
@@ -606,8 +614,36 @@ describe("Phase 1 Deep Audit: Kill Switch, Leak Guards, WebRTC & Session Boundar
     expect(googleAuthHeaders.requestHeaders?.["User-Agent"]).toBe(
       "Mozilla/5.0 Chrome/156.0.8078.129 Safari/537.36",
     );
-    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA"]).toContain('"Google Chrome";v="156"');
+    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA"]).toBe(
+      '"Not:A-Brand";v="8", "Chromium";v="156"',
+    );
+    expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA"]).not.toContain("Google Chrome");
     expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA"]).not.toContain("Electron");
     expect(googleAuthHeaders.requestHeaders?.["Sec-CH-UA-Platform"]).toBe('"Windows"');
+
+    // Optional Firefox UA experiment mode strips all Sec-CH-UA* headers cleanly on Google Sign-In.
+    const ffSes = makeFakeSession();
+    ensureSessionHooks(ffSes as unknown as Session, {
+      adblock,
+      uiShellWcId: 1,
+      normalizeUserAgent: (ua) => ua.replace(/\s*Electron\/[\d.]+/gi, "").trim(),
+      nativeElectronUserAgent: nativeUa,
+      getGoogleAuthMode: () => "firefox",
+      getVpnMode: () => "off",
+      onDownload: vi.fn(),
+    });
+    const ffAuthHeaders = ffSes.fireBeforeSendHeaders({
+      url: "https://accounts.google.com/v3/signin/identifier",
+      requestHeaders: {
+        "User-Agent": nativeUa,
+        "Sec-CH-UA": '"Not:A-Brand";v="8", "Chromium";v="156", "Electron";v="45"',
+        "Sec-CH-UA-Platform": '"Windows"',
+        "Sec-CH-UA-Mobile": "?0",
+      },
+    }) as { requestHeaders?: Record<string, string> };
+    expect(ffAuthHeaders.requestHeaders?.["User-Agent"]).toBe(getGoogleAuthFirefoxUserAgent());
+    expect(ffAuthHeaders.requestHeaders?.["Sec-CH-UA"]).toBeUndefined();
+    expect(ffAuthHeaders.requestHeaders?.["Sec-CH-UA-Platform"]).toBeUndefined();
+    expect(ffAuthHeaders.requestHeaders?.["Sec-CH-UA-Mobile"]).toBeUndefined();
   });
 });

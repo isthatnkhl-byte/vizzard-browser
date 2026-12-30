@@ -81,6 +81,22 @@ export function useVoiceConversation({
     }
   }, [chat.sessionId, chat.messages]);
 
+  // Speak instant cold-start ack bubbles right away (even while status === "running")
+  // without consuming lastTurnWasSpokenRef so the final answer still speaks on completion.
+  useEffect(() => {
+    if (replyMode === "off") return;
+    const ackMsg = [...chat.messages].reverse().find((m) => m.role === "assistant" && m.isAck && m.text?.trim());
+    if (!ackMsg || spokenIdsRef.current.has(ackMsg.id)) return;
+    const shouldSpeak =
+      replyMode === "always" || (replyMode === "voice_only" && lastTurnWasSpokenRef.current);
+    spokenIdsRef.current.add(ackMsg.id);
+    if (!shouldSpeak) return;
+    void voiceSpeechPlayer.speak(ackMsg.text, {
+      voice: voiceCfg.voice,
+      rate: voiceCfg.rate,
+    });
+  }, [chat.messages, replyMode, voiceCfg.rate, voiceCfg.voice]);
+
   // Speak completed assistant replies when Voice Reply is 'always' or on spoken turns in 'voice_only'
   useEffect(() => {
     if (replyMode === "off") return;

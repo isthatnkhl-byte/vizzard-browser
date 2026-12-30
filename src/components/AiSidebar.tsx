@@ -349,13 +349,15 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
               </strong>
             )}
             <span className={`ai-status-sub state-${chat.status}`}>
-              {chat.status === "idle"
-                ? "Standby"
-                : chat.status === "running"
-                  ? formatCompanionActivityLabel(companionActivity)
-                  : chat.status === "waiting_user"
-                    ? "Needs input"
-                    : "Attention"}
+              {chat.retryCountdownSec && chat.retryCountdownSec > 0
+                ? `${chat.retryReason || "Retrying"} (${chat.retryCountdownSec}s)`
+                : chat.status === "idle"
+                  ? "Standby"
+                  : chat.status === "running"
+                    ? formatCompanionActivityLabel(companionActivity)
+                    : chat.status === "waiting_user"
+                      ? "Needs input"
+                      : "Attention"}
             </span>
           </div>
         </div>
@@ -558,6 +560,27 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
             }}
           />
         ))}
+        {chat.retryCountdownSec && chat.retryCountdownSec > 0 ? (
+          <div className="agent-retry-card compact" role="status" aria-live="polite">
+            <div className="agent-retry-card-row">
+              <span className="agent-retry-card-text">
+                {chat.retryReason || "Model stopped suddenly"}, retrying in{" "}
+                <strong>{chat.retryCountdownSec}s</strong>
+              </span>
+              <button type="button" className="agent-retry-stop-btn" onClick={onStop}>
+                Stop
+              </button>
+            </div>
+            <div className="agent-retry-bar">
+              <div
+                className="agent-retry-bar-fill"
+                style={{
+                  width: `${Math.min(100, (chat.retryCountdownSec / Math.max(1, chat.retryTotalSec || 10)) * 100)}%`,
+                }}
+              />
+            </div>
+          </div>
+        ) : null}
         <div ref={threadEndRef} />
       </div>
 

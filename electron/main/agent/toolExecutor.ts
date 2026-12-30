@@ -756,7 +756,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "tab_run",
     description:
-      `Execute multi-step browser automation loops (pagination, table extraction, multi-filter sequences) in one isolated zero-network, zero-codegen VM script using frozen \`page\` RPC methods: ${BROWSER_RUN_PAGE_METHODS.join(", ")} (max 20 steps, 60s timeout). Never use bare DOM globals (\`document\`, \`window\`, \`fetch\`) directly. Exact signatures: \`page.evaluate(exprOrFn, ...args)\` accepts a JS string expression OR a pure function \`() => ...\` (no closures over VM variables; runs in the page DOM, read-only probed first — prefer broad selectors like \`a[href]\` or \`button\` filtered by text over guessing URL paths). \`page.click(target)\` (and \`hover\`, \`fill\`, \`type\`) accept either a string (\`"@e12"\` ref or CSS selector) OR an object \`{ role, name, text, selector, elementId, index, x, y }\` (\`fill\`/\`type\` take \`text\` as arg 2). \`page.snapshot()\` returns an object \`{ url, text, ... }\`, not a raw string.`,
+      `Optional multi-step automation runner: execute dynamic JS workflows (loops, pagination, extraction, multi-filter sequences) in one isolated zero-network, zero-codegen VM script using frozen \`page\` RPC methods: ${BROWSER_RUN_PAGE_METHODS.join(", ")} (max 20 steps, 60s timeout). Never rely on hardcoded scripts; if a script fails twice or stops fitting the live page, abandon it and use direct atomic tools (\`tab_read\`, \`tab_click\`, \`tab_type\`, \`tab_scroll\`, \`tab_press_key\`). Never use bare DOM globals (\`document\`, \`window\`, \`fetch\`) directly. Exact signatures: \`page.evaluate(exprOrFn, ...args)\` accepts a JS string expression OR a pure function \`() => ...\` (no closures over VM variables; runs in the page DOM, read-only probed first). \`page.click(target)\` (and \`hover\`, \`fill\`, \`type\`, \`select\`, \`check\`, \`uncheck\`, \`drag\`) accept either a string (\`"@e12"\` ref or CSS selector) OR an object \`{ role, name, text, selector, elementId, index, x, y }\` (\`fill\`/\`type\`/\`select\` take value as arg 2). \`page.wait(ms)\` or \`page.wait({ waitMs, text, url, selector, load })\`. \`page.snapshot()\` returns an object \`{ url, text, ... }\`, not a raw string.`,
     parameters: {
       type: "object",
       properties: {
@@ -982,7 +982,7 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
   {
     name: "run_workflow_script",
     description:
-      "Execute a previously saved reusable workflow script (`save_workflow_script`) inside the sandboxed `tab_run` VM with optional JSON `params`.",
+      "Optional: execute a previously saved reusable workflow script (`save_workflow_script`) inside the sandboxed `tab_run` VM with optional JSON `params`. After execution, judge whether it actually achieved its purpose and call `mark_workflow_script` with `outcome: \"worked\"` or `\"stale\"` (stale scripts are immediately scraped out).",
     parameters: {
       type: "object",
       properties: {
@@ -997,6 +997,27 @@ export const AGENT_TOOL_DEFINITIONS: AgentToolDefinition[] = [
         },
       },
       required: ["name", "tabId"],
+    },
+  },
+  {
+    name: "mark_workflow_script",
+    description:
+      "Mark a saved workflow script as `worked` (confirmed it achieved its intended purpose) or `stale` (did not achieve its purpose / page changed — immediately scrapes it out so it is not reused).",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Saved script name or slug." },
+        outcome: {
+          type: "string",
+          enum: ["worked", "stale"],
+          description: "Whether the script actually accomplished its intended goal.",
+        },
+        reason: {
+          type: "string",
+          description: "Short note explaining why it worked or became stale (optional).",
+        },
+      },
+      required: ["name", "outcome"],
     },
   },
   {
@@ -1293,6 +1314,7 @@ const TOOL_ADMISSION_MODES: Record<string, ToolAdmissionMode> = {
   external_mcp_tools: "read",
   list_workflow_scripts: "read",
   load_tools: "read",
+  mark_workflow_script: "mutate",
   save_workflow_script: "mutate",
   save_agent_skill: "mutate",
   tab_screenshot: "read",
@@ -1671,6 +1693,40 @@ export class ToolExecutor {
   private readonly lastDiffResetGen = new Map<string, number>();
   private readonly resultCache = new Map<string, ToolExecutionOutput>();
   private readonly turnReadOrigins = new Map<string, Set<string>>();
+  private readonly scriptFailuresByTurn = new Map<string, Map<string, { count: number; lastError: string }>>();
+  private static readonly MAX_CONSECUTIVE_SCRIPT_FAILURES = 2;
+
+  private getScriptScopeKey(turnId?: string, sessionId?: string): string {
+    return turnId || sessionId || "default";
+  }
+
+  private hashScriptCode(code: string): string {
+    const normalized = code.replace(/\s+/g, " ").trim().slice(0, 4000);
+    return `code:${crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 16)}`;
+  }
+
+  private getScriptFailureState(scopeKey: string, scriptKey: string): { count: number; lastError: string } | undefined {
+    return this.scriptFailuresByTurn.get(scopeKey)?.get(scriptKey);
+  }
+
+  private recordScriptFailure(scopeKey: string, scriptKey: string, errMessage: string): number {
+    if (!this.scriptFailuresByTurn.has(scopeKey)) {
+      if (this.scriptFailuresByTurn.size >= 64) {
+        const oldest = this.scriptFailuresByTurn.keys().next().value;
+        if (oldest) this.scriptFailuresByTurn.delete(oldest);
+      }
+      this.scriptFailuresByTurn.set(scopeKey, new Map());
+    }
+    const bucket = this.scriptFailuresByTurn.get(scopeKey)!;
+    const prev = bucket.get(scriptKey);
+    const nextCount = (prev?.count ?? 0) + 1;
+    bucket.set(scriptKey, { count: nextCount, lastError: errMessage.slice(0, 300) });
+    return nextCount;
+  }
+
+  private clearScriptFailure(scopeKey: string, scriptKey: string): void {
+    this.scriptFailuresByTurn.get(scopeKey)?.delete(scriptKey);
+  }
   private readonly approvalExecStorage = new AsyncLocalStorage<{
     handles: ConfirmedExecutionHandle[];
     notRunError?: unknown;
@@ -4745,6 +4801,15 @@ export class ToolExecutor {
         const resolved = await this.resolveControllableTab(String(input.tabId || ""), sessionId, signal);
         if (!resolved.ok) return { output: resolved.error, isError: true };
         const code = String(input.code ?? "");
+        const scriptScopeKey = this.getScriptScopeKey(opts.turnId, sessionId);
+        const scriptKey = this.hashScriptCode(code);
+        const priorFailure = this.getScriptFailureState(scriptScopeKey, scriptKey);
+        if (priorFailure && priorFailure.count >= ToolExecutor.MAX_CONSECUTIVE_SCRIPT_FAILURES) {
+          return {
+            output: `Script disabled for this turn after ${priorFailure.count} consecutive failures (last error: ${priorFailure.lastError}). Stop retrying this script and proceed dynamically with direct atomic tools (tab_read, tab_click, tab_type, tab_scroll, tab_press_key).`,
+            isError: true,
+          };
+        }
         const permMode = this.getSettings()?.ai?.permissionMode ?? "ask_necessary";
         if (permMode === "ask_before_action") {
           const qRes = await this.userRequests.requestQuestion({
@@ -4807,7 +4872,9 @@ export class ToolExecutor {
           return { url: safeUrl, text: diffOut.text };
         };
 
-        const runOutcome = await runBrowserScript(
+        let runOutcome: Awaited<ReturnType<typeof runBrowserScript>>;
+        try {
+          runOutcome = await runBrowserScript(
           code,
           {
             signal: signal ?? new AbortController().signal,
@@ -5309,6 +5376,16 @@ export class ToolExecutor {
           },
           { maxOutputChars: 2_000_000 },
         );
+        } catch (scriptErr) {
+          const msg = scriptErr instanceof Error ? scriptErr.message : String(scriptErr);
+          const count = this.recordScriptFailure(scriptScopeKey, scriptKey, msg);
+          const hint =
+            count >= ToolExecutor.MAX_CONSECUTIVE_SCRIPT_FAILURES
+              ? "\n\nThis script has failed repeatedly. Abandon the script for this workflow and continue directly using atomic tools (tab_read, tab_click, tab_type, tab_scroll, tab_press_key)."
+              : "\n\nIf this script does not fit the live page, stop retrying it and switch to direct atomic tools (tab_read, tab_click, tab_type, tab_scroll, tab_press_key).";
+          return { output: `${msg}${hint}`, isError: true };
+        }
+        this.clearScriptFailure(scriptScopeKey, scriptKey);
 
         if (typeof runOutcome === "string") {
           const emptyQueryHint =
@@ -5534,6 +5611,18 @@ export class ToolExecutor {
         if (!script) {
           return { output: `Workflow script "${scriptName}" not found.`, isError: true };
         }
+        const wfScopeKey = this.getScriptScopeKey(opts.turnId, sessionId);
+        const wfKey = `wf:${script.slug}`;
+        const priorWfFailure = this.getScriptFailureState(wfScopeKey, wfKey);
+        if (
+          script.consecutiveFailures >= ToolExecutor.MAX_CONSECUTIVE_SCRIPT_FAILURES ||
+          (priorWfFailure && priorWfFailure.count >= ToolExecutor.MAX_CONSECUTIVE_SCRIPT_FAILURES)
+        ) {
+          return {
+            output: `Saved workflow script "${script.slug}" was stopped after repeated failures. Abandon this script and complete the task dynamically using direct atomic tools (tab_read, tab_click, tab_type, tab_scroll, tab_press_key).`,
+            isError: true,
+          };
+        }
         const rawParams =
           input.params && typeof input.params === "object" && !Array.isArray(input.params)
             ? input.params
@@ -5557,8 +5646,54 @@ export class ToolExecutor {
           threadId: opts.threadId,
           signal,
         });
-        this.workflowScripts.recordOutcome(script.slug, !outcome.isError);
-        return outcome;
+        if (outcome.isError) {
+          this.workflowScripts.markScriptOutcome(script.slug, "failed", outcome.output);
+          const count = this.recordScriptFailure(wfScopeKey, wfKey, outcome.output);
+          if (count >= ToolExecutor.MAX_CONSECUTIVE_SCRIPT_FAILURES) {
+            return {
+              output: `${outcome.output}\n\nStopped retrying saved script "${script.slug}" after repeated failures. Switch to direct atomic tools (tab_read, tab_click, tab_type, tab_scroll, tab_press_key), and call mark_workflow_script({ name: "${script.slug}", outcome: "stale", reason: "..." }) to scrape it out.`,
+              isError: true,
+            };
+          }
+          return {
+            output: `${outcome.output}\n\n[Script review] If "${script.slug}" no longer fits this workflow, call mark_workflow_script({ name: "${script.slug}", outcome: "stale", reason: "..." }) to scrape it out.`,
+            isError: true,
+          };
+        }
+        this.clearScriptFailure(wfScopeKey, wfKey);
+        return {
+          ...outcome,
+          output: `${outcome.output}\n\n[Script review] Only you know if "${script.slug}" truly achieved its purpose. Call mark_workflow_script({ name: "${script.slug}", outcome: "worked" | "stale", reason: "..." }) — marking "stale" scrapes it out so it won't be reused.`,
+        };
+      }
+
+      if (name === "mark_workflow_script") {
+        const scriptName = String(input.name ?? "").trim();
+        const verdict = input.outcome === "stale" ? "stale" : input.outcome === "worked" ? "worked" : null;
+        if (!scriptName || !verdict) {
+          return {
+            output: 'mark_workflow_script requires `name` and `outcome` ("worked" | "stale").',
+            isError: true,
+          };
+        }
+        const reason = typeof input.reason === "string" ? input.reason.trim() : undefined;
+        const result = this.workflowScripts.markScriptOutcome(scriptName, verdict, reason);
+        if (!result.found) {
+          return { output: `Workflow script "${scriptName}" not found or already removed.`, isError: true };
+        }
+        const wfScopeKey = this.getScriptScopeKey(opts.turnId, sessionId);
+        const wfKey = `wf:${result.slug}`;
+        if (verdict === "stale") {
+          this.recordScriptFailure(wfScopeKey, wfKey, reason || "Marked stale by caller");
+          this.recordScriptFailure(wfScopeKey, wfKey, reason || "Marked stale by caller");
+          return {
+            output: `Marked workflow script "${result.slug}" as stale and scraped it out of active scripts.${reason ? ` Reason: ${reason}` : ""} Continue dynamically with direct atomic tools.`,
+          };
+        }
+        this.clearScriptFailure(wfScopeKey, wfKey);
+        return {
+          output: `Marked workflow script "${result.slug}" as worked (runs=${result.runCount ?? 1}).`,
+        };
       }
 
       if (name === "save_agent_skill") {

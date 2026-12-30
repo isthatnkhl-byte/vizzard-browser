@@ -362,12 +362,18 @@ export class TabHoverPreviewController {
   private isVisible = false;
   private requestSeq = 0;
   private lastBoundsKey = "";
+  private idleDestroyTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly IDLE_DESTROY_MS = 30_000;
 
   constructor(window: BrowserWindow) {
     this.window = window;
   }
 
   private ensureView(): Promise<void> {
+    if (this.idleDestroyTimer) {
+      clearTimeout(this.idleDestroyTimer);
+      this.idleDestroyTimer = null;
+    }
     if (this.readyPromise) return this.readyPromise;
     if (this.window.isDestroyed()) return Promise.resolve();
 
@@ -480,11 +486,22 @@ export class TabHoverPreviewController {
     } catch {
       // Ignore if view/window already destroyed
     }
+    if (this.idleDestroyTimer) clearTimeout(this.idleDestroyTimer);
+    this.idleDestroyTimer = setTimeout(() => {
+      this.idleDestroyTimer = null;
+      if (!this.isVisible) this.destroy();
+    }, TabHoverPreviewController.IDLE_DESTROY_MS);
   }
 
   destroy(): void {
+    if (this.idleDestroyTimer) {
+      clearTimeout(this.idleDestroyTimer);
+      this.idleDestroyTimer = null;
+    }
     this.requestSeq += 1;
     this.isVisible = false;
+    this.isLoaded = false;
+    this.lastBoundsKey = "";
     const view = this.view;
     this.view = null;
     this.readyPromise = null;

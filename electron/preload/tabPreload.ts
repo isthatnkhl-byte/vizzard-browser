@@ -1,22 +1,38 @@
 import { ipcRenderer, webFrame } from "electron";
 
 // 0. Per-session Anti-Fingerprinting Shield & W3C WebMCP bridge injected synchronously into Main World before page scripts parse.
-try {
-  const fpScript = ipcRenderer.sendSync("vizzard:get-fingerprint-script") as string;
-  if (typeof fpScript === "string" && fpScript.length > 0) {
-    void webFrame.executeJavaScript(fpScript, false).catch(() => {});
+// Skip entirely on Google Sign-In hosts so BotGuard never sees patched NavigatorUAData prototypes or injected globals.
+const isGoogleAuthOrigin = (() => {
+  try {
+    const host = typeof location !== "undefined" ? location.hostname.toLowerCase() : "";
+    return (
+      host === "accounts.google.com" ||
+      host.endsWith(".accounts.google.com") ||
+      host === "accounts.youtube.com"
+    );
+  } catch {
+    return false;
   }
-} catch {
-  // Ignore if main handler is unavailable
-}
+})();
 
-try {
-  const webMcpScript = ipcRenderer.sendSync("vizzard:get-webmcp-script") as string;
-  if (typeof webMcpScript === "string" && webMcpScript.length > 0) {
-    void webFrame.executeJavaScript(webMcpScript, false).catch(() => {});
+if (!isGoogleAuthOrigin) {
+  try {
+    const fpScript = ipcRenderer.sendSync("vizzard:get-fingerprint-script") as string;
+    if (typeof fpScript === "string" && fpScript.length > 0) {
+      void webFrame.executeJavaScript(fpScript, false).catch(() => {});
+    }
+  } catch {
+    // Ignore if main handler is unavailable
   }
-} catch {
-  // Ignore if main handler is unavailable
+
+  try {
+    const webMcpScript = ipcRenderer.sendSync("vizzard:get-webmcp-script") as string;
+    if (typeof webMcpScript === "string" && webMcpScript.length > 0) {
+      void webFrame.executeJavaScript(webMcpScript, false).catch(() => {});
+    }
+  } catch {
+    // Ignore if main handler is unavailable
+  }
 }
 
 // Notify main process when user clicks/taps inside any frame of a managed web tab

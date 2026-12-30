@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BrowserWindow, BrowserWindowConstructorOptions, HandlerDetails, Session, WebContents } from "electron";
 import { enforceWebRtcPrivacyPolicy } from "../network/leakGuard";
-import { isAuthOrIdentityFlowUrl } from "./sessionManager";
+import { isAuthOrIdentityFlowUrl, isGoogleAuthSignInUrl } from "./sessionManager";
 
 function resolveAppIconPath(): string | undefined {
   const candidate = path.resolve(__dirname, "../../../assets/vizzard.ico");
@@ -107,7 +107,11 @@ export function attachPopupWindowHandlers(
     }
     const wc = childWindow.webContents;
     if (!wc || wc.isDestroyed()) return;
-    if (opts.userAgent && typeof wc.setUserAgent === "function") {
+    if (
+      opts.userAgent &&
+      typeof wc.setUserAgent === "function" &&
+      (typeof wc.getUserAgent !== "function" || wc.getUserAgent() !== opts.userAgent)
+    ) {
       wc.setUserAgent(opts.userAgent);
     }
     if (typeof opts.webrtcStrict === "boolean") {
@@ -122,21 +126,26 @@ export function attachPopupWindowHandlers(
       });
       if (!decision.allowed) return { action: "deny" };
       if (decision.openAsPopup) {
+        const skipPreload = isGoogleAuthSignInUrl(details.url);
         return {
           action: "allow",
           overrideBrowserWindowOptions: buildPopupBrowserWindowOptions({
             width: decision.width,
             height: decision.height,
             session: opts.session ?? wc.session,
-            preload: opts.preload,
+            ...(skipPreload ? {} : { preload: opts.preload }),
           }),
         };
       }
       opts.onOpenInTab(details.url, details.disposition === "background-tab");
       return { action: "deny" };
     });
-    wc.on("did-create-window", (nestedChild) => {
-      attachPopupWindowHandlers(nestedChild, opts);
+    wc.on("did-create-window", (nestedChild, details) => {
+      const nestedGoogleAuth = isGoogleAuthSignInUrl(details?.url || "");
+      attachPopupWindowHandlers(nestedChild, {
+        ...opts,
+        ...(nestedGoogleAuth ? { preload: undefined } : {}),
+      });
     });
   } catch {
     // Guard partially mocked windows in unit tests

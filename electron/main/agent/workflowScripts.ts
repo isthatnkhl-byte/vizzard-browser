@@ -16,6 +16,7 @@ export interface LearnedWorkflowScript {
   version: number;
   runCount: number;
   consecutiveFailures: number;
+  staleReason?: string;
   lastUsedAt?: string;
   updatedAt: string;
 }
@@ -43,7 +44,10 @@ interface StoredTriggerPayload {
   category?: AgentSkillCategory;
   modeHint?: "converse" | "research" | "automate";
   runCount?: number;
+  staleReason?: string;
 }
+
+export const MAX_SAVED_SCRIPT_FAILURES = 2;
 
 export function normalizeWorkflowSlug(raw: string): string {
   return raw
@@ -291,44 +295,93 @@ export class WorkflowScriptsStore {
     return matches[0];
   }
 
-  recordOutcome(slugOrId: string, success: boolean): void {
+  markScriptOutcome(
+    slugOrId: string,
+    verdict: "worked" | "stale" | "failed",
+    reason?: string,
+  ): {
+    found: boolean;
+    slug?: string;
+    status?: "active" | "stale";
+    runCount?: number;
+    consecutiveFailures?: number;
+    staleReason?: string;
+  } {
+    const normalized = normalizeWorkflowSlug(slugOrId);
     const script = this.listScripts().find(
-      (s) => s.slug === slugOrId || s.id === slugOrId,
+      (s) => s.slug === slugOrId || s.slug === normalized || s.id === slugOrId,
     );
-    if (!script) return;
+    if (!script) return { found: false };
     const nowIso = new Date().toISOString();
-    const nextRuns = success ? script.runCount + 1 : script.runCount;
-    const nextFailures = success ? 0 : script.consecutiveFailures + 1;
+    const cleanReason = typeof reason === "string" ? reason.trim().slice(0, 300) || undefined : undefined;
+    const nextRuns = verdict === "worked" ? script.runCount + 1 : script.runCount;
+    const nextFailures =
+      verdict === "worked"
+        ? 0
+        : verdict === "failed"
+          ? script.consecutiveFailures + 1
+          : script.consecutiveFailures;
+    const nextStatus: "active" | "stale" =
+      verdict === "stale" || nextFailures >= MAX_SAVED_SCRIPT_FAILURES ? "stale" : "active";
+    const nextStaleReason = verdict === "worked" ? undefined : cleanReason ?? script.staleReason;
 
     if (!this.hasDb()) {
       script.runCount = nextRuns;
       script.consecutiveFailures = nextFailures;
       script.lastUsedAt = nowIso;
       script.updatedAt = nowIso;
-      this.memoryFallback.set(script.slug, script);
-      return;
+      if (nextStaleReason) script.staleReason = nextStaleReason;
+      else delete script.staleReason;
+      if (nextStatus === "stale") {
+        this.memoryFallback.delete(script.slug);
+      } else {
+        this.memoryFallback.set(script.slug, script);
+      }
+      return {
+        found: true,
+        slug: script.slug,
+        status: nextStatus,
+        runCount: nextRuns,
+        consecutiveFailures: nextFailures,
+        staleReason: nextStaleReason,
+      };
     }
 
     const mergedTriggers = JSON.stringify({
       domain: script.domain,
       code: script.code,
       runCount: nextRuns,
+      ...(nextStaleReason ? { staleReason: nextStaleReason } : {}),
     } satisfies StoredTriggerPayload);
     this.database!.transactionSync((tx) => {
       tx.run(
         `UPDATE learned_skills
             SET triggers_json = ?,
                 consecutive_failures = ?,
+                status = ?,
                 last_used_at = ?,
                 updated_at = ?
           WHERE id = ?`,
         mergedTriggers,
         nextFailures,
+        nextStatus,
         nowIso,
         nowIso,
         script.id,
       );
     });
+    return {
+      found: true,
+      slug: script.slug,
+      status: nextStatus,
+      runCount: nextRuns,
+      consecutiveFailures: nextFailures,
+      staleReason: nextStaleReason,
+    };
+  }
+
+  recordOutcome(slugOrId: string, success: boolean): void {
+    this.markScriptOutcome(slugOrId, success ? "worked" : "failed");
   }
 
   savePromptSkill(input: {
@@ -625,10 +678,13 @@ export class WorkflowScriptsStore {
   }
 
   forPromptContext(activeUrl?: string): Array<{ name: string; description: string }> {
-    const scripts = this.listScripts(activeUrl).slice(0, 8).map((s) => ({
-      name: `${s.slug} (${s.domain}, runs=${s.runCount})`,
-      description: `${s.description} — execute in 1 call via run_workflow_script({ name: "${s.slug}", tabId })`,
-    }));
+    const scripts = this.listScripts(activeUrl)
+      .filter((s) => s.consecutiveFailures < MAX_SAVED_SCRIPT_FAILURES)
+      .slice(0, 8)
+      .map((s) => ({
+        name: `${s.slug} (${s.domain}, runs=${s.runCount})`,
+        description: `${s.description} — optional reusable script; skip it if direct tools fit better or if the page layout changed`,
+      }));
     const customSkills = this.listPromptSkills(activeUrl).slice(0, 8).map((sk) => ({
       name: `/${sk.command} (${sk.name})`,
       description: sk.description,

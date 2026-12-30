@@ -37,6 +37,7 @@ export const LAZY_TOOL_GROUP_META: Record<LazyToolGroupId, LazyToolGroupMeta> = 
       "save_workflow_script",
       "list_workflow_scripts",
       "run_workflow_script",
+      "mark_workflow_script",
       "save_agent_skill",
     ],
   },
@@ -79,7 +80,7 @@ export const LOAD_TOOLS_DEFINITION: AgentToolDefinition = {
   description:
     "Load deferred tool groups on demand before calling their tools: " +
     "documents (create_file, create_document, create_presentation, create_spreadsheet); " +
-    "workflows (save_workflow_script, list_workflow_scripts, run_workflow_script, save_agent_skill); " +
+    "workflows (save_workflow_script, list_workflow_scripts, run_workflow_script, mark_workflow_script, save_agent_skill); " +
     "delegation (delegate_subagents); " +
     "advanced_browser (tab_mouse, tab_interact_element, tab_drag, tab_evaluate, tab_download, tab_upload); " +
     "external_mcp (external_mcp_servers, external_mcp_tools, external_mcp_call).",

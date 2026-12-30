@@ -208,6 +208,7 @@ const DEDICATED_INTERNAL_ROUTES = new Set([
   "vizzard://external-apps",
   "vizzard://browsetime",
   "vizzard://passwords",
+  "vizzard://memory",
   "vizzard://tools",
   "vizzard://reader",
 ]);

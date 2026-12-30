@@ -112,7 +112,7 @@ export async function assertSafeModelEndpoint(
 
 export const localModelSilenceMs = 30 * 60_000;
 export const modelFirstEventMs = 90_000;
-export const modelStreamSilenceMs = 10 * 60_000;
+export const modelStreamSilenceMs = 90_000;
 
 let cachedLocalDispatcher: unknown | undefined;
 let dispatcherResolved = false;
@@ -653,7 +653,6 @@ async function* iterateSseFrames(
       if (signal.aborted) break;
       const { value, done } = await reader.read();
       if (done) break;
-      onRawActivity();
       buffer += decoder.decode(value, { stream: true });
 
       let newlineIdx = buffer.indexOf("\n");
@@ -664,9 +663,12 @@ async function* iterateSseFrames(
 
         if (line === "") {
           const frame = flushFrame();
-          if (frame) yield frame;
+          if (frame) {
+            onRawActivity();
+            yield frame;
+          }
         } else if (line.startsWith(":")) {
-          // SSE comment keep-alive
+          // Ignore SSE comment keep-alives so hung streams still hit the silence watchdog
         } else if (line.startsWith("event:")) {
           currentEvent = line.slice(6).trim();
         } else if (line.startsWith("data:")) {
@@ -1475,12 +1477,14 @@ export function buildGeminiThinkingConfig(
     off: 0,
     minimal: 0,
     low: 1024,
-    medium: -1,
+    // Cap default "medium" reasoning budget instead of -1 (unbounded) so reasoning-heavy
+    // models like Gemini 4 Hydrogen / Pro never stall for minutes in hidden thinking.
+    medium: 2048,
     high: 8192,
     xhigh: 16384,
     max: 24576,
   };
-  let budget = thinkingBudgets[normalizedEffort] ?? -1;
+  let budget = thinkingBudgets[normalizedEffort] ?? 2048;
 
   // Gemini 2.5 Pro requires thinking mode (minimum budget 128; 0 triggers 400 INVALID_ARGUMENT).
   if (lower.includes("2.5-pro") && budget === 0) {

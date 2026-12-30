@@ -1747,7 +1747,7 @@ export class AppStore {
     const wsId = this.resolveWorkspaceId(workspaceId);
     if (isIncognitoWorkspace(wsId)) return;
     const map = this.getBrowseTime(wsId);
-    const cleanFavicon = faviconUrl && faviconUrl.length < 2048 ? faviconUrl : undefined;
+    const cleanFavicon = faviconUrl && faviconUrl.length < 65_536 ? faviconUrl : undefined;
     const today = this.todayKey();
     const existing = map[domain];
     const now = Date.now();
@@ -1786,7 +1786,7 @@ export class AppStore {
     const wsId = this.resolveWorkspaceId(workspaceId);
     if (isIncognitoWorkspace(wsId)) return;
     const map = this.getBrowseTime(wsId);
-    const cleanFavicon = faviconUrl && faviconUrl.length < 2048 ? faviconUrl : undefined;
+    const cleanFavicon = faviconUrl && faviconUrl.length < 65_536 ? faviconUrl : undefined;
     const today = this.todayKey();
     const existing = map[domain];
     const now = Date.now();

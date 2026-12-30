@@ -429,7 +429,7 @@ export const ParticleWordmark: React.FC<{
       renderer = new THREE.WebGLRenderer({
         alpha: true,
         antialias: true,
-        powerPreference: "high-performance"
+        powerPreference: "default"
       });
     } catch {
       try {
@@ -442,7 +442,7 @@ export const ParticleWordmark: React.FC<{
       }
     }
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     renderer.setPixelRatio(dpr);
     renderer.setClearColor(0x000000, 0);
     renderer.setSize(canvasW, canvasH, false);
@@ -910,13 +910,26 @@ export const ParticleWordmark: React.FC<{
       setWebglReady(true);
 
       let t = 0;
-      const animate = () => {
+      let isInViewport = true;
+      let lastRenderTs = 0;
+      let ioObserver: IntersectionObserver | null = null;
+      const animate = (now?: number) => {
         if (cancelled || !renderer || !geometry) return;
-        if (document.hidden) {
+        if (document.hidden || !isInViewport) {
           rafId = 0;
           return;
         }
-        t += 0.016;
+        const ts = now ?? performance.now();
+        const isIdle = !pointer.active && pointer.speed < 0.08;
+        // Throttle gentle idle breathing to ~30fps to cut idle CPU/GPU load in half;
+        // jump immediately back to full 60/120fps on pointer interaction.
+        if (isIdle && ts - lastRenderTs < 32) {
+          rafId = window.requestAnimationFrame(animate);
+          return;
+        }
+        const dt = lastRenderTs ? Math.min(0.05, Math.max(0.008, (ts - lastRenderTs) / 1000)) : 0.016;
+        lastRenderTs = ts;
+        t += dt;
         pointer.speed *= 0.85;
 
         // Gentle 3D depth parallax tilt toward pointer across the Vizzard wordmark.
@@ -1032,19 +1045,40 @@ export const ParticleWordmark: React.FC<{
       };
 
       const onVisibilityChange = () => {
-        if (document.hidden) {
+        if (document.hidden || !isInViewport) {
           window.cancelAnimationFrame(rafId);
           rafId = 0;
         } else if (!cancelled && rafId === 0) {
+          lastRenderTs = 0;
           rafId = window.requestAnimationFrame(animate);
         }
       };
       visibilityListener = onVisibilityChange;
       document.addEventListener("visibilitychange", onVisibilityChange);
-      if (!document.hidden) {
+      if (typeof IntersectionObserver !== "undefined") {
+        ioObserver = new IntersectionObserver(
+          (entries) => {
+            const visible = entries.some((entry) => entry.isIntersecting);
+            if (visible === isInViewport) return;
+            isInViewport = visible;
+            if (!visible && rafId) {
+              window.cancelAnimationFrame(rafId);
+              rafId = 0;
+            } else if (visible && !document.hidden && !cancelled && rafId === 0) {
+              lastRenderTs = 0;
+              rafId = window.requestAnimationFrame(animate);
+            }
+          },
+          { threshold: 0.01 },
+        );
+        ioObserver.observe(wrap);
+      }
+      if (!document.hidden && isInViewport) {
         rafId = window.requestAnimationFrame(animate);
       }
       window.requestAnimationFrame(() => syncMetrics());
+      // Keep reference alive for cleanup closure
+      (wrap as HTMLElement & { __vzParticleIo?: IntersectionObserver | null }).__vzParticleIo = ioObserver;
     };
 
     img.onload = initParticlesFromImage;
@@ -1067,6 +1101,9 @@ export const ParticleWordmark: React.FC<{
       window.removeEventListener("blur", onPointerLeave);
       window.removeEventListener("resize", syncMetrics);
       resizeObserver?.disconnect();
+      const wrapWithIo = wrap as HTMLElement & { __vzParticleIo?: IntersectionObserver | null };
+      wrapWithIo.__vzParticleIo?.disconnect();
+      wrapWithIo.__vzParticleIo = null;
       materialRef.current = null;
       geometry?.dispose();
       wrapGeometry?.dispose();

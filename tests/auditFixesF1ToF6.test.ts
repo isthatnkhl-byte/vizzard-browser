@@ -251,8 +251,8 @@ describe("Audit Fixes F1-F6 Regression & Contract Suite", () => {
       ...EXTERNAL_MCP_TOOL_DEFINITIONS.map((t) => t.name),
     ]);
 
-    expect(registered.length).toBe(43);
-    expect(MCP_TOOL_NAMES.length).toBe(43);
+    expect(registered.length).toBe(44);
+    expect(MCP_TOOL_NAMES.length).toBe(44);
     expect(new Set(registered)).toEqual(new Set(MCP_TOOL_NAMES));
 
     for (const [mcpName, internalName] of Object.entries(MCP_TO_INTERNAL_TOOL_MAP)) {

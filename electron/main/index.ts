@@ -104,7 +104,7 @@ import {
   isLoopbackHostname,
   sanitizeSettingsForClient,
 } from "./security/settingsSecurity";
-import { TabPoolManager, resolveTabPreloadPath, type TabRuntime } from "./browser/tabManager";
+import { TabPoolManager, getCachedFaviconForPage, resolveFaviconForPage, resolveTabPreloadPath, type TabRuntime } from "./browser/tabManager";
 import { TabHoverPreviewController } from "./browser/tabHoverPreview";
 import {
   buildIncognitoSpawnSpec,
@@ -331,6 +331,7 @@ function createAppWindow(shellState: DesktopShellState): void {
   let mainWindow: BrowserWindow | null = null;
   let uiView: WebContentsView | null = null;
   let ytMusicView: WebContentsView | null = null;
+  let ytMusicSessionRef: electron.Session | null = null;
   let ytMusicOpen = false;
   const dataDir = path.join(app.getPath("userData"), "vizzard-data");
   const shellCapabilityToken = crypto.randomBytes(32).toString("base64url");
@@ -348,6 +349,8 @@ function createAppWindow(shellState: DesktopShellState): void {
   const openMcpAuthPopup = async (authUrl: string, signal?: AbortSignal): Promise<void> => {
     await launchSystemBrowserOAuth(authUrl, {
       openExternal: (url) => shell.openExternal(url),
+      isAppDefaultBrowser: () =>
+        app.isDefaultProtocolClient("https") || app.isDefaultProtocolClient("http"),
       signal,
     });
   };
@@ -978,6 +981,55 @@ function createAppWindow(shellState: DesktopShellState): void {
     });
   };
 
+  const applyOwnerOnlyAcl = (targetFilePath: string): void => {
+    if (process.platform === "win32") {
+      try {
+        const user = os.userInfo().username;
+        const domain = process.env.USERDOMAIN;
+        const principal = domain ? `${domain}\\${user}` : user;
+        if (principal) {
+          const sysRoot = process.env.SystemRoot || "C:\\Windows";
+          const icaclsExe = path.join(sysRoot, "System32", "icacls.exe");
+          execFileSync(icaclsExe, [targetFilePath, "/inheritance:r", "/grant:r", `${principal}:(R,W)`], {
+            windowsHide: true,
+            stdio: "ignore",
+          });
+        }
+      } catch {
+        // Best-effort NTFS ACL hardening before atomic rename
+      }
+    } else {
+      try { fs.chmodSync(targetFilePath, 0o600); } catch { /* ignore */ }
+    }
+  };
+
+  let getMemorySkills: (() => Array<{ name: string; description: string; source: "builtin" | "workflow" }>) | null = null;
+
+  const buildMemorySnapshot = () => {
+    const activeWsId = getEffectiveWorkspaceId();
+    if (IS_INCOGNITO_PROCESS || isIncognitoWorkspace(activeWsId)) {
+      return {
+        entries: [],
+        archive: [],
+        byteSize: 0,
+        liveByteSize: 0,
+        maxBytes: 262_144,
+        curatorConfigured: false,
+        skills: [],
+      };
+    }
+    const base = appRuntime.memoryService.getState();
+    return {
+      ...base,
+      skills: getMemorySkills ? getMemorySkills() : [],
+    };
+  };
+
+  const publishMemoryState = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    ipc.publishState("memory.state", buildMemorySnapshot());
+  };
+
   const publishProfileState = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const snap = store.getGoogleProfileState();
@@ -1042,6 +1094,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     ipc.publishState("history.state", { history: store.getHistory(activeWsId) });
     publishBrowseTime();
     publishVaultState();
+    publishMemoryState();
     publishProfileState();
     publishPermissionsState();
     publishSessionsState();
@@ -2333,6 +2386,18 @@ function createAppWindow(shellState: DesktopShellState): void {
     }
     return appRuntime.keepOutStore.removeRule(payload.pattern);
   });
+  getMemorySkills = () => {
+    try {
+      const items = aiLoop.listAgentSkills?.() ?? [];
+      return items.map((sk) => ({
+        name: sk.command,
+        description: sk.description,
+        source: sk.builtin ? ("builtin" as const) : ("workflow" as const),
+      }));
+    } catch {
+      return [];
+    }
+  };
   appRuntime.registerBootStage("storage:ready", () => {
     void store.getSettings();
   });
@@ -3105,25 +3170,7 @@ function createAppWindow(shellState: DesktopShellState): void {
       const payload = vault.exportEncryptedBackup(p.passphrase, wsId);
       tmpExportPath = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
       fs.writeFileSync(tmpExportPath, payload, { encoding: "utf8", mode: 0o600 });
-      if (process.platform === "win32") {
-        try {
-          const user = os.userInfo().username;
-          const domain = process.env.USERDOMAIN;
-          const principal = domain ? `${domain}\\${user}` : user;
-          if (principal) {
-            const sysRoot = process.env.SystemRoot || "C:\\Windows";
-            const icaclsExe = path.join(sysRoot, "System32", "icacls.exe");
-            execFileSync(icaclsExe, [tmpExportPath, "/inheritance:r", "/grant:r", `${principal}:(R,W)`], {
-              windowsHide: true,
-              stdio: "ignore",
-            });
-          }
-        } catch {
-          // Best-effort NTFS ACL hardening before atomic rename
-        }
-      } else {
-        try { fs.chmodSync(tmpExportPath, 0o600); } catch { /* ignore */ }
-      }
+      applyOwnerOnlyAcl(tmpExportPath);
       fs.renameSync(tmpExportPath, targetPath);
       tmpExportPath = "";
       return { ok: true, filePath: targetPath };
@@ -3159,6 +3206,134 @@ function createAppWindow(shellState: DesktopShellState): void {
       const res = vault.importEncryptedBackup(raw, p.passphrase, wsId);
       publishVaultState();
       return { ok: true, added: res.added, updated: res.updated };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  // Phase 19: Owner-Only Memory Firewall, foldQuote(), and memory-lint IPC
+  const isMemoryBlockedIncognito = () =>
+    IS_INCOGNITO_PROCESS || isIncognitoWorkspace(getEffectiveWorkspaceId());
+  ipc.handle("memory:get-state", () => buildMemorySnapshot());
+  ipc.handle("memory:add", (p) => {
+    if (isMemoryBlockedIncognito()) {
+      return { ok: false, error: "Memory is disabled in Incognito." };
+    }
+    const res = appRuntime.memoryService.addManual(p);
+    if (res.error) return { ok: false, error: res.error };
+    publishMemoryState();
+    return { ok: true, entry: res.entry };
+  });
+  ipc.handle("memory:update", (p) => {
+    if (isMemoryBlockedIncognito()) {
+      return { ok: false, error: "Memory is disabled in Incognito." };
+    }
+    const res = appRuntime.memoryService.updateEntry(p.id, p);
+    if (res.error) return { ok: false, error: res.error };
+    publishMemoryState();
+    return { ok: true, entry: res.entry };
+  });
+  ipc.handle("memory:confirm", (p) => {
+    if (isMemoryBlockedIncognito()) {
+      return { ok: false, error: "Memory is disabled in Incognito." };
+    }
+    const res = appRuntime.memoryService.confirmEntry(p.id);
+    if (res.error) return { ok: false, error: res.error };
+    publishMemoryState();
+    return { ok: true, entry: res.entry };
+  });
+  ipc.handle("memory:archive", (p) => {
+    if (isMemoryBlockedIncognito()) return { ok: false };
+    const ok = appRuntime.memoryService.archiveEntry(p.id, "manual");
+    publishMemoryState();
+    return { ok };
+  });
+  ipc.handle("memory:restore", (p) => {
+    if (isMemoryBlockedIncognito()) return { ok: false };
+    const ok = appRuntime.memoryService.restoreEntry(p.id);
+    publishMemoryState();
+    return { ok };
+  });
+  ipc.handle("memory:delete", (p) => {
+    if (isMemoryBlockedIncognito()) return { ok: false };
+    const ok = appRuntime.memoryService.deleteEntry(p.id);
+    publishMemoryState();
+    return { ok };
+  });
+  ipc.handle("memory:lint", () => {
+    if (isMemoryBlockedIncognito()) return { ok: false };
+    const report = appRuntime.memoryService.runLint();
+    publishMemoryState();
+    return { ok: true, report };
+  });
+  ipc.handle("memory:reflect-now", async () => {
+    if (isMemoryBlockedIncognito()) {
+      return { ok: false, error: "Memory reflection is disabled in Incognito." };
+    }
+    try {
+      const res = await appRuntime.memoryService.reflectNow();
+      publishMemoryState();
+      return {
+        ok: true,
+        processedMessages: res.processedMessages,
+        added: res.added.length,
+        updated: res.updated.length,
+        rejected: res.rejected.length,
+        skippedReason: res.skippedReason,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipc.handle("memory:export-markdown", async () => {
+    if (!mainWindow || mainWindow.isDestroyed() || isMemoryBlockedIncognito()) {
+      return { ok: false, cancelled: true };
+    }
+    const picked = await dialog.showSaveDialog(mainWindow, {
+      title: "Export Vizzard Memory",
+      defaultPath: "MEMORY.md",
+      filters: [{ name: "Markdown", extensions: ["md"] }],
+    });
+    if (picked.canceled || !picked.filePath) return { ok: false, cancelled: true };
+    let tmpPath = "";
+    try {
+      const targetPath = assertSafeParentAndLeafForWrite(picked.filePath);
+      const md = appRuntime.memoryService.exportMarkdown();
+      tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+      fs.writeFileSync(tmpPath, md, { encoding: "utf8", mode: 0o600 });
+      applyOwnerOnlyAcl(tmpPath);
+      fs.renameSync(tmpPath, targetPath);
+      tmpPath = "";
+      return { ok: true, filePath: targetPath };
+    } catch (err) {
+      if (tmpPath) {
+        try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      }
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipc.handle("memory:import-markdown", async () => {
+    if (!mainWindow || mainWindow.isDestroyed() || isMemoryBlockedIncognito()) {
+      return { ok: false, cancelled: true };
+    }
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: "Import Vizzard Memory",
+      filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
+      properties: ["openFile"],
+    });
+    if (picked.canceled || picked.filePaths.length === 0) return { ok: false, cancelled: true };
+    try {
+      const targetPath = assertSafeParentAndLeafForWrite(picked.filePaths[0]);
+      const st = fs.lstatSync(targetPath);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return { ok: false, error: "MEMORY.md must be a regular non-symlink file." };
+      }
+      if (st.size > 512 * 1024) {
+        return { ok: false, error: "MEMORY.md exceeds 512 KiB limit." };
+      }
+      const raw = fs.readFileSync(targetPath, "utf8");
+      const res = appRuntime.memoryService.importMarkdown(raw);
+      publishMemoryState();
+      return { ok: true, added: res.added, skipped: res.skipped };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -3992,7 +4167,12 @@ function createAppWindow(shellState: DesktopShellState): void {
     try {
       const topUrl = event.sender?.getURL?.() || "";
       const frameUrl = event.senderFrame?.url || topUrl;
-      if (topUrl.startsWith("vizzard://") || frameUrl.startsWith("vizzard://")) {
+      if (
+        topUrl.startsWith("vizzard://") ||
+        frameUrl.startsWith("vizzard://") ||
+        isGoogleAuthSignInUrl(topUrl) ||
+        isGoogleAuthSignInUrl(frameUrl)
+      ) {
         event.returnValue = "";
         return;
       }
@@ -4001,9 +4181,7 @@ function createAppWindow(shellState: DesktopShellState): void {
       const wsHint =
         sourceTab?.workspaceId ??
         (senderSession === getIncognitoSession() ? INCOGNITO_WORKSPACE_ID : undefined);
-      const isYtPlayback =
-        !isGoogleAuthSignInUrl(frameUrl) &&
-        (isYouTubePlaybackUrl(topUrl) || isYouTubePlaybackUrl(frameUrl));
+      const isYtPlayback = isYouTubePlaybackUrl(topUrl) || isYouTubePlaybackUrl(frameUrl);
       const uaDataShim = isYtPlayback
         ? ""
         : buildChromeUserAgentDataShimScript(process.versions.chrome || "136.0.0.0");
@@ -4525,21 +4703,102 @@ function createAppWindow(shellState: DesktopShellState): void {
     return { ok: true };
   });
 
+  let omniboxSuggestOverlaySeq = 0;
   ipc.handle("omnibox:suggest-show", async (p) => {
+    const seq = ++omniboxSuggestOverlaySeq;
     const wsId = tabPool.getActiveTab()?.workspaceId || getEffectiveWorkspaceId();
     const wsSettings = store.getSettings(wsId);
     const theme = wsSettings.theme === "light" ? "light" : "dark";
     const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
+    const isIncog = IS_INCOGNITO_PROCESS || isIncognitoWorkspace(wsId) || Boolean(p.isIncognito);
+
+    const enrichCached = (items: typeof p.items) =>
+      items.map((item) => {
+        if (item.kind === "query" || item.kind === "search") return item;
+        if (item.faviconUrl && item.faviconUrl.startsWith("data:image/")) return item;
+        const hit =
+          (item.faviconUrl ? getCachedFaviconForPage(item.faviconUrl, wsId) : undefined) ||
+          (item.targetUrl ? getCachedFaviconForPage(item.targetUrl, wsId) : undefined);
+        return hit ? { ...item, faviconUrl: hit } : item;
+      });
+
+    const initialItems = enrichCached(p.items);
     await omniboxSuggestOverlay.show(p.anchorRect, {
-      items: p.items,
+      items: initialItems,
       selectedIndex: p.selectedIndex,
       theme,
       isIncognito: p.isIncognito,
       accentHex,
     });
+
+    // Resolve any remaining uncached suggestion favicons in parallel strictly inside the workspace session.
+    const pendingOrigins = new Map<string, { url?: string; pageUrl: string }>();
+    for (const item of initialItems) {
+      if (item.kind === "query" || item.kind === "search") continue;
+      if (item.faviconUrl && item.faviconUrl.startsWith("data:image/")) continue;
+      if (!item.targetUrl || !/^https?:\/\//i.test(item.targetUrl)) continue;
+      try {
+        const origin = new URL(item.targetUrl).origin;
+        if (!pendingOrigins.has(origin)) {
+          pendingOrigins.set(origin, {
+            url: item.faviconUrl && /^https?:\/\//i.test(item.faviconUrl) ? item.faviconUrl : undefined,
+            pageUrl: item.targetUrl,
+          });
+        }
+      } catch {
+        // Ignore malformed URL
+      }
+    }
+    if (pendingOrigins.size > 0 && !isIncog) {
+      const targetSes = resolveSession(wsId);
+      const sesFetch =
+        targetSes && typeof targetSes.fetch === "function"
+          ? (targetSes.fetch.bind(targetSes) as unknown as typeof fetch)
+          : undefined;
+      const wsNetCfg = wsSettings.networkConfig;
+      const wsVpnActive =
+        Boolean(wsNetCfg?.vpnMode && wsNetCfg.vpnMode !== "off") ||
+        wsNetCfg?.proxyMode === "manual";
+      if (sesFetch) {
+        void (async () => {
+          const resolvedByOrigin = new Map<string, string>();
+          await Promise.allSettled(
+            [...pendingOrigins.entries()].slice(0, 8).map(async ([origin, spec]) => {
+              const dataUrl = await resolveFaviconForPage(spec, {
+                sessionFetch: sesFetch,
+                vpnActive: wsVpnActive,
+                isIncognito: isIncog,
+                workspaceId: wsId,
+              });
+              if (dataUrl) resolvedByOrigin.set(origin, dataUrl);
+            }),
+          );
+          if (seq !== omniboxSuggestOverlaySeq || resolvedByOrigin.size === 0) return;
+          const nextItems = initialItems.map((item) => {
+            if (item.faviconUrl && item.faviconUrl.startsWith("data:image/")) return item;
+            if (!item.targetUrl) return item;
+            try {
+              const found = resolvedByOrigin.get(new URL(item.targetUrl).origin);
+              return found ? { ...item, faviconUrl: found } : item;
+            } catch {
+              return item;
+            }
+          });
+          await omniboxSuggestOverlay.show(p.anchorRect, {
+            items: nextItems,
+            selectedIndex: p.selectedIndex,
+            theme,
+            isIncognito: p.isIncognito,
+            accentHex,
+          });
+        })();
+      }
+    }
     return { ok: true };
   });
   ipc.handle("omnibox:suggest-hide", () => {
+    omniboxSuggestSeq += 1;
+    omniboxSuggestOverlaySeq += 1;
     omniboxSuggestOverlay.hide();
     return { ok: true };
   });
@@ -6104,16 +6363,43 @@ function createAppWindow(shellState: DesktopShellState): void {
     return { x: width - panelWidth, y: 36, width: panelWidth, height: Math.max(200, height - 36) };
   };
 
+  let ytMusicIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearYtMusicIdleTimer = () => {
+    if (ytMusicIdleTimer) {
+      clearTimeout(ytMusicIdleTimer);
+      ytMusicIdleTimer = null;
+    }
+  };
+  const closeYtMusicView = () => {
+    clearYtMusicIdleTimer();
+    if (!ytMusicView) return;
+    try {
+      mainWindow?.contentView.removeChildView(ytMusicView);
+      if (!ytMusicView.webContents.isDestroyed()) {
+        ytMusicView.webContents.close();
+      }
+    } catch {
+      // Ignore teardown errors
+    }
+    ytMusicView = null;
+    ytMusicSessionRef = null;
+  };
+
   const ensureYtMusicView = () => {
-    if (ytMusicView) return;
-    const ytSession = session.fromPartition("persist:ytmusic");
-    ensureSessionHooks(ytSession, buildSessionHooks(), "ytmusic");
+    clearYtMusicIdleTimer();
+    const activeWsId = IS_INCOGNITO_PROCESS ? INCOGNITO_WORKSPACE_ID : getEffectiveWorkspaceId();
+    const ytSession = resolveSession(activeWsId);
+    if (ytMusicView && ytMusicSessionRef === ytSession) return;
+    if (ytMusicView) {
+      closeYtMusicView();
+    }
+    ytMusicSessionRef = ytSession;
     ytMusicView = new WebContentsView({
       webPreferences: {
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
-        backgroundThrottling: false, // keep audio alive when hidden
+        backgroundThrottling: true,
         session: ytSession,
       },
     });
@@ -6155,9 +6441,15 @@ function createAppWindow(shellState: DesktopShellState): void {
   };
 
   const showYtMusic = () => {
+    clearYtMusicIdleTimer();
     ensureYtMusicView();
     if (!ytMusicView || !mainWindow) return;
     ytMusicOpen = true;
+    try {
+      ytMusicView.webContents.setBackgroundThrottling(false);
+    } catch {
+      // Ignore if destroyed
+    }
     ytMusicView.setBounds(getYtMusicBounds());
     ytMusicView.setVisible(true);
     // Bring YT Music on top of tab views (uiView stays at the bottom)
@@ -6170,8 +6462,57 @@ function createAppWindow(shellState: DesktopShellState): void {
     ytMusicOpen = false;
     ytMusicView.setVisible(false);
     ipc.publishState("ytmusic.state", { isOpen: false });
+    clearYtMusicIdleTimer();
+    const scheduleIdleCheck = () => {
+      ytMusicIdleTimer = setTimeout(() => {
+        ytMusicIdleTimer = null;
+        if (ytMusicOpen || !ytMusicView || ytMusicView.webContents.isDestroyed()) return;
+        const audible =
+          typeof ytMusicView.webContents.isCurrentlyAudible === "function" &&
+          ytMusicView.webContents.isCurrentlyAudible();
+        if (audible) {
+          scheduleIdleCheck();
+          return;
+        }
+        try {
+          ytMusicView.webContents.setBackgroundThrottling(true);
+        } catch {
+          // Ignore
+        }
+        closeYtMusicView();
+      }, 45_000);
+    };
+    scheduleIdleCheck();
   };
 
+  ipc.handle("favicons:resolve", async (p) => {
+    const targetWsId = p.workspaceId || getEffectiveWorkspaceId();
+    const isIncog = IS_INCOGNITO_PROCESS || isIncognitoWorkspace(targetWsId);
+    try {
+      const targetSes = resolveSession(targetWsId);
+      const sesFetch =
+        targetSes && typeof targetSes.fetch === "function"
+          ? (targetSes.fetch.bind(targetSes) as unknown as typeof fetch)
+          : undefined;
+      const wsNetCfg = store.getSettings(targetWsId).networkConfig;
+      const wsVpnActive =
+        isIncog ||
+        Boolean(wsNetCfg?.vpnMode && wsNetCfg.vpnMode !== "off") ||
+        wsNetCfg?.proxyMode === "manual";
+      const dataUrl = await resolveFaviconForPage(
+        { url: p.url, pageUrl: p.pageUrl },
+        {
+          sessionFetch: sesFetch,
+          vpnActive: wsVpnActive,
+          isIncognito: isIncog,
+          workspaceId: targetWsId,
+        },
+      );
+      return { dataUrl: dataUrl ?? null };
+    } catch {
+      return { dataUrl: null };
+    }
+  });
   ipc.handle("ytmusic:open", () => { showYtMusic(); return { ok: true }; });
   ipc.handle("ytmusic:close", () => { hideYtMusic(); return { ok: true }; });
   ipc.handle("ytmusic:toggle", () => {
@@ -6304,6 +6645,7 @@ function createAppWindow(shellState: DesktopShellState): void {
   publishAppsState();
   ipc.publishState("smtc.state", sanitizeSmtcStateRef(smtc.getState()));
   ipc.publishState("ytmusic.state", { isOpen: false });
+  publishMemoryState();
 
   const browseTimeInterval = setInterval(() => {
     if (tabPool) tabPool.tickBrowseTime();
@@ -6341,12 +6683,9 @@ function createAppWindow(shellState: DesktopShellState): void {
     if (windowRevealed || !mainWindow || mainWindow.isDestroyed()) return;
     windowRevealed = true;
     mainWindow.show();
-    // Defer heavy adblock hydration and preview view warm-up until after first paint
+    // Defer heavy adblock hydration until after first paint; keep overlay views lazy to save RAM
     setTimeout(() => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      tabHoverPreview.warmUp();
-      omniboxNotch.warmUp();
-      toolsNotch.warmUp();
       void adblock.hydrateAsync().then(() => publishTabsAndAdblock());
       publishExtensions();
       if (!IS_INCOGNITO_PROCESS) {
@@ -6508,7 +6847,7 @@ function runMainProcess(): void {
   );
   app.commandLine.appendSwitch(
     "disable-features",
-    ["HardwareMediaKeyHandling", "Dtls13", "WebRtcPqcForDtls", "FedCm"].join(","),
+    ["HardwareMediaKeyHandling", "Dtls13", "WebRtcPqcForDtls"].join(","),
   );
 
   app.on("second-instance", (_event, argv) => {

@@ -60,6 +60,7 @@ import {
   VizzardEmblem,
   IconAppWindow,
   IconBack,
+  IconBrain,
   IconChatMessage,
   IconChevronDown,
   IconClose,
@@ -100,6 +101,7 @@ import {
   IconVolume,
   IconWinMaximize,
   IconWinMinimize,
+  IconYtMusic,
   SiteLogo,
   WorkspaceBadge,
 } from "./components/Icons";
@@ -448,6 +450,9 @@ export const App: React.FC = () => {
   const dragGhostRef = useRef<HTMLDivElement | null>(null);
   const colResizerRef = useRef<HTMLDivElement | null>(null);
   const rowResizerRef = useRef<HTMLDivElement | null>(null);
+  const prevRenderedGroupRatiosRef = useRef<{ col: number; row: number }>({ col: 0.5, row: 0.5 });
+  const prevGroupAnimKeyRef = useRef<string>("");
+  const groupSettleTimerRef = useRef<number | null>(null);
 
   const hoverShowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoverHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1237,11 +1242,29 @@ export const App: React.FC = () => {
     sendBoundsNow();
 
     // Track animated shell toggles (aiSidebarOpenAnim fires once when the CSS transition begins)
+    const groupRatioKey = `${groupRatios.col.toFixed(3)},${groupRatios.row.toFixed(3)}`;
+    const groupIdsKey = groupedTabIds.join(",");
+    const groupAnimKey = isGrouped ? `${groupLayout}|${groupIdsKey}|${groupRatioKey}` : "";
+    const groupChanged =
+      isGrouped &&
+      prevGroupAnimKeyRef.current !== "" &&
+      prevGroupAnimKeyRef.current !== groupAnimKey;
+    const prevGroupRatios = { ...prevRenderedGroupRatiosRef.current };
+    const ratioChanged =
+      groupChanged &&
+      !resizeState &&
+      (Math.abs(prevGroupRatios.col - groupRatios.col) > 0.002 ||
+        Math.abs(prevGroupRatios.row - groupRatios.row) > 0.002);
+    prevGroupAnimKeyRef.current = groupAnimKey;
+
     const animLayoutSig = [
       sidebarCompact ? 1 : 0,
       aiSidebarOpenAnim ? 1 : 0,
       focusMode ? 1 : 0,
       isGrouped ? 1 : 0,
+      groupLayout,
+      groupIdsKey,
+      groupRatioKey,
       splitTabId ?? "",
       settings.tabLayout,
       settings.showBookmarksBar ? 1 : 0,
@@ -1253,29 +1276,77 @@ export const App: React.FC = () => {
     prevAnimLayoutSigRef.current = animLayoutSig;
 
     // Direct 60/120fps rAF loop calling sendBoundsNow() with ZERO nested rAF cancellation
-    // so the live WebContentsView steps smoothly pixel-by-pixel synced with the CSS sidebar/sidechat.
+    // so live WebContentsView(s) step smoothly pixel-by-pixel synced with CSS transitions & group resizes.
     let pumpActive = shouldPump;
     let pumpRaf = 0;
     const settleTimers: number[] = [];
+    if (groupChanged && groupedStageRef.current) {
+      const stageEl = groupedStageRef.current;
+      stageEl.classList.remove("is-group-transitioning");
+      void stageEl.offsetWidth;
+      stageEl.classList.add("is-group-transitioning");
+      if (groupSettleTimerRef.current) {
+        window.clearTimeout(groupSettleTimerRef.current);
+      }
+      groupSettleTimerRef.current = window.setTimeout(() => {
+        groupedStageRef.current?.classList.remove("is-group-transitioning");
+        groupSettleTimerRef.current = null;
+      }, 380);
+    }
     if (shouldPump) {
       const pumpStart = performance.now();
+      const durationMs = groupChanged ? 360 : 420;
+      const easeOutQuart = (t: number) => 1 - Math.pow(1 - t, 4);
+      const targetCol = groupRatios.col;
+      const targetRow = groupRatios.row;
+      const applyGroupInterpolatedVars = (progress: number) => {
+        if (!ratioChanged) return;
+        const stageEl = groupedStageRef.current;
+        if (!stageEl) return;
+        const eased = easeOutQuart(progress);
+        const curCol = prevGroupRatios.col + (targetCol - prevGroupRatios.col) * eased;
+        const curRow = prevGroupRatios.row + (targetRow - prevGroupRatios.row) * eased;
+        stageEl.style.setProperty("--group-col", `${(curCol * 100).toFixed(2)}%`);
+        stageEl.style.setProperty("--group-row", `${(curRow * 100).toFixed(2)}%`);
+        if (colResizerRef.current) {
+          const isFocusRight = groupLayout === "focus-right";
+          const pct = (isFocusRight ? 1 - curCol : curCol) * 100;
+          colResizerRef.current.style.left = `calc(${pct.toFixed(2)}% - 5px)`;
+        }
+        if (rowResizerRef.current) {
+          rowResizerRef.current.style.top = `calc(${(curRow * 100).toFixed(2)}% - 5px)`;
+        }
+        prevRenderedGroupRatiosRef.current = { col: curCol, row: curRow };
+      };
+      if (ratioChanged) {
+        applyGroupInterpolatedVars(0);
+      }
       const pumpFrame = () => {
         if (!pumpActive) return;
+        const elapsed = performance.now() - pumpStart;
+        const progress = Math.min(1, elapsed / durationMs);
+        applyGroupInterpolatedVars(progress);
         sendBoundsNow();
-        if (performance.now() - pumpStart < 420) {
+        if (elapsed < durationMs) {
           pumpRaf = requestAnimationFrame(pumpFrame);
+        } else {
+          prevRenderedGroupRatiosRef.current = { col: targetCol, row: targetRow };
         }
       };
       pumpRaf = requestAnimationFrame(pumpFrame);
       settleTimers.push(
         window.setTimeout(() => {
+          applyGroupInterpolatedVars(1);
           sendBoundsNow();
         }, 360),
         window.setTimeout(() => {
+          prevRenderedGroupRatiosRef.current = { col: targetCol, row: targetRow };
           lastSentViewportKeyRef.current = "";
           sendBoundsNow();
         }, 440),
       );
+    } else if (!resizeState) {
+      prevRenderedGroupRatiosRef.current = { col: groupRatios.col, row: groupRatios.row };
     }
     const obs = new ResizeObserver(scheduleBounds);
     if (viewportStageRef.current) obs.observe(viewportStageRef.current);
@@ -1714,6 +1785,8 @@ export const App: React.FC = () => {
     const rect = stage.getBoundingClientRect();
 
     liveResizeRatiosRef.current = { col: groupRatios.col, row: groupRatios.row };
+    const targetRatios = { col: groupRatios.col, row: groupRatios.row };
+    const renderedRatios = { col: groupRatios.col, row: groupRatios.row };
     setResizeState({ axis, thumbnails: {} });
     document.body.classList.add("is-resizing-panes");
 
@@ -1725,8 +1798,21 @@ export const App: React.FC = () => {
     let rafId = 0;
     const applyLiveCss = () => {
       rafId = 0;
+      const dCol = targetRatios.col - renderedRatios.col;
+      const dRow = targetRatios.row - renderedRatios.row;
+      // Gradual, silky momentum interpolation instead of harsh 1:1 jumps
+      if (Math.abs(dCol) > 0.0005) {
+        renderedRatios.col += dCol * 0.34;
+      } else {
+        renderedRatios.col = targetRatios.col;
+      }
+      if (Math.abs(dRow) > 0.0005) {
+        renderedRatios.row += dRow * 0.34;
+      } else {
+        renderedRatios.row = targetRatios.row;
+      }
       const stageEl = groupedStageRef.current;
-      const { col, row } = liveResizeRatiosRef.current;
+      const { col, row } = renderedRatios;
       if (stageEl) {
         stageEl.style.setProperty("--group-col", `${(col * 100).toFixed(2)}%`);
         stageEl.style.setProperty("--group-row", `${(row * 100).toFixed(2)}%`);
@@ -1738,6 +1824,9 @@ export const App: React.FC = () => {
       if (axis === "row" && rowResizerRef.current) {
         rowResizerRef.current.style.top = `calc(${(row * 100).toFixed(2)}% - 5px)`;
       }
+      if (Math.abs(targetRatios.col - renderedRatios.col) > 0.0005 || Math.abs(targetRatios.row - renderedRatios.row) > 0.0005) {
+        rafId = requestAnimationFrame(applyLiveCss);
+      }
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -1747,8 +1836,10 @@ export const App: React.FC = () => {
           : (ev.clientY - rect.top) / rect.height;
       const clamped = Math.max(0.2, Math.min(0.8, ratio));
       if (axis === "col") {
+        targetRatios.col = clamped;
         liveResizeRatiosRef.current.col = clamped;
       } else {
+        targetRatios.row = clamped;
         liveResizeRatiosRef.current.row = clamped;
       }
       if (!rafId) {
@@ -1763,6 +1854,20 @@ export const App: React.FC = () => {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
       const { col, row } = liveResizeRatiosRef.current;
+      prevRenderedGroupRatiosRef.current = { col, row };
+      const stageEl = groupedStageRef.current;
+      if (stageEl) {
+        stageEl.style.setProperty("--group-col", `${(col * 100).toFixed(2)}%`);
+        stageEl.style.setProperty("--group-row", `${(row * 100).toFixed(2)}%`);
+        stageEl.classList.add("is-group-transitioning");
+        if (groupSettleTimerRef.current) {
+          window.clearTimeout(groupSettleTimerRef.current);
+        }
+        groupSettleTimerRef.current = window.setTimeout(() => {
+          groupedStageRef.current?.classList.remove("is-group-transitioning");
+          groupSettleTimerRef.current = null;
+        }, 340);
+      }
       setResizeState(null);
       void api
         .invoke("tabs:group-resize", { col, row })
@@ -2551,6 +2656,27 @@ export const App: React.FC = () => {
 
               <div className="rail-drag-spacer" />
 
+              <div className="rail-middle-quick-dock" aria-label="Quick Apps">
+                <button
+                  className="rail-quick-app-btn ytmusic"
+                  title="YouTube Music (signed-in YouTube account)"
+                  aria-label="Toggle YouTube Music overlay"
+                  onClick={() => void api.invoke("ytmusic:toggle", {})}
+                >
+                  <IconYtMusic size={19} />
+                </button>
+                <button
+                  className={`rail-quick-app-btn ${activeTab?.url.startsWith("https://bingr.st") ? "active" : ""}`}
+                  title="Bingr (https://bingr.st/home)"
+                  aria-label="Open Bingr"
+                  onClick={() => navigateActive("https://bingr.st/home")}
+                >
+                  <SiteLogo pageUrl="https://bingr.st/home" size={18} />
+                </button>
+              </div>
+
+              <div className="rail-drag-spacer" />
+
               <button
                 className={`rail-util-btn rail-incognito-btn ${incognitoActive ? "has-session" : ""} ${isIncognito ? "active" : ""}`}
                 title={
@@ -2762,6 +2888,14 @@ export const App: React.FC = () => {
                 >
                   <IconKey size={15} />
                   <span className="sb-nav-label">Passwords</span>
+                </button>
+                <button
+                  type="button"
+                  className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://memory") ? "active" : ""}`}
+                  onClick={() => navigateActive("vizzard://memory")}
+                >
+                  <IconBrain size={15} />
+                  <span className="sb-nav-label">Memory</span>
                 </button>
                 <button
                   type="button"
@@ -5270,7 +5404,7 @@ export const App: React.FC = () => {
 
                   <div
                     ref={groupedStageRef}
-                    className={`grouped-stage count-${groupedTabs.length} layout-${resolvedLayout}`}
+                    className={`grouped-stage count-${groupedTabs.length} layout-${resolvedLayout}${resizeState ? " is-resizing" : ""}`}
                     style={
                       {
                         "--group-col": `${(effCol * 100).toFixed(2)}%`,
@@ -5481,7 +5615,7 @@ export const App: React.FC = () => {
                       );
                     })}
 
-                    {/* Draggable resize handles */}
+                    {/* Invisible draggable resize hit zones between grouped panes */}
                     {showColResizer && (
                       <div
                         ref={colResizerRef}
@@ -5493,9 +5627,7 @@ export const App: React.FC = () => {
                         }}
                         onPointerDown={(e) => startPaneResize("col", resolvedLayout, e)}
                         title="Drag to resize columns"
-                      >
-                        <span className="resizer-grip" />
-                      </div>
+                      />
                     )}
                     {showRowResizer && (
                       <div
@@ -5504,9 +5636,7 @@ export const App: React.FC = () => {
                         style={{ top: `calc(${(effRow * 100).toFixed(2)}% - 5px)` }}
                         onPointerDown={(e) => startPaneResize("row", resolvedLayout, e)}
                         title="Drag to resize rows"
-                      >
-                        <span className="resizer-grip" />
-                      </div>
+                      />
                     )}
                   </div>
                 </div>

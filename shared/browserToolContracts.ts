@@ -50,6 +50,7 @@ export const MCP_TO_INTERNAL_TOOL_MAP = {
   browser_webmcp_call: "tab_webmcp_call",
   save_workflow_script: "save_workflow_script",
   run_workflow_script: "run_workflow_script",
+  mark_workflow_script: "mark_workflow_script",
   save_agent_skill: "save_agent_skill",
 
   // External MCP bridge (3)

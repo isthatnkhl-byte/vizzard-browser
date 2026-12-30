@@ -20,6 +20,7 @@ import { beginMcpOAuth } from "../electron/main/mcp/oauthDiscovery";
 import { McpManager } from "../electron/main/mcp/mcpManager";
 import {
   extractOAuthUrlsFromStdioOutput,
+  findExternalSystemBrowser,
   launchSystemBrowserOAuth,
   validateExternalOAuthUrl,
 } from "../electron/main/mcp/systemBrowserOAuth";
@@ -337,6 +338,42 @@ describe("External Apps Catalog & Streamlined OAuth MCP Workflow", () => {
     expect(extractOAuthUrlsFromStdioOutput(stdioStderr)).toEqual([
       "https://accounts.google.com/o/oauth2/v2/auth?client_id=123&redirect_uri=http%3A%2F%2F127.0.0.1%3A3000%2Foauth2callback",
     ]);
+
+    // When Vizzard is registered as the OS default browser, launch a real external browser directly.
+    const detectedEdge = findExternalSystemBrowser({
+      platform: "win32",
+      env: { ProgramFiles: "C:\\Program Files", "ProgramFiles(x86)": "C:\\Program Files (x86)" },
+      existsSync: (p) => p.toLowerCase().endsWith("msedge.exe") && p.includes("Program Files (x86)"),
+    });
+    expect(detectedEdge?.name).toBe("Microsoft Edge");
+
+    const spawned: Array<{ url: string; exe: string }> = [];
+    const fallbackOpened: string[] = [];
+    await launchSystemBrowserOAuth("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc", {
+      openExternal: async (url) => {
+        fallbackOpened.push(url);
+      },
+      isAppDefaultBrowser: () => true,
+      findExternalBrowser: () => detectedEdge,
+      spawnBrowser: async (url, exe) => {
+        spawned.push({ url, exe });
+      },
+    });
+    expect(fallbackOpened).toEqual([]);
+    expect(spawned).toEqual([
+      {
+        url: "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc",
+        exe: detectedEdge!.executablePath,
+      },
+    ]);
+
+    await expect(
+      launchSystemBrowserOAuth("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc", {
+        openExternal: async () => {},
+        isAppDefaultBrowser: () => true,
+        findExternalBrowser: () => null,
+      }),
+    ).rejects.toThrow(/default browser/i);
   });
 
   it("handles browser favicon probes, Connection: close, error_description, and focus callback on loopback OAuth", async () => {

@@ -81,6 +81,26 @@ describe("Post-completion Trace Collapse, Learned Scripts, Horizontal Scroll & S
       const updated = store.getScript("attempt_quiz_loop");
       expect(updated?.runCount).toBe(1);
       expect(store.forPromptContext("https://quiz.example.com")[0]?.name).toContain("attempt_quiz_loop");
+
+      const worked = store.markScriptOutcome(saved.slug, "worked");
+      expect(worked.status).toBe("active");
+      expect(worked.runCount).toBe(2);
+
+      const stale = store.markScriptOutcome(saved.slug, "stale", "Button selector moved after redesign");
+      expect(stale.status).toBe("stale");
+      expect(store.getScript(saved.slug)).toBeUndefined();
+      expect(store.listScripts("https://quiz.example.com")).toHaveLength(0);
+      expect(store.forPromptContext("https://quiz.example.com")).toHaveLength(0);
+
+      // Re-saving an updated script reactivates it cleanly.
+      const reactivated = store.saveScript({
+        name: "Attempt Quiz Loop",
+        domain: "https://quiz.example.com/practice",
+        description: "Updated for new layout.",
+        code: "await page.click({ role: 'button', name: 'Next' });",
+      });
+      expect(reactivated.version).toBe(2);
+      expect(store.listScripts("https://quiz.example.com")).toHaveLength(1);
     } finally {
       db.close();
     }

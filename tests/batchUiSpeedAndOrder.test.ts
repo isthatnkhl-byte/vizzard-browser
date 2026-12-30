@@ -69,8 +69,8 @@ describe("Ordered same-tab UI batching & speed optimizations", () => {
     const compact = systemPrompt({ compact: true });
 
     expect(full1).toBe(full2);
-    expect(full1).toContain("chain multiple ordered tool calls in a single turn array");
-    expect(compact).toContain("Chain multiple already-visible same-page UI steps in exact order");
+    expect(full1).toContain("Chain multiple ordered tool calls in a single turn array");
+    expect(compact).toContain("Chain already-visible UI steps in order");
   });
 
   it("exposes preset model catalogs (including gemini-3.5-flash-lite & gemini-4-hydrogen) and effort levels", () => {

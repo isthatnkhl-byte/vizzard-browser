@@ -139,19 +139,93 @@ export const IconBrowserLogo: React.FC<IconProps> = ({ size = 15 }) => (
   </svg>
 );
 
+const faviconResolveCache = new Map<string, string | null>();
+const faviconResolveInFlight = new Map<string, Promise<string | undefined>>();
+
+function getFaviconCacheKey(faviconUrl?: string, pageUrl?: string): string | null {
+  if (faviconUrl && /^https?:\/\//i.test(faviconUrl)) return `u:${faviconUrl}`;
+  if (pageUrl && /^https?:\/\//i.test(pageUrl)) {
+    try {
+      const origin = new URL(pageUrl).origin;
+      return `o:${origin}`;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export const SiteLogo: React.FC<{
   faviconUrl?: string;
   pageUrl?: string;
   size?: number;
-}> = ({ faviconUrl, pageUrl: _pageUrl, size = 15 }) => {
+}> = ({ faviconUrl, pageUrl, size = 15 }) => {
   const [failedSrc, setFailedSrc] = React.useState<string | null>(null);
-  const candidateSrc = React.useMemo(() => {
-    // Only render pre-fetched data:image/ favicons so UI never emits ambient requests bypassing workspace Tor/VPN.
-    if (faviconUrl && faviconUrl.startsWith("data:image/")) {
-      return faviconUrl;
+  const directDataSrc =
+    faviconUrl && faviconUrl.startsWith("data:image/") ? faviconUrl : undefined;
+  const cacheKey = React.useMemo(
+    () => (directDataSrc ? null : getFaviconCacheKey(faviconUrl, pageUrl)),
+    [directDataSrc, faviconUrl, pageUrl],
+  );
+  const [resolvedSrc, setResolvedSrc] = React.useState<string | undefined>(() => {
+    if (!cacheKey) return undefined;
+    const hit = faviconResolveCache.get(cacheKey);
+    return typeof hit === "string" ? hit : undefined;
+  });
+
+  React.useEffect(() => {
+    if (directDataSrc || !cacheKey) {
+      setResolvedSrc(undefined);
+      return;
     }
-    return undefined;
-  }, [faviconUrl]);
+    const cached = faviconResolveCache.get(cacheKey);
+    if (cached !== undefined) {
+      setResolvedSrc(cached ?? undefined);
+      return;
+    }
+    const api = window.vizzardAPI;
+    if (!api) return;
+    let active = true;
+    let pending = faviconResolveInFlight.get(cacheKey);
+    if (!pending) {
+      pending = api
+        .invoke("favicons:resolve", {
+          ...(faviconUrl && /^https?:\/\//i.test(faviconUrl) ? { url: faviconUrl } : {}),
+          ...(pageUrl && /^https?:\/\//i.test(pageUrl) ? { pageUrl } : {}),
+        })
+        .then((res) => {
+          const out =
+            res && typeof res === "object" && typeof (res as { dataUrl?: unknown }).dataUrl === "string"
+              ? (res as { dataUrl: string }).dataUrl
+              : undefined;
+          if (out) {
+            if (faviconResolveCache.has(cacheKey)) {
+              faviconResolveCache.delete(cacheKey);
+            } else if (faviconResolveCache.size >= 128) {
+              const oldestKey = faviconResolveCache.keys().next().value;
+              if (oldestKey !== undefined) faviconResolveCache.delete(oldestKey);
+            }
+            faviconResolveCache.set(cacheKey, out);
+          }
+          return out;
+        })
+        .catch(() => {
+          return undefined;
+        })
+        .finally(() => {
+          faviconResolveInFlight.delete(cacheKey);
+        });
+      faviconResolveInFlight.set(cacheKey, pending);
+    }
+    void pending.then((dataUrl) => {
+      if (active && dataUrl) setResolvedSrc(dataUrl);
+    });
+    return () => {
+      active = false;
+    };
+  }, [directDataSrc, cacheKey, faviconUrl, pageUrl]);
+
+  const candidateSrc = directDataSrc ?? resolvedSrc;
 
   if (!candidateSrc || failedSrc === candidateSrc) {
     return (
@@ -174,35 +248,43 @@ export const SiteLogo: React.FC<{
   );
 };
 
-export const IconSidebar: React.FC<IconProps> = ({ size = 15 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-    <rect x="3" y="4" width="18" height="16" rx="2.5" />
-    <line x1="9" y1="4" x2="9" y2="20" />
+export const IconYtMusic: React.FC<IconProps> = ({ size = 18 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" shapeRendering="geometricPrecision">
+    <circle cx="12" cy="12" r="11" fill="#FF0000" />
+    <circle cx="12" cy="12" r="6.4" fill="none" stroke="#FFFFFF" strokeWidth="1.4" />
+    <polygon points="10.2,8.8 15.8,12 10.2,15.2" fill="#FFFFFF" />
   </svg>
 );
 
-export const IconBack: React.FC<IconProps> = ({ size = 15 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-    <polyline points="15 18 9 12 15 6" />
+export const IconSidebar: React.FC<IconProps> = ({ size = 16 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" shapeRendering="geometricPrecision">
+    <rect x="3" y="4" width="18" height="16" rx="3" />
+    <line x1="9" y1="4.5" x2="9" y2="19.5" />
   </svg>
 );
 
-export const IconForward: React.FC<IconProps> = ({ size = 15 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-    <polyline points="9 18 15 12 9 6" />
+export const IconBack: React.FC<IconProps> = ({ size = 16 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" shapeRendering="geometricPrecision">
+    <path d="M15 5.5 8.5 12 15 18.5" />
   </svg>
 );
 
-export const IconReload: React.FC<IconProps> = ({ size = 15 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-    <polyline points="21 3 21 9 15 9" />
+export const IconForward: React.FC<IconProps> = ({ size = 16 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" shapeRendering="geometricPrecision">
+    <path d="M9 5.5 15.5 12 9 18.5" />
   </svg>
 );
 
-export const IconHome: React.FC<IconProps> = ({ size = 15 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" />
+export const IconReload: React.FC<IconProps> = ({ size = 16 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.05" strokeLinecap="round" strokeLinejoin="round" shapeRendering="geometricPrecision">
+    <path d="M20.5 12a8.5 8.5 0 1 1-2.55-6.08" />
+    <path d="M20.5 4.2v4.6h-4.6" />
+  </svg>
+);
+
+export const IconHome: React.FC<IconProps> = ({ size = 16 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" shapeRendering="geometricPrecision">
+    <path d="M3.5 10.75 12 3.5l8.5 7.25V19a1.5 1.5 0 0 1-1.5 1.5h-4.5v-5.5a1 1 0 0 0-1-1h-3a1 1 0 0 0-1 1v5.5H5A1.5 1.5 0 0 1 3.5 19z" />
   </svg>
 );
 

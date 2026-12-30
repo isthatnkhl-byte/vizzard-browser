@@ -306,6 +306,8 @@ export class OmniboxSuggestOverlayController {
   private isVisible = false;
   private lastBoundsKey = "";
   private requestSeq = 0;
+  private idleDestroyTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly IDLE_DESTROY_MS = 30_000;
 
   constructor(window: BrowserWindow, preloadPath: string) {
     this.window = window;
@@ -322,6 +324,10 @@ export class OmniboxSuggestOverlayController {
   }
 
   private ensureView(): Promise<void> {
+    if (this.idleDestroyTimer) {
+      clearTimeout(this.idleDestroyTimer);
+      this.idleDestroyTimer = null;
+    }
     if (this.readyPromise) return this.readyPromise;
     if (this.window.isDestroyed()) return Promise.resolve();
 
@@ -409,10 +415,20 @@ export class OmniboxSuggestOverlayController {
     } catch {
       // Ignore
     }
+    if (this.idleDestroyTimer) clearTimeout(this.idleDestroyTimer);
+    this.idleDestroyTimer = setTimeout(() => {
+      this.idleDestroyTimer = null;
+      if (!this.isVisible) this.destroy();
+    }, OmniboxSuggestOverlayController.IDLE_DESTROY_MS);
   }
 
   destroy(): void {
+    if (this.idleDestroyTimer) {
+      clearTimeout(this.idleDestroyTimer);
+      this.idleDestroyTimer = null;
+    }
     this.isVisible = false;
+    this.isLoaded = false;
     const view = this.view;
     this.view = null;
     this.readyPromise = null;

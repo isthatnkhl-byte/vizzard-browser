@@ -66,6 +66,7 @@ import { openVizzardDatabase } from "./storage/database";
 import { createSqliteModelTraces } from "./storage/traces";
 import { VaultStore } from "./storage/vaultStore";
 import { createKeepOutStore, type KeepOutStore } from "./security/keepOutStore";
+import { MemoryService } from "./memory/memoryService";
 import { createApprovals, createFailClosedBaselineReview, createTrustGate } from "./trust/trust";
 
 export type ApplicationLifecycleState =
@@ -269,6 +270,7 @@ export interface VizzardApplication<
   readonly approvals?: ApprovalPort;
   readonly memoryCurator?: MemoryCuratorPort;
   readonly memoryRecall?: MemoryRecallPort;
+  readonly memoryService: MemoryService;
   readonly artifacts?: ArtifactStorePort;
   readonly objectStore?: PrivateObjectStore;
   readonly localFiles?: LocalFilesPort;
@@ -425,6 +427,12 @@ export function createVizzardApplication<
         })
       : undefined);
   const keepOutStore = overrides.keepOutStore ?? createKeepOutStore({ database });
+  const memoryService = new MemoryService({
+    dataDir: options.dataDir,
+    database,
+    ephemeral: options.ephemeral,
+    curator: overrides.memoryCurator,
+  });
   const tasks =
     overrides.tasks ??
     (database
@@ -577,6 +585,11 @@ export function createVizzardApplication<
         keepOutStore: deps.keepOutStore ?? keepOutStore,
         database,
         dataDir: options.dataDir,
+        getSecrets: () => collectSettingsSecrets(deps.getSettings),
+        recallMemory: overrides.memoryRecall
+          ? async (query, _sessionId, signal) =>
+              (await overrides.memoryRecall!.recall({ prompt: query }, signal)) ?? null
+          : async (query) => memoryService.recallSimple(query),
       }));
 
   let lifecycle: ApplicationLifecycleState = "created";
@@ -615,6 +628,18 @@ export function createVizzardApplication<
         tasks.reconcileOnBoot?.();
       },
       after: threadQueue ? ["threadQueue.sweep"] : [],
+      critical: false,
+      timeoutMs: 10_000,
+    });
+  }
+
+  if (database && !options.ephemeral) {
+    bootStages.push({
+      name: "memory.lintOnBoot",
+      hook: () => {
+        memoryService.runLint();
+      },
+      after: [],
       critical: false,
       timeoutMs: 10_000,
     });
@@ -753,6 +778,10 @@ export function createVizzardApplication<
         tasks.startScheduler();
       }
       registerTeardown("tasks.scheduler", () => tasks.stopScheduler());
+    }
+    if (!options.ephemeral) {
+      memoryService.startReflectSchedule();
+      registerTeardown("memory.reflectSchedule", () => memoryService.stopReflectSchedule());
     }
     attached = { toolExecutor, aiLoop };
     return attached;
@@ -951,6 +980,7 @@ export function createVizzardApplication<
     approvals,
     memoryCurator: overrides.memoryCurator,
     memoryRecall: overrides.memoryRecall,
+    memoryService,
     artifacts,
     objectStore: overrides.objectStore,
     localFiles: overrides.localFiles,

@@ -335,14 +335,19 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
   const activePresetMeta =
     COMPANION_PRESETS.find((p) => p.id === companionVariant) ?? COMPANION_PRESETS[0];
   const activeSession = chat.sessions?.find((s) => s.id === chat.sessionId);
+  const retryLabel =
+    chat.retryCountdownSec && chat.retryCountdownSec > 0
+      ? `${chat.retryReason || "Retrying"} (${chat.retryCountdownSec}s)`
+      : null;
   const statusLabel =
-    chat.status === "running"
+    retryLabel ??
+    (chat.status === "running"
       ? formatCompanionActivityLabel(companionActivity)
       : chat.status === "waiting_user"
         ? "Needs input"
         : chat.status === "error"
           ? "Attention"
-          : "Standby";
+          : "Standby");
 
   useEffect(() => {
     if (!isEmpty) {
@@ -487,11 +492,12 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
   );
 
   const activeWhisperText =
-    chat.status === "running"
+    retryLabel ??
+    (chat.status === "running"
       ? formatCompanionActivityLabel(companionActivity)
       : chat.status === "waiting_user"
         ? "Waiting for input"
-        : null;
+        : null);
 
   const handleHeroPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -916,6 +922,27 @@ export const AgentChatStage: React.FC<AgentChatStageProps> = ({
                     setSavablePrompts((prev) => prev.filter((item) => item.requestId !== reqId))
                   }
                 />
+                {chat.retryCountdownSec && chat.retryCountdownSec > 0 ? (
+                  <div className="agent-retry-card" role="status" aria-live="polite">
+                    <div className="agent-retry-card-row">
+                      <span className="agent-retry-card-text">
+                        {chat.retryReason || "Model stopped suddenly"}, retrying in{" "}
+                        <strong>{chat.retryCountdownSec}s</strong>
+                      </span>
+                      <button type="button" className="agent-retry-stop-btn" onClick={onStop}>
+                        Stop
+                      </button>
+                    </div>
+                    <div className="agent-retry-bar">
+                      <div
+                        className="agent-retry-bar-fill"
+                        style={{
+                          width: `${Math.min(100, (chat.retryCountdownSec / Math.max(1, chat.retryTotalSec || 10)) * 100)}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                ) : null}
                 <div ref={feedEndRef} />
               </div>
             </div>

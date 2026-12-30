@@ -265,7 +265,7 @@ describe("Curriculum Phase 5 (T21-T25): Speed, Caching, Flow Replay & Midpoint C
     expect(modelContext(cliGemini).model.contextWindow).toBeGreaterThanOrEqual(200_000);
   });
 
-  it("T25 (F5): enforces zero doc-to-schema drift across all 43 MCP tools, internal tools, browser_run, and docs/browser-mcp.md", () => {
+  it("T25 (F5): enforces zero doc-to-schema drift across all 44 MCP tools, internal tools, browser_run, and docs/browser-mcp.md", () => {
     const repoRoot = process.cwd();
     const serverSrc = fs.readFileSync(path.join(repoRoot, "electron/main/mcp/browserControlServer.ts"), "utf8");
     const doc = fs.readFileSync(path.join(repoRoot, "docs/browser-mcp.md"), "utf8");
@@ -275,7 +275,7 @@ describe("Curriculum Phase 5 (T21-T25): Speed, Caching, Flow Replay & Midpoint C
       ...EXTERNAL_MCP_TOOL_DEFINITIONS.map((t) => t.name),
     ]);
 
-    expect(registered.length).toBe(43);
+    expect(registered.length).toBe(44);
     expect(new Set(registered)).toEqual(new Set(MCP_TOOL_NAMES));
     for (const [mcpName, internalName] of Object.entries(MCP_TO_INTERNAL_TOOL_MAP)) {
       expect(allInternal.has(internalName)).toBe(true);

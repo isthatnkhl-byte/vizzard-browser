@@ -505,7 +505,8 @@ function buildAction(
   if (method === "screenshot") return "screenshot";
   switch (method) {
     case "open": {
-      const url = asString(args[0], "url");
+      const url = asString(args[0], "url").trim();
+      if (!url) throw new Error("Expected non-empty URL for open().");
       const opts = optObj(args[1]);
       const waitMs = asOptionalNumber(opts.waitMs);
       return {
@@ -565,29 +566,36 @@ function buildAction(
       };
     }
     case "select": {
-      const selector = asString(args[0], "selector");
-      const option = asString(args[1], "option");
+      const target = parseTargetArg(args[0], undefined, false);
+      const option =
+        typeof args[1] === "number" && Number.isFinite(args[1])
+          ? String(args[1])
+          : asString(args[1], "option");
       return {
-        step: { action: "select", selector, option },
+        step: { action: "select", ...target, option },
         observe: false,
       };
     }
     case "check": {
-      const selector = asString(args[0], "selector");
-      return { step: { action: "check", selector }, observe: false };
+      const target = parseTargetArg(args[0], undefined, false);
+      return { step: { action: "check", ...target }, observe: false };
     }
     case "uncheck": {
-      const selector = asString(args[0], "selector");
-      return { step: { action: "uncheck", selector }, observe: false };
+      const target = parseTargetArg(args[0], undefined, false);
+      return { step: { action: "uncheck", ...target }, observe: false };
     }
     case "hover": {
       const target = parseTargetArg(args[0], undefined, true);
       return { step: { action: "hover", ...target }, observe: false };
     }
     case "drag": {
-      const selector = asString(args[0], "selector");
-      const targetSelector = asString(args[1], "targetSelector");
-      return { step: { action: "drag", selector, targetSelector }, observe: false };
+      const source = parseTargetArg(args[0], undefined, false);
+      const dest = parseTargetArg(args[1], undefined, false);
+      const targetSelector = dest.selector;
+      if (!source.selector || !targetSelector) {
+        throw new Error("Expected source and target selectors or elementId objects for drag().");
+      }
+      return { step: { action: "drag", selector: source.selector, targetSelector }, observe: false };
     }
     case "interact": {
       const opts = optObj(args[0]);
@@ -687,6 +695,12 @@ function buildAction(
     case "reload":
       return { step: { action: "reload" }, observe: false };
     case "wait": {
+      if (typeof args[0] === "number" && Number.isFinite(args[0])) {
+        return {
+          step: { action: "wait", waitMs: Math.max(0, Math.min(30_000, Math.round(args[0]))) },
+          observe: false,
+        };
+      }
       const opts = optObj(args[0]);
       const text = asOptionalString(opts.text);
       const url = asOptionalString(opts.url);
@@ -938,9 +952,10 @@ export async function runBrowserScript(
   };
 
   let logs: string[] = [];
+  let stderrSnippet = "";
   let serialized = "";
   let hasResult = false;
-  let child: ChildProcessByStdio<Writable, Readable, null> | undefined;
+  let child: ChildProcessByStdio<Writable, Readable, Readable> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let runFailure:
     | { kind: "timeout" }
@@ -998,8 +1013,15 @@ export async function runBrowserScript(
           "-e",
           SANDBOX_WORKER_SOURCE,
         ],
-        { env, stdio: ["pipe", "pipe", "ignore"] },
+        { env, stdio: ["pipe", "pipe", "pipe"] },
       );
+
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => {
+        if (stderrSnippet.length < 2_000) {
+          stderrSnippet = (stderrSnippet + chunk).slice(0, 2_000);
+        }
+      });
 
       const sendToChild = (msg: Record<string, unknown>) => {
         if (settled || !child || child.stdin.destroyed) return;
@@ -1072,14 +1094,40 @@ export async function runBrowserScript(
 
       child.on("close", (exitCode, exitSignal) => {
         if (settled) return;
+        const tailLine = stdoutBuffer.trim();
+        stdoutBuffer = "";
+        if (tailLine) {
+          try {
+            const tailMsg = JSON.parse(tailLine) as WorkerMessage;
+            if (tailMsg.type === "done") {
+              logs = tailMsg.logs;
+              serialized = tailMsg.result;
+              hasResult = tailMsg.hasResult;
+              finish();
+              return;
+            }
+            if (tailMsg.type === "error") {
+              logs = tailMsg.logs;
+              runFailure ??= { kind: "script", message: tailMsg.message };
+              if (!controller.signal.aborted) controller.abort(new Error(tailMsg.message));
+              finish();
+              return;
+            }
+          } catch {
+            // Ignore non-JSON trailing output
+          }
+        }
         if (!paused) {
           if (timedOut) runFailure ??= { kind: "timeout" };
           else runFailure ??= { kind: "exit", exitCode, signal: exitSignal };
           const detail = exitSignal
             ? `signal ${exitSignal}`
             : `exit code ${exitCode ?? "unknown"}`;
+          const errDetail = stderrSnippet.trim()
+            ? ` (${stderrSnippet.trim().slice(0, 400)})`
+            : "";
           if (!controller.signal.aborted) {
-            controller.abort(new Error(`tab_run exited unexpectedly (${detail}).`));
+            controller.abort(new Error(`tab_run exited unexpectedly (${detail})${errDetail}.`));
           }
         }
         finish();
@@ -1136,7 +1184,14 @@ export async function runBrowserScript(
     const detail = runFailure.signal
       ? `signal ${runFailure.signal}`
       : `exit code ${runFailure.exitCode ?? "unknown"}`;
-    throw new Error(withActionSummary(`tab_run exited unexpectedly (${detail}).`));
+    const errDetail = stderrSnippet.trim()
+      ? ` (${stderrSnippet.trim().slice(0, 400)})`
+      : "";
+    throw new Error(
+      withActionSummary(
+        `tab_run exited unexpectedly (${detail})${errDetail}. Stop retrying this script if it cannot run here and use direct tab_read / tab_click / tab_type tools instead.`,
+      ),
+    );
   }
 
   handlers.signal.throwIfAborted();

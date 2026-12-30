@@ -493,7 +493,7 @@ describe("Phase 4: Streaming Multi-Provider Router, Fallback Chains & Watchdogs"
 
   it("enforces watchdog constants and aborts hanging streams cleanly as timeout failures", async () => {
     expect(modelFirstEventMs).toBe(90_000);
-    expect(modelStreamSilenceMs).toBe(600_000);
+    expect(modelStreamSilenceMs).toBe(90_000);
     expect(localModelSilenceMs).toBe(1_800_000);
 
     const stallAi: AiProviderConfig = {

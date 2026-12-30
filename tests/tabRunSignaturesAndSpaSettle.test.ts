@@ -77,6 +77,35 @@ describe("tab_run signatures (evaluate fn + object targets) and description clar
     expect(seen[6]).toEqual({ action: "hover", role: "link", name: "Docs" });
   });
 
+  it("supports object targets on select/check/uncheck and numeric wait(ms) in tab_run", async () => {
+    const seen: BrowserRunAction[] = [];
+    const controller = new AbortController();
+    await runBrowserScript(
+      `
+      await page.select({ role: "combobox", name: "Country" }, "India");
+      await page.check({ role: "checkbox", name: "Agree" });
+      await page.uncheck("#newsletter");
+      await page.wait(250);
+      return "ok";
+      `,
+      {
+        signal: controller.signal,
+        act: async (step) => {
+          seen.push(step);
+          return { page: { url: "https://example.com/", text: "" } };
+        },
+        format: (p) => p.text,
+        screenshot: async () => undefined,
+      },
+    );
+    expect(seen).toEqual([
+      { action: "select", role: "combobox", name: "Country", option: "India" },
+      { action: "check", role: "checkbox", name: "Agree" },
+      { action: "uncheck", selector: "#newsletter" },
+      { action: "wait", waitMs: 250 },
+    ]);
+  });
+
   it("returns actionable errors for invalid page.evaluate and page.click arguments", async () => {
     const controller = new AbortController();
     await expect(

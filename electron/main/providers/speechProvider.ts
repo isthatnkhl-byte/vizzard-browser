@@ -241,6 +241,13 @@ function collectApiEndpoints(
   return candidates;
 }
 
+function isBlockedModelEndpointError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return /^(?:Blocked unsafe model endpoint:|Plaintext http:\/\/ model endpoints|Loopback model endpoints|Unsupported model endpoint scheme:|Model endpoint URL must not contain embedded credentials|Invalid model endpoint URL)/i.test(
+    err.message,
+  );
+}
+
 export class VizzardSpeechProvider implements SpeechPort {
   readonly id = "vizzard-speech";
   configured = true;
@@ -426,7 +433,7 @@ export class VizzardSpeechProvider implements SpeechPort {
             $synth.Dispose()
           }
         `;
-        const { stdout } = await runPowerShell(script, {}, 8_000, signal);
+        const { stdout } = await runPowerShell(script, {}, 15_000, signal);
         const sysVoices: SpeechVoiceOption[] = [];
         for (const rawLine of stdout.split(/\r?\n/)) {
           const line = rawLine.trim();
@@ -507,7 +514,10 @@ export class VizzardSpeechProvider implements SpeechPort {
           const text = await this.transcribeOpenAiCompatible(ep, bytes, resolvedMime, resolvedName, signal);
           this.lastSttEngine = `${ep.provider}-whisper`;
           return text;
-        } catch {
+        } catch (err) {
+          if (isBlockedModelEndpointError(err)) {
+            throw err;
+          }
           // Fall through cleanly
         }
       }
@@ -516,7 +526,10 @@ export class VizzardSpeechProvider implements SpeechPort {
           const text = await this.transcribeGemini(ep, bytes, resolvedMime, signal);
           this.lastSttEngine = "gemini-audio";
           return text;
-        } catch {
+        } catch (err) {
+          if (isBlockedModelEndpointError(err)) {
+            throw err;
+          }
           // Fall through cleanly
         }
       }
@@ -609,7 +622,10 @@ export class VizzardSpeechProvider implements SpeechPort {
             engine: "openai-tts",
           };
         }
-      } catch {
+      } catch (err) {
+        if (isBlockedModelEndpointError(err)) {
+          throw err;
+        }
         // Fall through cleanly to local Windows Speech synthesis
       }
     }
@@ -800,7 +816,7 @@ export class VizzardSpeechProvider implements SpeechPort {
         VIZZARD_TTS_VOICE: voiceName,
         VIZZARD_TTS_RATE: String(sapiRate),
       },
-      25_000,
+      45_000,
       signal,
     );
     const trimmed = stdout.trim();

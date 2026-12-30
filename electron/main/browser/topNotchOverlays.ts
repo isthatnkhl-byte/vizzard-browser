@@ -55,7 +55,7 @@ const SHADOW_PAD_TOP = 6;
 const SHADOW_PAD_BOTTOM = 40;
 const COLLAPSE_DURATION_MS = 155;
 const UNHOVER_GRACE_MS = 95;
-const CURSOR_POLL_MS = 20;
+const CURSOR_POLL_MS = 50;
 
 const OMNIBOX_MIN_WIDTH = 460;
 const OMNIBOX_MAX_WIDTH = 700;
@@ -1088,6 +1088,8 @@ class BaseTopNotchOverlay {
   protected isCollapsing = false;
   protected hideFinalizeTimer: NodeJS.Timeout | null = null;
   protected cursorPollTimer: NodeJS.Timeout | null = null;
+  protected idleDestroyTimer: NodeJS.Timeout | null = null;
+  private static readonly IDLE_DESTROY_MS = 30_000;
   protected outsideSinceMs: number | null = null;
   protected triggerRectDip: LayoutViewportRect = { x: 0, y: 0, width: 100, height: 20 };
   protected cardRectDip: LayoutViewportRect = { x: 0, y: 0, width: 300, height: 48 };
@@ -1120,6 +1122,10 @@ class BaseTopNotchOverlay {
   }
 
   protected async ensureReady(): Promise<WebContentsView | null> {
+    if (this.idleDestroyTimer) {
+      clearTimeout(this.idleDestroyTimer);
+      this.idleDestroyTimer = null;
+    }
     if (this.parentWindow.isDestroyed()) return null;
     if (this.view && !this.view.webContents.isDestroyed() && this.readyPromise) {
       await this.readyPromise;
@@ -1261,10 +1267,25 @@ class BaseTopNotchOverlay {
     } catch {
       // Already detached
     }
+    if (this.idleDestroyTimer) clearTimeout(this.idleDestroyTimer);
+    this.idleDestroyTimer = setTimeout(() => {
+      this.idleDestroyTimer = null;
+      if (!this.visible && !this.isCollapsing) {
+        this.destroy();
+      }
+    }, BaseTopNotchOverlay.IDLE_DESTROY_MS);
   }
 
   destroy(): void {
+    if (this.idleDestroyTimer) {
+      clearTimeout(this.idleDestroyTimer);
+      this.idleDestroyTimer = null;
+    }
     this.finalizeHide();
+    if (this.idleDestroyTimer) {
+      clearTimeout(this.idleDestroyTimer);
+      this.idleDestroyTimer = null;
+    }
     if (this.view && !this.view.webContents.isDestroyed()) {
       (this.view.webContents as unknown as { destroy?: () => void }).destroy?.();
     }

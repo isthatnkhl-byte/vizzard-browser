@@ -73,6 +73,7 @@ When external integrations are not connected, the server registers **40 built-in
 | `browser_webmcp_call` | Invoke a native page WebMCP tool in 1 fast call (`allowSubmit` optional). |
 | `save_workflow_script` | Save a reusable parameterized `browser_run` script (`name`, `domain`, `description`, `code`). |
 | `run_workflow_script` | Replay a saved workflow script inside the sandboxed `browser_run` VM with optional JSON `params`. |
+| `mark_workflow_script` | Mark a saved workflow script `worked` or `stale` after running it (`stale` immediately scrapes it out so it is not reused). |
 | `save_agent_skill` | Save a reusable `/command` agent skill (`name`, `command`, `description`, `promptTemplate`, `category`, `domain`). |
 
 ### External MCP Bridge (3 Tools, When Integrations Are Connected)

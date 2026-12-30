@@ -1090,6 +1090,30 @@ const MIGRATIONS: readonly DatabaseMigration[] = [
       UPDATE threads SET archived_at = NULL WHERE archived_at IS NOT NULL;
     `,
   },
+  {
+    version: 10,
+    name: "memory_firewall_v2",
+    sql: `
+      ALTER TABLE memory_entries ADD COLUMN origin TEXT NOT NULL DEFAULT 'stated';
+      ALTER TABLE memory_entries ADD COLUMN abstract TEXT;
+      ALTER TABLE memory_entries ADD COLUMN sources_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE memory_entries ADD COLUMN fact_json TEXT;
+      ALTER TABLE memory_entries ADD COLUMN archive_reason TEXT;
+      ALTER TABLE memory_entries ADD COLUMN superseded_by TEXT;
+      ALTER TABLE memory_entries ADD COLUMN edited_at TEXT;
+      ALTER TABLE memory_entries ADD COLUMN sensitive INTEGER NOT NULL DEFAULT 0;
+
+      CREATE TABLE IF NOT EXISTS memory_reflect_cursor (
+        owner_id TEXT PRIMARY KEY,
+        last_created_at TEXT,
+        last_message_id TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE INDEX IF NOT EXISTS memory_entries_owner_archived
+        ON memory_entries(owner_id, archived_at, updated_at DESC);
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

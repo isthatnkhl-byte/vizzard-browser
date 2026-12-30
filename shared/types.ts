@@ -843,6 +843,8 @@ export interface ChatMessageView {
   role: "user" | "assistant" | "system";
   text: string;
   thinkingText?: string;
+  isAck?: boolean;
+  reaction?: "thumbs_up" | "salute";
   modelUsed?: string;
   streaming?: boolean;
   screenshotPreview?: string;
@@ -888,6 +890,9 @@ export interface ChatLoopState {
   sessionId: string;
   status: "idle" | "running" | "waiting_user" | "error";
   error?: string;
+  retryCountdownSec?: number;
+  retryTotalSec?: number;
+  retryReason?: string;
   activeTabId: string | null;
   messages: ChatMessageView[];
   sessions?: ChatSessionSummary[];
@@ -1130,6 +1135,7 @@ export interface IPCStateSnapshotMap {
     pendingSave: PendingVaultSavePrompt | null;
     encryptionAvailable: boolean;
   };
+  "memory.state": MemoryStateSnapshot;
   "permissions.state": {
     originPermissions: Record<string, Partial<Record<SitePermissionKind, PermissionDecision>>>;
     pendingPrompt: PendingPermissionPrompt | null;
@@ -1329,6 +1335,32 @@ export interface DendriteInvokeMap {
   "vault:copy-totp": { entryId: string };
   "vault:export-encrypted": { passphrase: string };
   "vault:import-encrypted": { passphrase: string };
+  "memory:get-state": Record<string, never>;
+  "memory:add": {
+    area: MemoryAreaView;
+    title?: string;
+    slug?: string;
+    abstract?: string;
+    text: string;
+    status?: MemoryStatusView;
+    expires?: string;
+  };
+  "memory:update": {
+    id: string;
+    area?: MemoryAreaView;
+    title?: string;
+    abstract?: string;
+    text?: string;
+    expires?: string | null;
+  };
+  "memory:confirm": { id: string };
+  "memory:archive": { id: string };
+  "memory:restore": { id: string };
+  "memory:delete": { id: string };
+  "memory:lint": Record<string, never>;
+  "memory:export-markdown": Record<string, never>;
+  "memory:import-markdown": Record<string, never>;
+  "memory:reflect-now": Record<string, never>;
   "os:get-default-status": Record<string, never>;
   "os:set-default-browser": Record<string, never>;
   "os:open-default-apps": Record<string, never>;
@@ -1487,6 +1519,7 @@ export interface DendriteInvokeMap {
   "smtc:prev": Record<string, never>;
   "smtc:stop": Record<string, never>;
   "ytmusic:toggle": Record<string, never>;
+  "favicons:resolve": { url?: string; pageUrl?: string; workspaceId?: string };
   "ytmusic:open": Record<string, never>;
   "ytmusic:close": Record<string, never>;
   "doc-studio:pick-file": Record<string, never>;
@@ -1629,4 +1662,51 @@ export interface DatabaseHealthSummary {
   closed: boolean;
   statementCacheSize?: number;
   walSizeBytes?: number;
+}
+
+export type MemoryAreaView = "about" | "preferences" | "people" | "routines" | "lessons";
+export type MemoryStatusView = "tentative" | "observed" | "stated";
+export type MemoryOriginView = "inferred" | "stated" | "edited";
+
+export interface MemoryEntryView {
+  id: string;
+  area: MemoryAreaView;
+  slug: string;
+  title: string;
+  abstract?: string;
+  text: string;
+  status: MemoryStatusView;
+  origin: MemoryOriginView;
+  sources: string[];
+  quote?: string;
+  expires?: string;
+  createdAt: string;
+  updatedAt: string;
+  editedAt?: string;
+  archivedAt?: string;
+  archiveReason?: string;
+  supersededBy?: string;
+}
+
+export interface MemoryLintReportView {
+  expiredCount: number;
+  staleCount: number;
+  duplicateCount: number;
+  totalChanges: number;
+  archivedIds: string[];
+}
+
+export interface MemoryStateSnapshot {
+  entries: MemoryEntryView[];
+  archive: MemoryEntryView[];
+  byteSize: number;
+  liveByteSize: number;
+  maxBytes: number;
+  curatorConfigured: boolean;
+  lastLintReport?: MemoryLintReportView;
+  skills: Array<{
+    name: string;
+    description: string;
+    source: "builtin" | "workflow";
+  }>;
 }

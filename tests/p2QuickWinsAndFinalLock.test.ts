@@ -108,11 +108,25 @@ describe("Section 1 P2 Quick Wins & Final Security Lock", () => {
     expect(isLoopbackHostname("::ffff:0808:0808")).toBe(false);
   });
 
-  it("shouldUseStrictWebRtc honors explicit vpnWebRtcStrict: true even when proxyMode is direct", () => {
+  it("shouldUseStrictWebRtc enforces strict UDP only when VPN, manual proxy, or Incognito is active", () => {
     expect(
       shouldUseStrictWebRtc("ws-1", {
         vpnMode: "off",
         proxyMode: "direct",
+        vpnWebRtcStrict: true,
+      } as never),
+    ).toBe(false);
+    expect(
+      shouldUseStrictWebRtc("ws-1", {
+        vpnMode: "wireguard",
+        proxyMode: "direct",
+        vpnWebRtcStrict: true,
+      } as never),
+    ).toBe(true);
+    expect(
+      shouldUseStrictWebRtc("ws-1", {
+        vpnMode: "off",
+        proxyMode: "manual",
         vpnWebRtcStrict: true,
       } as never),
     ).toBe(true);

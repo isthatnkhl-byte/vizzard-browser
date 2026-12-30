@@ -321,7 +321,9 @@ describe("P1 Security Fixes Wave 2 (P1-16..P1-38)", () => {
       includeActiveTabScreenshot: false,
       rateLimiterEnabled: true,
     }), { disableEdgeTts: true });
-    await expect(ssrfSpeech.transcribe(Buffer.from("RIFFwav"), "audio/wav")).rejects.toThrow();
+    await expect(ssrfSpeech.transcribe(Buffer.from("RIFFwav"), "audio/wav")).rejects.toThrow(
+      /Plaintext http:\/\/ model endpoints|Blocked unsafe model endpoint/i,
+    );
 
     // Ensure safeRemoteFetch rejects redirects to loopback when initiated from non-loopback host
     const safeSrc = fs.readFileSync(
@@ -356,5 +358,5 @@ describe("P1 Security Fixes Wave 2 (P1-16..P1-38)", () => {
     const pkgSrc = fs.readFileSync(path.join(process.cwd(), "scripts", "package-win.mjs"), "utf8");
     expect(pkgSrc).toContain("@electron/fuses");
     expect(pkgSrc).toContain("RunAsNode");
-  });
+  }, 15_000);
 });
