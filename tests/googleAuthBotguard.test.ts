@@ -3,6 +3,10 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
+vi.mock("electron", () => ({
+  app: { getPath: () => "", isPackaged: false },
+  session: { fromPartition: () => ({}) },
+}));
 import {
   CHROME_COMPAT_MEMBERS_SCRIPT,
   applyNativeChromeUserAgentMetadata,

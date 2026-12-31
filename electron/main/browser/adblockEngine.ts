@@ -11,7 +11,7 @@ import type { AdblockStats, BlockedRequestLogEntry, ExtensionInfo } from "../../
 import { readResponseTextBounded, safePublicFetchResolved } from "../mcp/safeRemoteFetch";
 import { extractOnionLocationFromHeaders } from "../network/httpsOnlyGuard";
 import { assertPublicAgentUrl, isLiteralPrivateOrLocalUrl } from "../network/ssrfGuard";
-import { isAuthOrIdentityFlowUrl, isGoogleAuthCompanionUrl } from "./sessionManager";
+import { isAuthOrIdentityFlowUrl, isGoogleAuthCompanionUrl } from "./authUrlMatchers";
 
 /**
  * Known adblock extensions detected for hand-off awareness.

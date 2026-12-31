@@ -1,4 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+vi.mock("electron", () => ({
+  app: { getPath: () => "", isPackaged: false },
+  session: { fromPartition: () => ({}) },
+}));
 import type { DesktopCapturerSource } from "electron";
 import {
   buildPopupBrowserWindowOptions,

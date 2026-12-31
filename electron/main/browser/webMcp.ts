@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { WebContents, WebFrameMain } from "electron";
-import { isAuthOrIdentityFlowUrl, isGoogleAuthCompanionUrl } from "./sessionManager";
+import { isAuthOrIdentityFlowUrl, isGoogleAuthCompanionUrl } from "./authUrlMatchers";
 
 export interface WebMcpToolAnnotations {
   readOnlyHint?: boolean;
