@@ -11,7 +11,7 @@ import type { AdblockStats, BlockedRequestLogEntry, ExtensionInfo } from "../../
 import { readResponseTextBounded, safePublicFetchResolved } from "../mcp/safeRemoteFetch";
 import { extractOnionLocationFromHeaders } from "../network/httpsOnlyGuard";
 import { assertPublicAgentUrl, isLiteralPrivateOrLocalUrl } from "../network/ssrfGuard";
-import { isAuthOrIdentityFlowUrl } from "./sessionManager";
+import { isAuthOrIdentityFlowUrl, isGoogleAuthCompanionUrl } from "./sessionManager";
 
 /**
  * Known adblock extensions detected for hand-off awareness.
@@ -118,16 +118,50 @@ const BUNDLED_ABP_RULES = [
   "/gampad/ads",
   "/pixel.gif$image",
   "@@||accounts.google.com^",
+  "@@||accounts.google.co.in^",
+  "@@||accounts.google.co.uk^",
+  "@@||accounts.google.de^",
+  "@@||accounts.google.fr^",
+  "@@||accounts.google.ca^",
+  "@@||accounts.google.com.au^",
+  "@@||accounts.google.com.br^",
+  "@@||accounts.google.co.jp^",
+  "@@||accounts.google.com.mx^",
+  "@@||accounts.google.com.sg^",
+  "@@||accounts.google.com.tr^",
+  "@@||accounts.google.es^",
+  "@@||accounts.google.it^",
+  "@@||accounts.google.nl^",
+  "@@||accounts.google.pl^",
+  "@@||accounts.google.co.za^",
+  "@@||accounts.google.co.nz^",
+  "@@||accounts.google.com.ar^",
+  "@@||accounts.google.co.kr^",
   "@@||accounts.youtube.com^",
   "@@||myaccount.google.com^",
+  "@@||gds.google.com^",
   "@@||apis.google.com^",
+  "@@||content.googleapis.com^",
+  "@@||oauth2.googleapis.com^",
+  "@@||identitytoolkit.googleapis.com^",
+  "@@||securetoken.googleapis.com^",
+  "@@||identity.googleapis.com^",
+  "@@||iamcredentials.googleapis.com^",
+  "@@||www.google.com/recaptcha/",
+  "@@||www.google.com/js/bg/",
+  "@@||www.google.com/gsi/",
+  "@@||www.recaptcha.net^",
   "@@||ssl.gstatic.com^",
   "@@||www.gstatic.com^",
   "@@||waa-pa.clients6.google.com^",
+  "@@||signaler-pa.clients6.google.com^",
+  "@@||people-pa.clients6.google.com^",
+  "@@||ogads-pa.clients6.google.com^",
   "@@||jnn-pa.googleapis.com^",
   "@@||csp.withgoogle.com^",
   "@@||ogs.google.com^",
   "@@||play.google.com/log",
+  "@@||hcaptcha.com^",
   "@@||accounts.spotify.com^",
   "@@||open.spotify.com^",
   "@@||spotify.com^",
@@ -162,7 +196,6 @@ const BUNDLED_ABP_RULES = [
   "@@||gce1-spclient.spotify.com^",
   "@@||apresolve.spotify.com^",
   "@@||dealer.spotify.com^",
-  "@@||play.google.com/log",
   "@@||discord.media^",
   "@@||*.discord.media^",
   "@@||latency.discord.media^",
@@ -1013,7 +1046,15 @@ export class AdblockEngine {
       if (wc.isDestroyed() || !this.enabled) return;
       const liveUrl = wc.getURL();
       const liveSite = extractSiteExceptionKey(liveUrl);
-      if (!liveSite || liveSite !== site || this.exceptedSites.includes(liveSite)) return;
+      if (
+        !liveSite ||
+        liveSite !== site ||
+        this.exceptedSites.includes(liveSite) ||
+        isAuthOrIdentityFlowUrl(liveUrl) ||
+        isGoogleAuthCompanionUrl(liveUrl)
+      ) {
+        return;
+      }
       void wc
         .executeJavaScript(
           `(() => { try { const ids = new Set(), classes = new Set(); const els = document.querySelectorAll('[id],[class]'); const max = Math.min(els.length, 600); for (let i = 0; i < max; i += 1) { const el = els[i]; if (el.id) ids.add(el.id); if (typeof el.className === 'string' && el.className) { for (const c of el.className.split(/\\s+/)) if (c) classes.add(c); } } return { ids: [...ids], classes: [...classes] }; } catch { return null; } })();`,
@@ -1022,7 +1063,14 @@ export class AdblockEngine {
         .then((domFeatures: { ids: string[]; classes: string[] } | null) => {
           if (!domFeatures || wc.isDestroyed()) return;
           const postUrl = wc.getURL();
-          if (extractSiteExceptionKey(postUrl) !== site || this.exceptedSites.includes(site)) return;
+          if (
+            extractSiteExceptionKey(postUrl) !== site ||
+            this.exceptedSites.includes(site) ||
+            isAuthOrIdentityFlowUrl(postUrl) ||
+            isGoogleAuthCompanionUrl(postUrl)
+          ) {
+            return;
+          }
           const domCosmetics = this.filtersEngine.getCosmeticsFilters({
             url: postUrl,
             hostname,
@@ -1073,7 +1121,11 @@ export class AdblockEngine {
     if (this.allowedHosts.has(cleanReqHost)) {
       return { blocked: false };
     }
-    if ((pageUrl && isAuthOrIdentityFlowUrl(pageUrl)) || isAuthOrIdentityFlowUrl(requestUrl)) {
+    if (
+      (pageUrl && isAuthOrIdentityFlowUrl(pageUrl)) ||
+      isAuthOrIdentityFlowUrl(requestUrl) ||
+      isGoogleAuthCompanionUrl(requestUrl)
+    ) {
       return { blocked: false };
     }
 

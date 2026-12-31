@@ -168,6 +168,22 @@ function main() {
 
     newHeader.files.dist = buildReplacementDir(path.join(repoDir, "dist"), activeCopies);
     newHeader.files["dist-electron"] = buildReplacementDir(path.join(repoDir, "dist-electron"), activeCopies);
+    const compatSrc = path.join(repoDir, "assets", "compat-rules.txt");
+    if (fs.existsSync(compatSrc) && newHeader.files.assets?.files) {
+      const oldCompat = newHeader.files.assets.files["compat-rules.txt"];
+      if (oldCompat) {
+        const oldIdx = activeCopies.findIndex((c) => c.entry === oldCompat);
+        if (oldIdx >= 0) activeCopies.splice(oldIdx, 1);
+      }
+      const compatBuf = fs.readFileSync(compatSrc);
+      const compatEntry = {
+        size: compatBuf.length,
+        offset: "0",
+        integrity: computeIntegrity(compatBuf),
+      };
+      newHeader.files.assets.files["compat-rules.txt"] = compatEntry;
+      activeCopies.push({ kind: "buffer", entry: compatEntry, buf: compatBuf });
+    }
 
     const pkgBuf = Buffer.from(fs.readFileSync(path.join(repoDir, "package.json"), "utf8").replace(/^\uFEFF/, ""), "utf8");
     const pkgEntry = {

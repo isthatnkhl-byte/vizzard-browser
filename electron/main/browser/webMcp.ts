@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { WebContents, WebFrameMain } from "electron";
+import { isAuthOrIdentityFlowUrl, isGoogleAuthCompanionUrl } from "./sessionManager";
 
 export interface WebMcpToolAnnotations {
   readOnlyHint?: boolean;
@@ -583,11 +584,19 @@ function getExecutableFrames(wc: WebContents): WebFrameMain[] {
   return [main];
 }
 
+function shouldSkipWebMcpForUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return true;
+  if (rawUrl.startsWith("vizzard://") || /^about:blank([#?].*)?$/i.test(rawUrl)) return true;
+  return isAuthOrIdentityFlowUrl(rawUrl) || isGoogleAuthCompanionUrl(rawUrl);
+}
+
 export async function registerWebMcpOnNewDocument(
   wc: WebContents,
   sendCdp: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
 ): Promise<void> {
   if (!wc || wc.isDestroyed() || webMcpNewDocRegistered.has(wc)) return;
+  const currentUrl = typeof wc.getURL === "function" ? wc.getURL() : "";
+  if (currentUrl && shouldSkipWebMcpForUrl(currentUrl)) return;
   const hostKey = getWebMcpHostKey(wc);
   const source = buildWebMcpPageBridgeScript(hostKey);
   try {
@@ -601,9 +610,15 @@ export async function registerWebMcpOnNewDocument(
 
 export async function installWebMcpOnWebContents(wc: WebContents): Promise<void> {
   if (!wc || wc.isDestroyed()) return;
+  const topUrl = typeof wc.getURL === "function" ? wc.getURL() : "";
+  if (shouldSkipWebMcpForUrl(topUrl)) return;
   const hostKey = getWebMcpHostKey(wc);
   const bridgeScript = buildWebMcpPageBridgeScript(hostKey);
-  const frames = getExecutableFrames(wc);
+  const frames = getExecutableFrames(wc).filter((frame) => {
+    const frameUrl = typeof frame.url === "string" ? frame.url : topUrl;
+    return !shouldSkipWebMcpForUrl(frameUrl);
+  });
+  if (frames.length === 0) return;
   await Promise.all(
     frames.map((frame) =>
       frame

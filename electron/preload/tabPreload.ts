@@ -4,12 +4,45 @@ import { ipcRenderer, webFrame } from "electron";
 // Skip entirely on Google Sign-In hosts so BotGuard never sees patched NavigatorUAData prototypes or injected globals.
 const isGoogleAuthOrigin = (() => {
   try {
+    const href = typeof location !== "undefined" ? String(location.href || "") : "";
     const host = typeof location !== "undefined" ? location.hostname.toLowerCase() : "";
-    return (
-      host === "accounts.google.com" ||
-      host.endsWith(".accounts.google.com") ||
-      host === "accounts.youtube.com"
-    );
+    const pathname = typeof location !== "undefined" ? location.pathname : "";
+    if (!host || /^about:blank([#?].*)?$/i.test(href)) {
+      return true;
+    }
+    if (
+      /^(?:[a-z0-9-]+\.)?accounts\.google\.(?:[a-z]{2,3}|co\.[a-z]{2}|com\.[a-z]{2})$/i.test(host) ||
+      /^(?:myaccount|gds|ogs|apis)\.google\.(?:[a-z]{2,3}|co\.[a-z]{2}|com\.[a-z]{2})$/i.test(host) ||
+      host === "accounts.youtube.com" ||
+      host.endsWith(".accounts.youtube.com") ||
+      host === "clients6.google.com" ||
+      host.endsWith(".clients6.google.com") ||
+      host === "oauth2.googleapis.com" ||
+      host === "identitytoolkit.googleapis.com" ||
+      host === "securetoken.googleapis.com" ||
+      host === "identity.googleapis.com" ||
+      host === "iamcredentials.googleapis.com" ||
+      host === "jnn-pa.googleapis.com" ||
+      host === "ssl.gstatic.com" ||
+      host === "www.gstatic.com" ||
+      host === "csp.withgoogle.com" ||
+      host === "content.googleapis.com" ||
+      host === "challenges.cloudflare.com" ||
+      host === "hcaptcha.com" ||
+      host.endsWith(".hcaptcha.com")
+    ) {
+      return true;
+    }
+    if (host === "play.google.com" && /^\/log(?:\/|$)/i.test(pathname)) {
+      return true;
+    }
+    if (
+      /^(?:www\.)?(?:google\.(?:[a-z]{2,3}|co\.[a-z]{2}|com\.[a-z]{2})|recaptcha\.net)$/i.test(host) &&
+      /^\/(?:recaptcha|js\/bg|gsi)(?:\/|$)/i.test(pathname)
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -37,46 +70,48 @@ if (!isGoogleAuthOrigin) {
 
 // Notify main process when user clicks/taps inside any frame of a managed web tab
 // so floating chrome popovers/notches collapse cleanly without needing blur transitions.
-window.addEventListener(
-  "pointerdown",
-  () => {
-    try {
-      ipcRenderer.send("vizzard:tab-pointerdown");
-    } catch {
-      // Ignore if channel is torn down
-    }
-  },
-  true,
-);
-
-if (process.isMainFrame) {
-  let lastScrollSignalAt = 0;
-  let trailingScrollTimer: ReturnType<typeof setTimeout> | null = null;
-  const emitScrollSignal = () => {
-    lastScrollSignalAt = Date.now();
-    try {
-      ipcRenderer.send("vizzard:tab-scrolled");
-    } catch {
-      // Ignore if channel is torn down
-    }
-  };
-  const onScrollOrViewportChange = () => {
-    const now = Date.now();
-    if (now - lastScrollSignalAt >= 110) {
-      if (trailingScrollTimer) {
-        clearTimeout(trailingScrollTimer);
-        trailingScrollTimer = null;
+if (!isGoogleAuthOrigin) {
+  window.addEventListener(
+    "pointerdown",
+    () => {
+      try {
+        ipcRenderer.send("vizzard:tab-pointerdown");
+      } catch {
+        // Ignore if channel is torn down
       }
-      emitScrollSignal();
-    } else if (!trailingScrollTimer) {
-      trailingScrollTimer = setTimeout(() => {
-        trailingScrollTimer = null;
+    },
+    true,
+  );
+
+  if (process.isMainFrame) {
+    let lastScrollSignalAt = 0;
+    let trailingScrollTimer: ReturnType<typeof setTimeout> | null = null;
+    const emitScrollSignal = () => {
+      lastScrollSignalAt = Date.now();
+      try {
+        ipcRenderer.send("vizzard:tab-scrolled");
+      } catch {
+        // Ignore if channel is torn down
+      }
+    };
+    const onScrollOrViewportChange = () => {
+      const now = Date.now();
+      if (now - lastScrollSignalAt >= 110) {
+        if (trailingScrollTimer) {
+          clearTimeout(trailingScrollTimer);
+          trailingScrollTimer = null;
+        }
         emitScrollSignal();
-      }, 160);
-    }
-  };
-  window.addEventListener("scroll", onScrollOrViewportChange, { passive: true, capture: true });
-  window.addEventListener("resize", onScrollOrViewportChange, { passive: true });
+      } else if (!trailingScrollTimer) {
+        trailingScrollTimer = setTimeout(() => {
+          trailingScrollTimer = null;
+          emitScrollSignal();
+        }, 160);
+      }
+    };
+    window.addEventListener("scroll", onScrollOrViewportChange, { passive: true, capture: true });
+    window.addEventListener("resize", onScrollOrViewportChange, { passive: true });
+  }
 }
 
 // Top-frame-only vault / peek / autofill hooks below (subframes only receive fingerprint + WebMCP bridge above)
@@ -667,6 +702,6 @@ ipcRenderer.on(
 );
 }
 
-if (isTopFrame) {
+if (isTopFrame && !isGoogleAuthOrigin) {
   initTopFrameWebTabHooks();
 }

@@ -405,6 +405,33 @@ export function createSsrfProxyServer(
  * (`withoutPasskeys` parity with agent-browser).
  */
 export const WITHOUT_PASSKEYS_SCRIPT = `(() => {
+  try {
+    if (typeof location !== 'undefined' && location && location.hostname) {
+      const h = String(location.hostname).toLowerCase();
+      const p = String(location.pathname || '');
+      if (
+        /^(?:[a-z0-9-]+\\.)?accounts\\.google\\.(?:[a-z]{2,3}|co\\.[a-z]{2}|com\\.[a-z]{2})$/i.test(h) ||
+        /^(?:myaccount|gds|ogs|apis)\\.google\\.(?:[a-z]{2,3}|co\\.[a-z]{2}|com\\.[a-z]{2})$/i.test(h) ||
+        h === 'accounts.youtube.com' ||
+        h.endsWith('.accounts.youtube.com') ||
+        h === 'clients6.google.com' ||
+        h.endsWith('.clients6.google.com') ||
+        h === 'oauth2.googleapis.com' ||
+        h === 'identitytoolkit.googleapis.com' ||
+        h === 'securetoken.googleapis.com' ||
+        h === 'identity.googleapis.com' ||
+        h === 'iamcredentials.googleapis.com' ||
+        h === 'jnn-pa.googleapis.com' ||
+        h === 'challenges.cloudflare.com' ||
+        h === 'hcaptcha.com' ||
+        h.endsWith('.hcaptcha.com') ||
+        (/^(?:www\\.)?(?:google\\.(?:[a-z]{2,3}|co\\.[a-z]{2}|com\\.[a-z]{2})|recaptcha\\.net)$/i.test(h) &&
+          /^\\/(?:recaptcha|js\\/bg|gsi)(?:\\/|$)/i.test(p))
+      ) {
+        return;
+      }
+    }
+  } catch {}
   if (window.__vzWithoutPasskeysApplied) return;
   Object.defineProperty(window, '__vzWithoutPasskeysApplied', { value: true, configurable: false });
   const container = window.CredentialsContainer && CredentialsContainer.prototype;

@@ -82,14 +82,23 @@ import {
   createAgentResolvedIpGuard,
   ensureSessionHooks,
   flushTouchedWorkspaceSessions,
+  getGoogleAuthUserAgentMode,
   getIncognitoSession,
   getNativeElectronUserAgent,
   getWorkspaceSession,
+  isGoogleAuthCompanionUrl,
   isGoogleAuthSignInUrl,
+  isGoogleIdentityOrAuthUrl,
+  isNativeChromeUaMetadataApplied,
   isProtectedIdentityHost,
   isYouTubePlaybackUrl,
+  reduceChromeUserAgent,
   setNativeElectronUserAgent,
 } from "./browser/sessionManager";
+import {
+  attachPopupWindowHandlers,
+  buildPopupBrowserWindowOptions,
+} from "./browser/popupHelper";
 import { SiteInfoPopoverController } from "./browser/siteInfoPopover";
 import { OmniboxSuggestOverlayController } from "./browser/omniboxSuggestOverlay";
 import {
@@ -148,12 +157,7 @@ import { shouldUseStrictWebRtc } from "./network/leakGuard";
 import { VpnManager } from "./network/vpnManager";
 
 export function normalizeUserAgentHeader(raw: string): string {
-  return raw
-    .replace(/\s*Electron\/[\d.]+/gi, "")
-    .replace(/\s*Vizzard\/[\d.]+/gi, "")
-    .replace(/\bElectron\b/gi, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+  return reduceChromeUserAgent(raw);
 }
 
 const reservedDownloadPaths = new Set<string>();
@@ -1722,11 +1726,13 @@ function createAppWindow(shellState: DesktopShellState): void {
       void applyPendingOriginLocalStorage(workspaceId, wc, pageUrl);
       const tab = tabPool.findTabByWebContents(wc);
       if (tab && (pageUrl.startsWith("http://") || pageUrl.startsWith("https://"))) {
-        void inspectInstallablePage(wc).then((cand) => {
-          if (cand && tab.currentUrl === pageUrl) {
-            tab.setPwaCandidate(cand);
-          }
-        });
+        if (!isGoogleIdentityOrAuthUrl(pageUrl) && !isGoogleAuthCompanionUrl(pageUrl) && !isProtectedIdentityHost(pageUrl)) {
+          void inspectInstallablePage(wc).then((cand) => {
+            if (cand && tab.currentUrl === pageUrl) {
+              tab.setPwaCandidate(cand);
+            }
+          });
+        }
         const pendingContinue = pendingGoogleContinueByTab.get(tab.id);
         if (pendingContinue && pendingContinue.expiresAt > Date.now() && !isIncognitoWorkspace(tab.workspaceId)) {
           try {
@@ -4168,10 +4174,19 @@ function createAppWindow(shellState: DesktopShellState): void {
       const topUrl = event.sender?.getURL?.() || "";
       const frameUrl = event.senderFrame?.url || topUrl;
       if (
+        !topUrl ||
+        /^about:blank([#?].*)?$/i.test(topUrl) ||
+        /^about:blank([#?].*)?$/i.test(frameUrl) ||
         topUrl.startsWith("vizzard://") ||
         frameUrl.startsWith("vizzard://") ||
         isGoogleAuthSignInUrl(topUrl) ||
-        isGoogleAuthSignInUrl(frameUrl)
+        isGoogleAuthSignInUrl(frameUrl) ||
+        isGoogleIdentityOrAuthUrl(topUrl) ||
+        isGoogleIdentityOrAuthUrl(frameUrl) ||
+        isGoogleAuthCompanionUrl(topUrl) ||
+        isGoogleAuthCompanionUrl(frameUrl) ||
+        isProtectedIdentityHost(topUrl) ||
+        isProtectedIdentityHost(frameUrl)
       ) {
         event.returnValue = "";
         return;
@@ -4182,9 +4197,12 @@ function createAppWindow(shellState: DesktopShellState): void {
         sourceTab?.workspaceId ??
         (senderSession === getIncognitoSession() ? INCOGNITO_WORKSPACE_ID : undefined);
       const isYtPlayback = isYouTubePlaybackUrl(topUrl) || isYouTubePlaybackUrl(frameUrl);
-      const uaDataShim = isYtPlayback
-        ? ""
-        : buildChromeUserAgentDataShimScript(process.versions.chrome || "136.0.0.0");
+      const uaDataShim =
+        isYtPlayback ||
+        getGoogleAuthUserAgentMode() === "firefox" ||
+        isNativeChromeUaMetadataApplied(event.sender)
+          ? ""
+          : buildChromeUserAgentDataShimScript(process.versions.chrome || "136.0.0.0");
       const fpScript = senderSession
         ? vpnManager.getFingerprintScriptForSession(senderSession, wsHint)
         : "";
@@ -4236,8 +4254,17 @@ function createAppWindow(shellState: DesktopShellState): void {
       const topUrl = event.sender?.getURL?.() || "";
       const frameUrl = event.senderFrame?.url || topUrl;
       const skip =
+        !topUrl ||
+        /^about:blank([#?].*)?$/i.test(topUrl) ||
+        /^about:blank([#?].*)?$/i.test(frameUrl) ||
         topUrl.startsWith("vizzard://") ||
         frameUrl.startsWith("vizzard://") ||
+        isGoogleAuthSignInUrl(topUrl) ||
+        isGoogleAuthSignInUrl(frameUrl) ||
+        isGoogleIdentityOrAuthUrl(topUrl) ||
+        isGoogleIdentityOrAuthUrl(frameUrl) ||
+        isGoogleAuthCompanionUrl(topUrl) ||
+        isGoogleAuthCompanionUrl(frameUrl) ||
         isProtectedIdentityHost(topUrl) ||
         isProtectedIdentityHost(frameUrl);
       event.returnValue = skip ? "" : WEBMCP_PAGE_BRIDGE_SCRIPT;
@@ -6405,14 +6432,49 @@ function createAppWindow(shellState: DesktopShellState): void {
     });
     ytMusicView.webContents.setWindowOpenHandler(({ url: nextUrl }) => {
       try {
+        const isBlank = !nextUrl || /^about:blank([#?].*)?$/i.test(nextUrl.trim());
+        if (isBlank || isGoogleAuthSignInUrl(nextUrl) || isGoogleIdentityOrAuthUrl(nextUrl)) {
+          return {
+            action: "allow",
+            overrideBrowserWindowOptions: buildPopupBrowserWindowOptions({
+              width: 540,
+              height: 720,
+              session: ytSession,
+            }),
+          };
+        }
         const parsed = new URL(nextUrl);
-        if (parsed.protocol === "https:" && (parsed.hostname === "accounts.google.com" || parsed.hostname.endsWith(".youtube.com"))) {
-          return { action: "allow" };
+        if (parsed.protocol === "https:" && parsed.hostname.endsWith(".youtube.com")) {
+          return {
+            action: "allow",
+            overrideBrowserWindowOptions: buildPopupBrowserWindowOptions({
+              width: 940,
+              height: 680,
+              session: ytSession,
+            }),
+          };
         }
       } catch {
         // Deny malformed
       }
       return { action: "deny" };
+    });
+    ytMusicView.webContents.on("did-create-window", (childWindow, details) => {
+      const popupUrl = details?.url || "";
+      const cleanChromeUa = normalizeUserAgentHeader(
+        ytMusicView && !ytMusicView.webContents.isDestroyed()
+          ? ytMusicView.webContents.getUserAgent()
+          : getNativeElectronUserAgent(),
+      );
+      attachPopupWindowHandlers(childWindow, {
+        initialUrl: popupUrl,
+        userAgent: cleanChromeUa,
+        session: ytSession,
+        webrtcStrict: shouldUseStrictWebRtc(activeWsId, store.getSettings(activeWsId).networkConfig),
+        onOpenInTab: (targetUrl, background) => {
+          tabPool.createTab({ url: targetUrl, workspaceId: activeWsId, focus: !background });
+        },
+      });
     });
     ytMusicView.webContents.on("will-navigate", (ev, navUrl) => {
       try {
@@ -6422,7 +6484,7 @@ function createAppWindow(shellState: DesktopShellState): void {
           h === "music.youtube.com" ||
           h.endsWith(".youtube.com") ||
           h === "youtube.com" ||
-          h === "accounts.google.com" ||
+          isGoogleIdentityOrAuthUrl(navUrl) ||
           h.endsWith(".google.com") ||
           h.endsWith(".gstatic.com") ||
           h.endsWith(".googleapis.com");
@@ -6804,7 +6866,6 @@ function runMainProcess(): void {
   if (cleanFallbackUa) {
     app.userAgentFallback = cleanFallbackUa;
   }
-  app.commandLine.appendSwitch("disable-blink-features", "AutomationControlled");
 
   // ── Chromium flags ─────────────────────────────────────────────────────
   // Network / DNS Resiliency: Map Spotify web app and UI asset hosts to verified
@@ -6835,6 +6896,7 @@ function runMainProcess(): void {
   app.commandLine.appendSwitch("enable-gpu-rasterization");
   app.commandLine.appendSwitch("enable-zero-copy");
   app.commandLine.appendSwitch("ignore-gpu-blocklist");
+  app.commandLine.appendSwitch("tls-use-system-ca");
   app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
   app.commandLine.appendSwitch(
     "enable-features",

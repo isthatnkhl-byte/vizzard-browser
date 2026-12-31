@@ -2,7 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BrowserWindow, BrowserWindowConstructorOptions, HandlerDetails, Session, WebContents } from "electron";
 import { enforceWebRtcPrivacyPolicy } from "../network/leakGuard";
-import { isAuthOrIdentityFlowUrl, isGoogleAuthSignInUrl } from "./sessionManager";
+import {
+  applyNativeChromeUserAgentMetadata,
+  clearNativeChromeUserAgentMetadata,
+  getGoogleAuthUserAgentMode,
+  isAuthOrIdentityFlowUrl,
+  isGoogleAuthCompanionUrl,
+  isGoogleAuthSignInUrl,
+  isYouTubePlaybackUrl,
+  reduceChromeUserAgent,
+} from "./sessionManager";
 
 function resolveAppIconPath(): string | undefined {
   const candidate = path.resolve(__dirname, "../../../assets/vizzard.ico");
@@ -12,7 +21,7 @@ function resolveAppIconPath(): string | undefined {
 const AUTH_OR_PAYMENT_URL_RE =
   /\/(login|signin|sign-in|auth|oauth|oauth2|sso|accounts|connect|authorize|checkout|pay|popout)\b/i;
 const KNOWN_AUTH_ORIGIN_RE =
-  /^https:\/\/(accounts\.(google|spotify)|login\.(microsoftonline|live)|appleid\.apple|github\.com\/login|discord\.com\/(oauth2|popout|login))\b/i;
+  /^https:\/\/(accounts\.(google|youtube|spotify)|myaccount\.google|gds\.google|login\.(microsoftonline|live)|appleid\.apple|github\.com\/login|discord\.com\/(oauth2|popout|login))\b/i;
 const POPUP_FEATURE_RE =
   /\b(popup|width|height|left|top|menubar|toolbar|location|status|scrollbars|resizable)\b/i;
 
@@ -88,6 +97,20 @@ export function buildPopupBrowserWindowOptions(opts: {
   };
 }
 
+export function sanitizePopupUserAgent(rawUA: string): string {
+  return reduceChromeUserAgent(rawUA);
+}
+
+function isBlankOrAuthPopupUrl(rawUrl: string): boolean {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed || /^about:blank([#?].*)?$/i.test(trimmed)) return true;
+  return (
+    isGoogleAuthSignInUrl(trimmed) ||
+    isGoogleAuthCompanionUrl(trimmed) ||
+    isAuthOrIdentityFlowUrl(trimmed)
+  );
+}
+
 export function attachPopupWindowHandlers(
   childWindow: BrowserWindow,
   opts: {
@@ -107,12 +130,50 @@ export function attachPopupWindowHandlers(
     }
     const wc = childWindow.webContents;
     if (!wc || wc.isDestroyed()) return;
+    const cleanUa = sanitizePopupUserAgent(opts.userAgent);
+    const initialUa = isBlankOrAuthPopupUrl(opts.initialUrl || "") ? cleanUa : (opts.userAgent || cleanUa);
     if (
-      opts.userAgent &&
+      initialUa &&
       typeof wc.setUserAgent === "function" &&
-      (typeof wc.getUserAgent !== "function" || wc.getUserAgent() !== opts.userAgent)
+      (typeof wc.getUserAgent !== "function" || wc.getUserAgent() !== initialUa)
     ) {
-      wc.setUserAgent(opts.userAgent);
+      wc.setUserAgent(initialUa);
+    }
+    const applyNativePopupMeta = (targetUrl?: string) => {
+      const isFirefoxAuth =
+        getGoogleAuthUserAgentMode() === "firefox" &&
+        Boolean(targetUrl && isGoogleAuthSignInUrl(targetUrl));
+      const isYtPlayback = Boolean(
+        targetUrl && isYouTubePlaybackUrl(targetUrl) && !isGoogleAuthSignInUrl(targetUrl),
+      );
+      if (isFirefoxAuth || isYtPlayback) {
+        void clearNativeChromeUserAgentMetadata(wc, opts.userAgent);
+        return;
+      }
+      void applyNativeChromeUserAgentMetadata(wc, cleanUa, targetUrl);
+    };
+    applyNativePopupMeta(opts.initialUrl);
+    const syncPopupUa = (navUrl: string) => {
+      if (!wc || wc.isDestroyed() || typeof wc.setUserAgent !== "function") return;
+      if (isBlankOrAuthPopupUrl(navUrl)) {
+        const currentUa = typeof wc.getUserAgent === "function" ? wc.getUserAgent() : cleanUa;
+        const targetUa = sanitizePopupUserAgent(cleanUa || currentUa);
+        if (targetUa && currentUa !== targetUa) {
+          wc.setUserAgent(targetUa);
+        }
+        applyNativePopupMeta(navUrl);
+      } else if (navUrl && isYouTubePlaybackUrl(navUrl)) {
+        void clearNativeChromeUserAgentMetadata(wc, opts.userAgent);
+      }
+    };
+    if (typeof wc.on === "function") {
+      wc.on("will-navigate", (_ev, navUrl) => syncPopupUa(navUrl));
+      wc.on("will-redirect", (_ev, navUrl, _isInPlace, isMainFrame) => {
+        if (isMainFrame) syncPopupUa(navUrl);
+      });
+      wc.on("did-start-navigation", (_ev, navUrl, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace) syncPopupUa(navUrl);
+      });
     }
     if (typeof opts.webrtcStrict === "boolean") {
       enforceWebRtcPrivacyPolicy(wc, opts.webrtcStrict);
@@ -126,7 +187,7 @@ export function attachPopupWindowHandlers(
       });
       if (!decision.allowed) return { action: "deny" };
       if (decision.openAsPopup) {
-        const skipPreload = isGoogleAuthSignInUrl(details.url);
+        const skipPreload = isBlankOrAuthPopupUrl(details.url);
         return {
           action: "allow",
           overrideBrowserWindowOptions: buildPopupBrowserWindowOptions({
@@ -141,10 +202,13 @@ export function attachPopupWindowHandlers(
       return { action: "deny" };
     });
     wc.on("did-create-window", (nestedChild, details) => {
-      const nestedGoogleAuth = isGoogleAuthSignInUrl(details?.url || "");
+      const nestedUrl = details?.url || "";
+      const nestedAuthOrBlank = isBlankOrAuthPopupUrl(nestedUrl);
       attachPopupWindowHandlers(nestedChild, {
         ...opts,
-        ...(nestedGoogleAuth ? { preload: undefined } : {}),
+        initialUrl: nestedUrl,
+        userAgent: nestedAuthOrBlank ? cleanUa : opts.userAgent,
+        ...(nestedAuthOrBlank ? { preload: undefined } : {}),
       });
     });
   } catch {

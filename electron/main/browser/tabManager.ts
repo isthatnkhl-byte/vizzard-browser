@@ -53,11 +53,16 @@ export function shouldDisableBackgroundThrottling(state: {
   return state.visible || state.inPip || state.audible || state.agentControlled || state.loading;
 }
 import {
+  applyNativeChromeUserAgentMetadata,
+  clearNativeChromeUserAgentMetadata,
   getGoogleAuthFirefoxUserAgent,
   getGoogleAuthUserAgentMode,
   getNativeElectronUserAgent,
+  isAuthOrIdentityFlowUrl,
+  isGoogleAuthCompanionUrl,
   isGoogleAuthSignInUrl,
   isYouTubePlaybackUrl,
+  reduceChromeUserAgent,
 } from "./sessionManager";
 import { installWebMcpOnWebContents, registerWebMcpOnNewDocument } from "./webMcp";
 import { TabListenerService, type TabListener } from "../core/tabListenerService";
@@ -103,12 +108,7 @@ import {
 } from "../network/httpsOnlyGuard";
 
 function sanitizeDesktopChromeUserAgent(rawUA: string): string {
-  return rawUA
-    .replace(/\s*Electron\/[\d.]+/, "")
-    .replace(/\s*Vizzard\/[\d.]+/, "")
-    .replace(/\bElectron\b/gi, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+  return reduceChromeUserAgent(rawUA);
 }
 
 function popupTabContextMenu(opts: {
@@ -459,6 +459,7 @@ export class TabRuntime {
   private onionLocationUrl: string | undefined;
   private httpsUpgraded = false;
   private lastHttpStatus: number | null = null;
+  private pendingBlankBootstrap = false;
   private pendingHttpsUpgrade: { originalHttpUrl: string; upgradedHttpsUrl: string } | null = null;
   private lastAutoRedirectedPage = "";
   private navEntries: string[] = [];
@@ -868,21 +869,29 @@ export class TabRuntime {
     }
   }
 
-  private syncNavigationUserAgent(targetUrl: string): void {
-    if (!this.view) return;
+  private syncNavigationUserAgent(targetUrl: string): Promise<void> {
+    if (!this.view) return Promise.resolve();
     const wc = this.view.webContents;
-    if (wc.isDestroyed()) return;
+    if (wc.isDestroyed()) return Promise.resolve();
     const mode = this.getSettings().mobileEmulation ?? "none";
-    if (mode !== "none") return;
-    const desiredUa =
-      isGoogleAuthSignInUrl(targetUrl) && getGoogleAuthUserAgentMode() === "firefox"
-        ? getGoogleAuthFirefoxUserAgent()
-        : isYouTubePlaybackUrl(targetUrl) && !isGoogleAuthSignInUrl(targetUrl)
-          ? this.nativeElectronUserAgent || this.chromeUserAgent
-          : this.chromeUserAgent;
+    if (mode !== "none") return Promise.resolve();
+    const isFirefoxAuth = isGoogleAuthSignInUrl(targetUrl) && getGoogleAuthUserAgentMode() === "firefox";
+    const isYtPlayback = isYouTubePlaybackUrl(targetUrl) && !isGoogleAuthSignInUrl(targetUrl);
+    const desiredUa = isFirefoxAuth
+      ? getGoogleAuthFirefoxUserAgent()
+      : isYtPlayback
+        ? this.nativeElectronUserAgent || this.chromeUserAgent
+        : this.chromeUserAgent;
     if (desiredUa && wc.getUserAgent() !== desiredUa) {
       wc.setUserAgent(desiredUa);
     }
+    if (isFirefoxAuth || isYtPlayback) {
+      return clearNativeChromeUserAgentMetadata(wc, desiredUa);
+    }
+    if (targetUrl && !targetUrl.startsWith("vizzard://")) {
+      return applyNativeChromeUserAgentMetadata(wc, desiredUa, targetUrl).then(() => undefined);
+    }
+    return Promise.resolve();
   }
 
   get pageControl(): PageControl {
@@ -1213,11 +1222,41 @@ export class TabRuntime {
       return;
     }
     this.isLoading = true;
-    this.syncNavigationUserAgent(targetUrl);
     this.adblock.resetTabCounter(wc.id, targetUrl);
     this.applySavedSiteZoom(targetUrl);
     this.onSnapshotChanged();
-    void wc.loadURL(targetUrl).catch(() => {});
+
+    const mode = this.getSettings().mobileEmulation ?? "none";
+    const needsNativeUa =
+      mode === "none" &&
+      !(isGoogleAuthSignInUrl(targetUrl) && getGoogleAuthUserAgentMode() === "firefox") &&
+      !(isYouTubePlaybackUrl(targetUrl) && !isGoogleAuthSignInUrl(targetUrl));
+    const currentWcUrl = typeof wc.getURL === "function" ? wc.getURL() : "";
+    const bootstrapAndLoad = async () => {
+      if (needsNativeUa && !currentWcUrl && typeof wc.loadURL === "function") {
+        // Electron 45 queues Emulation.setUserAgentOverride until a renderer exists.
+        // Bootstrapping about:blank (~140ms) lets the native override + worker attach
+        // land cleanly BEFORE the real target request leaves the browser.
+        this.pendingBlankBootstrap = true;
+        try {
+          await Promise.race([
+            wc.loadURL("about:blank").catch(() => {}),
+            new Promise<void>((resolve) => setTimeout(resolve, 450)),
+          ]);
+        } finally {
+          this.pendingBlankBootstrap = false;
+        }
+      }
+      if (this.released || this.url !== targetUrl || wc.isDestroyed()) return;
+      await Promise.race([
+        this.syncNavigationUserAgent(targetUrl).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 650)),
+      ]);
+      if (!this.released && this.url === targetUrl && !wc.isDestroyed()) {
+        void wc.loadURL(targetUrl).catch(() => {});
+      }
+    };
+    void bootstrapAndLoad();
   }
 
   findInPage(query: string, forward = true, findNext = false): void {
@@ -2017,13 +2056,18 @@ export class TabRuntime {
     if (wc) {
       this.adblock.setWebContentsAgentControlled(wc, mode === "agent");
       if (mode === "agent" && !this.isInternalPage()) {
-        void wc.executeJavaScript(WITHOUT_PASSKEYS_SCRIPT, true).catch(() => {});
-        const cdp = (this.agentDOM as unknown as { cdp?: { ensureAttached?: () => Promise<void>; send?: (m: string, p?: Record<string, unknown>) => Promise<unknown> } }).cdp;
-        if (cdp?.ensureAttached && cdp?.send) {
-          void cdp
-            .ensureAttached()
-            .then(() => registerWebMcpOnNewDocument(wc, (method, params) => cdp.send!(method, params)))
-            .catch(() => {});
+        const currentUrl = typeof wc.getURL === "function" ? wc.getURL() : this.url;
+        const isProtectedAuth =
+          isAuthOrIdentityFlowUrl(currentUrl) || isGoogleAuthCompanionUrl(currentUrl);
+        if (!isProtectedAuth) {
+          void wc.executeJavaScript(WITHOUT_PASSKEYS_SCRIPT, true).catch(() => {});
+          const cdp = (this.agentDOM as unknown as { cdp?: { ensureAttached?: () => Promise<void>; send?: (m: string, p?: Record<string, unknown>) => Promise<unknown> } }).cdp;
+          if (cdp?.ensureAttached && cdp?.send) {
+            void cdp
+              .ensureAttached()
+              .then(() => registerWebMcpOnNewDocument(wc, (method, params) => cdp.send!(method, params)))
+              .catch(() => {});
+          }
         }
       }
     }
@@ -2191,7 +2235,12 @@ export class TabRuntime {
           if (this.isInternalPage()) {
             void wc.loadURL("about:blank").catch(() => {});
           } else {
-            void wc.loadURL(this.url).catch(() => {});
+            const targetUrl = this.url;
+            void this.syncNavigationUserAgent(targetUrl).finally(() => {
+              if (!this.released && this.url === targetUrl && !wc.isDestroyed()) {
+                void wc.loadURL(targetUrl).catch(() => {});
+              }
+            });
           }
         } catch {
           // Ignore if the WebContents is already cleaning up
@@ -2280,6 +2329,8 @@ export class TabRuntime {
 
     const probeDomFavicons = () => {
       if (this.faviconSourceUrl || this.released || this.isInternalPage() || wc.isDestroyed()) return;
+      const liveUrl = typeof wc.getURL === "function" ? wc.getURL() : this.url;
+      if (isAuthOrIdentityFlowUrl(liveUrl) || isGoogleAuthCompanionUrl(liveUrl)) return;
       void wc
         .executeJavaScript(
           `(() => {
@@ -2304,7 +2355,9 @@ export class TabRuntime {
     wc.on("dom-ready", () => {
       if (this.isInternalPage() || this.errorInfo) return;
       const currentUrl = wc.getURL();
-      if (this.pageControl.kind === "agent") {
+      const isProtectedAuth =
+        isAuthOrIdentityFlowUrl(currentUrl) || isGoogleAuthCompanionUrl(currentUrl);
+      if (this.pageControl.kind === "agent" && !isProtectedAuth) {
         void wc.executeJavaScript(WITHOUT_PASSKEYS_SCRIPT, true).catch(() => {});
       }
       this.onDomReady(this.workspaceId, wc, currentUrl);
@@ -2313,19 +2366,25 @@ export class TabRuntime {
       if (this.volume < 0.999) {
         this.applyVolumeToWebContents();
       }
-      probeDomFavicons();
+      if (!isProtectedAuth) {
+        probeDomFavicons();
+      }
     });
 
     wc.on("did-finish-load", () => {
       if (!this.isInternalPage() && !this.errorInfo) {
-        void installWebMcpOnWebContents(wc);
-        probeDomFavicons();
+        const pageUrl = wc.getURL();
+        const isProtectedAuth =
+          isAuthOrIdentityFlowUrl(pageUrl) || isGoogleAuthCompanionUrl(pageUrl);
+        if (!isProtectedAuth) {
+          void installWebMcpOnWebContents(wc);
+          probeDomFavicons();
+        }
         this.applyMobileEmulation();
         if (resolveEffectiveControlMode(this.pageControl) !== "human") {
           this.syncControlPopupToPage();
         }
-        const pageUrl = wc.getURL();
-        if (!this.onionLocationUrl && pageUrl.startsWith("https://")) {
+        if (!isProtectedAuth && !this.onionLocationUrl && pageUrl.startsWith("https://")) {
           void wc
             .executeJavaScript(
               `document.querySelector('meta[http-equiv="onion-location" i]')?.getAttribute("content") || ""`,
@@ -2430,7 +2489,7 @@ export class TabRuntime {
     wc.on("did-navigate", (_ev, navUrl) => {
       this.lastActiveAt = Date.now();
       this.agentDOM?.resetDiffState();
-      if (navUrl === "about:blank" && this.isInternalPage()) return;
+      if (navUrl === "about:blank" && (this.isInternalPage() || this.pendingBlankBootstrap)) return;
       if (this.pendingHttpsUpgrade && navUrl === this.pendingHttpsUpgrade.upgradedHttpsUrl) {
         this.pendingHttpsUpgrade = null;
       } else if (!navUrl.startsWith("https://")) {
@@ -2839,7 +2898,12 @@ export class TabPoolManager {
             return { action: "deny" };
           }
           if (decision.openAsPopup) {
-            const skipPreload = isGoogleAuthSignInUrl(url);
+            const isBlankPopup = !url || /^about:blank([#?].*)?$/i.test(url.trim());
+            const skipPreload =
+              isBlankPopup ||
+              isGoogleAuthSignInUrl(url) ||
+              isAuthOrIdentityFlowUrl(url) ||
+              isGoogleAuthCompanionUrl(url);
             return {
               action: "allow",
               overrideBrowserWindowOptions: buildPopupBrowserWindowOptions({
@@ -2862,20 +2926,26 @@ export class TabPoolManager {
             this.getSettings(rt.workspaceId).networkConfig,
           );
           const popupUrl = details?.url || "";
+          const isBlankPopup = !popupUrl || /^about:blank([#?].*)?$/i.test(popupUrl.trim());
           const isGoogleAuthPopup = isGoogleAuthSignInUrl(popupUrl);
+          const isAuthPopup =
+            isGoogleAuthPopup ||
+            isAuthOrIdentityFlowUrl(popupUrl) ||
+            isGoogleAuthCompanionUrl(popupUrl);
           const openerUa = rt.view && !rt.view.webContents.isDestroyed()
             ? rt.view.webContents.getUserAgent()
             : "";
-          const popupUserAgent = isGoogleAuthPopup
-            ? getGoogleAuthUserAgentMode() === "firefox"
-              ? getGoogleAuthFirefoxUserAgent()
-              : rt.userAgent || sanitizeDesktopChromeUserAgent(openerUa)
-            : openerUa || rt.userAgent;
+          const popupUserAgent =
+            isAuthPopup || isBlankPopup
+              ? isGoogleAuthPopup && getGoogleAuthUserAgentMode() === "firefox"
+                ? getGoogleAuthFirefoxUserAgent(process.platform, openerUa)
+                : rt.userAgent || sanitizeDesktopChromeUserAgent(openerUa)
+              : openerUa || rt.userAgent;
           attachPopupWindowHandlers(childWindow, {
             initialUrl: popupUrl,
             userAgent: popupUserAgent,
             session: rt.view?.webContents.session,
-            ...(isGoogleAuthPopup ? {} : { preload: this.tabPreloadPath }),
+            ...(isAuthPopup || isBlankPopup ? {} : { preload: this.tabPreloadPath }),
             webrtcStrict: strict,
             onTrackPopupWebContents: (popupWc) => {
               let set = this.popupWcByWorkspace.get(rt.workspaceId);
@@ -4151,9 +4221,13 @@ export class TabPoolManager {
     this.closePeek();
     const wsId = this.getActiveWorkspaceId();
     const ses = this.resolveSession?.(wsId);
+    const skipPeekPreload =
+      isGoogleAuthSignInUrl(url) ||
+      isAuthOrIdentityFlowUrl(url) ||
+      isGoogleAuthCompanionUrl(url);
     const view = new WebContentsView({
       webPreferences: {
-        preload: this.tabPreloadPath,
+        ...(skipPeekPreload ? {} : { preload: this.tabPreloadPath }),
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -4182,15 +4256,37 @@ export class TabPoolManager {
     }
 
     const wc = view.webContents;
-    wc.setUserAgent(
-      isYouTubePlaybackUrl(url) && !isGoogleAuthSignInUrl(url)
-        ? getNativeElectronUserAgent()
-        : sanitizeDesktopChromeUserAgent(wc.getUserAgent()),
-    );
+    const syncPeekUa = (targetUrl: string): Promise<void> => {
+      if (wc.isDestroyed()) return Promise.resolve();
+      const isFirefoxAuth = isGoogleAuthSignInUrl(targetUrl) && getGoogleAuthUserAgentMode() === "firefox";
+      const isYtPlayback = isYouTubePlaybackUrl(targetUrl) && !isGoogleAuthSignInUrl(targetUrl);
+      const desiredUa = isFirefoxAuth
+        ? getGoogleAuthFirefoxUserAgent(process.platform, wc.getUserAgent())
+        : isYtPlayback
+          ? getNativeElectronUserAgent()
+          : sanitizeDesktopChromeUserAgent(wc.getUserAgent());
+      if (desiredUa && wc.getUserAgent() !== desiredUa) {
+        wc.setUserAgent(desiredUa);
+      }
+      if (isFirefoxAuth || isYtPlayback) {
+        return clearNativeChromeUserAgentMetadata(wc, desiredUa);
+      }
+      if (targetUrl && !targetUrl.startsWith("vizzard://")) {
+        return applyNativeChromeUserAgentMetadata(wc, desiredUa, targetUrl).then(() => undefined);
+      }
+      return Promise.resolve();
+    };
     enforceWebRtcPrivacyPolicy(
       wc,
       shouldUseStrictWebRtc(wsId, this.getSettings(wsId).networkConfig),
     );
+    wc.on("will-navigate", (_e, navUrl) => syncPeekUa(navUrl));
+    wc.on("will-redirect", (_e, navUrl, _isInPlace, isMainFrame) => {
+      if (isMainFrame) syncPeekUa(navUrl);
+    });
+    wc.on("did-start-navigation", (_e, navUrl, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) syncPeekUa(navUrl);
+    });
     wc.on("before-input-event", (event, input) => {
       if (input.type === "keyDown" && input.key === "Escape") {
         event.preventDefault();
@@ -4216,17 +4312,37 @@ export class TabPoolManager {
       this.emitPeekState();
     });
     wc.on("did-navigate", (_e, nextUrl) => {
+      syncPeekUa(nextUrl);
       this.peekState.url = nextUrl || this.peekState.url;
       this.emitPeekState();
     });
     wc.setWindowOpenHandler(({ url: nextUrl }) => {
       if (nextUrl && (nextUrl.startsWith("http://") || nextUrl.startsWith("https://"))) {
-        void wc.loadURL(nextUrl).catch(() => {});
+        void syncPeekUa(nextUrl).finally(() => {
+          if (!wc.isDestroyed()) void wc.loadURL(nextUrl).catch(() => {});
+        });
       }
       return { action: "deny" };
     });
 
-    void wc.loadURL(url).catch(() => {});
+    const bootstrapAndLoadPeek = async () => {
+      if (wc.isDestroyed()) return;
+      const isFirefoxAuth = isGoogleAuthSignInUrl(url) && getGoogleAuthUserAgentMode() === "firefox";
+      const isYtPlayback = isYouTubePlaybackUrl(url) && !isGoogleAuthSignInUrl(url);
+      if (!isFirefoxAuth && !isYtPlayback && !wc.getURL()) {
+        await Promise.race([
+          wc.loadURL("about:blank").catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 400)),
+        ]);
+      }
+      if (wc.isDestroyed()) return;
+      await Promise.race([
+        syncPeekUa(url).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 600)),
+      ]);
+      if (!wc.isDestroyed()) void wc.loadURL(url).catch(() => {});
+    };
+    void bootstrapAndLoadPeek();
     this.emitPeekState();
   }
 
