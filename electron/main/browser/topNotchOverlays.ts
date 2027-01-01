@@ -61,8 +61,8 @@ const OMNIBOX_MIN_WIDTH = 460;
 const OMNIBOX_MAX_WIDTH = 700;
 const OMNIBOX_BAR_HEIGHT = 46;
 const OMNIBOX_SUGGESTION_ROW_HEIGHT = 48;
-const TOOLS_CARD_WIDTH = 300;
-const TOOLS_CARD_BASE_HEIGHT = 382;
+const TOOLS_CARD_WIDTH = 428;
+const TOOLS_CARD_BASE_HEIGHT = 336;
 
 function escapeScriptJson(value: unknown): string {
   return JSON.stringify(value)
@@ -635,23 +635,16 @@ function buildToolsHtml(): string {
     -webkit-font-smoothing: antialiased;
   }
   :root {
-    --bg: rgba(17, 17, 24, 0.965);
-    --surface: rgba(255, 255, 255, 0.05);
-    --surface-hover: rgba(255, 255, 255, 0.095);
-    --border: rgba(255, 255, 255, 0.12);
-    --text: #f4f4f8;
-    --text-muted: #9897a7;
-    --accent: #8b5cf6;
-    --shadow: 0 18px 34px -8px rgba(0, 0, 0, 0.52), 0 6px 14px -3px rgba(0, 0, 0, 0.34);
-  }
-  body.theme-light {
-    --bg: rgba(255, 255, 255, 0.985);
-    --surface: rgba(15, 23, 42, 0.045);
-    --surface-hover: rgba(15, 23, 42, 0.085);
-    --border: rgba(15, 23, 42, 0.12);
-    --text: #0f172a;
-    --text-muted: #64748b;
-    --shadow: 0 14px 30px -6px rgba(15, 23, 42, 0.16), 0 4px 10px -2px rgba(15, 23, 42, 0.08);
+    --bg: rgba(14, 14, 16, 0.78);
+    --surface: rgba(255, 255, 255, 0.045);
+    --surface-hover: rgba(255, 255, 255, 0.09);
+    --border: rgba(255, 255, 255, 0.11);
+    --divider: rgba(255, 255, 255, 0.085);
+    --text: rgba(248, 248, 250, 0.96);
+    --text-soft: rgba(248, 248, 250, 0.76);
+    --text-muted: rgba(255, 255, 255, 0.44);
+    --accent: #ffffff;
+    --shadow: 0 22px 48px -12px rgba(0, 0, 0, 0.62), 0 6px 18px -4px rgba(0, 0, 0, 0.4);
   }
   .shell {
     padding: 4px 14px ${SHADOW_PAD_BOTTOM}px ${SHADOW_PAD_X}px;
@@ -659,50 +652,68 @@ function buildToolsHtml(): string {
   }
   .motion-stage {
     opacity: 0;
-    transform: translate3d(0, -10px, 0) scale(0.75, 0.65);
+    transform: translate3d(0, -8px, 0) scale(0.95);
     transform-origin: top right;
     will-change: transform, opacity;
     pointer-events: none;
     transition:
-      transform 165ms cubic-bezier(0.2, 0.9, 0.25, 1),
+      transform 160ms cubic-bezier(0.2, 0.9, 0.25, 1),
       opacity 130ms cubic-bezier(0.2, 0.9, 0.25, 1);
   }
   .motion-stage.is-open {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1, 1);
+    transform: translate3d(0, 0, 0) scale(1);
     pointer-events: auto;
   }
   .motion-stage.is-closing {
     opacity: 0;
-    transform: translate3d(0, -10px, 0) scale(0.75, 0.65);
+    transform: translate3d(0, -8px, 0) scale(0.95);
     pointer-events: none;
     transition:
-      transform 140ms cubic-bezier(0.4, 0, 1, 1),
-      opacity 115ms ease-out;
+      transform 130ms cubic-bezier(0.4, 0, 1, 1),
+      opacity 110ms ease-out;
   }
   .card {
     background: var(--bg);
+    backdrop-filter: blur(26px) saturate(145%);
+    -webkit-backdrop-filter: blur(26px) saturate(145%);
     border: 1px solid var(--border);
-    border-radius: 20px;
+    border-radius: 18px;
     box-shadow: var(--shadow);
-    padding: 12px;
+    padding: 16px 18px 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
     max-height: 490px;
     overflow-y: auto;
   }
-  .card-head {
+  .columns {
+    display: grid;
+    grid-template-columns: 1fr 1px 1fr;
+    gap: 0 14px;
+    align-items: stretch;
+  }
+  .col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .col-divider {
+    width: 1px;
+    background: var(--divider);
+    margin: 2px 0;
+  }
+  .col-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 2px 4px;
-    border-bottom: 1px solid var(--border);
+    padding: 0 6px 8px;
   }
-  .card-title {
+  .col-title {
     font-size: 11px;
     font-weight: 700;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.08em;
     text-transform: uppercase;
     color: var(--text-muted);
   }
@@ -711,167 +722,175 @@ function buildToolsHtml(): string {
     font-weight: 600;
     padding: 2px 7px;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--accent) 20%, transparent);
-    color: var(--accent);
-  }
-  .grid-2 {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-  }
-  .tile {
-    border: 1px solid var(--border);
-    background: var(--surface);
-    border-radius: 13px;
-    padding: 9px 10px;
+    background: rgba(255, 255, 255, 0.12);
     color: var(--text);
+  }
+  .opt-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1;
+  }
+  .opt-row {
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text-soft);
+    border-radius: 10px;
+    padding: 7px 8px;
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 8px;
     cursor: pointer;
     text-align: left;
-    transition: background 110ms ease, border-color 110ms ease;
+    transition: background 110ms ease, color 110ms ease;
   }
-  .tile:hover {
+  .opt-row:hover {
     background: var(--surface-hover);
-    border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+    color: var(--text);
   }
-  .tile.active {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
+  .opt-row.active {
+    color: var(--text);
+    font-weight: 600;
   }
-  .tile-ico {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-    background: var(--surface-hover);
+  .opt-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+  .opt-check {
+    width: 14px;
+    height: 14px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
     color: var(--text);
+    opacity: 0;
   }
-  .tile.active .tile-ico {
-    background: var(--accent);
-    color: #fff;
+  .opt-row.active .opt-check {
+    opacity: 1;
   }
-  .tile-meta {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
+  .opt-ico {
+    width: 15px;
+    height: 15px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--text-muted);
   }
-  .tile-name {
-    font-size: 12px;
-    font-weight: 600;
+  .opt-row:hover .opt-ico,
+  .opt-row.active .opt-ico {
     color: var(--text);
+  }
+  .opt-label {
+    font-size: 13px;
+    line-height: 1.25;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .tile-sub {
-    font-size: 10.5px;
+  .opt-meta {
+    font-size: 11px;
     color: var(--text-muted);
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex-shrink: 0;
   }
-  .zoom-row {
+  .col-footer {
+    margin-top: 8px;
+    padding-top: 2px;
+  }
+  .outline-pill {
+    width: 100%;
+    height: 34px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.025);
+    color: var(--text-soft);
+    font-size: 12px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+    transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  }
+  .outline-pill:hover {
+    background: var(--surface-hover);
+    border-color: rgba(255, 255, 255, 0.22);
+    color: var(--text);
+  }
+  .outline-pill.dashed {
+    border-style: dashed;
+  }
+  .zoom-pill {
+    width: 100%;
+    height: 34px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.025);
+    padding: 0 6px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    padding: 6px 8px;
-    border-radius: 12px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-  }
-  .zoom-label {
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text-muted);
-  }
-  .zoom-controls {
-    display: inline-flex;
-    align-items: center;
     gap: 4px;
   }
-  .mini-btn {
+  .zoom-btn {
     height: 24px;
-    min-width: 26px;
-    padding: 0 7px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
+    min-width: 28px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 7px;
     background: transparent;
-    color: var(--text);
-    font-size: 11.5px;
+    color: var(--text-soft);
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: background 100ms ease, color 100ms ease;
   }
-  .mini-btn:hover { background: var(--surface-hover); }
-  .menu-list {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-  .menu-item {
-    width: 100%;
-    border: none;
-    background: transparent;
-    color: var(--text);
-    border-radius: 11px;
-    padding: 7px 9px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    cursor: pointer;
-    font-size: 12px;
-    font-weight: 500;
-    transition: background 100ms ease;
-  }
-  .menu-item:hover { background: var(--surface-hover); }
-  .menu-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-  .menu-badge {
-    font-size: 10.5px;
-    font-weight: 600;
-    padding: 2px 7px;
-    border-radius: 999px;
+  .zoom-btn:hover {
     background: var(--surface-hover);
-    color: var(--text-muted);
+    color: var(--text);
   }
   .ext-strip {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
-    padding: 2px 2px 0;
+    gap: 6px;
+    padding-top: 2px;
   }
   .ext-chip {
-    height: 28px;
+    height: 26px;
     max-width: 126px;
     padding: 0 8px;
-    border-radius: 9px;
+    border-radius: 8px;
     border: 1px solid var(--border);
     background: var(--surface);
-    color: var(--text);
+    color: var(--text-soft);
     font-size: 11px;
-    font-weight: 550;
+    font-weight: 500;
     display: inline-flex;
     align-items: center;
     gap: 6px;
     cursor: pointer;
   }
-  .ext-chip:hover { background: var(--surface-hover); border-color: var(--accent); }
-  .ext-chip img { width: 14px; height: 14px; border-radius: 3px; object-fit: contain; }
+  .ext-chip:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+  .ext-chip img { width: 13px; height: 13px; border-radius: 3px; object-fit: contain; }
   .ext-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bottom-sep {
+    height: 1px;
+    background: var(--divider);
+    margin: 0 -2px;
+  }
   .hidden { display: none !important; }
 </style>
 </head>
@@ -879,22 +898,36 @@ function buildToolsHtml(): string {
   <div class="shell" id="shell">
     <div class="motion-stage" id="motion-stage">
       <div class="card" id="card">
-        <div class="card-head">
-          <span class="card-title">Quick Tools</span>
-          <span class="incog-tag hidden" id="incog-tag">Incognito</span>
-        </div>
-        <div class="grid-2" id="quick-grid"></div>
-        <div class="zoom-row">
-          <span class="zoom-label">Page Zoom</span>
-          <div class="zoom-controls">
-            <button type="button" class="mini-btn" id="zoom-out">-</button>
-            <button type="button" class="mini-btn" id="zoom-reset">100%</button>
-            <button type="button" class="mini-btn" id="zoom-in">+</button>
-            <button type="button" class="mini-btn" id="devtools-btn" title="Developer Tools">&lt;/&gt;</button>
+        <div class="columns">
+          <div class="col">
+            <div class="col-head">
+              <span class="col-title">Controls</span>
+              <span class="incog-tag hidden" id="incog-tag">Incognito</span>
+            </div>
+            <div class="opt-list" id="quick-grid"></div>
+            <div class="col-footer">
+              <div class="zoom-pill" aria-label="Page Zoom">
+                <button type="button" class="zoom-btn" id="zoom-out" title="Zoom out">-</button>
+                <button type="button" class="zoom-btn" id="zoom-reset" title="Reset zoom">100%</button>
+                <button type="button" class="zoom-btn" id="zoom-in" title="Zoom in">+</button>
+                <button type="button" class="zoom-btn" id="devtools-btn" title="Developer Tools">&lt;/&gt;</button>
+              </div>
+            </div>
+          </div>
+          <div class="col-divider"></div>
+          <div class="col">
+            <div class="col-head">
+              <span class="col-title">Browser</span>
+            </div>
+            <div class="opt-list" id="menu-list"></div>
+            <div class="col-footer">
+              <button type="button" class="outline-pill dashed" id="incog-btn"></button>
+            </div>
           </div>
         </div>
         <div class="ext-strip hidden" id="ext-strip"></div>
-        <div class="menu-list" id="menu-list"></div>
+        <div class="bottom-sep"></div>
+        <button type="button" class="outline-pill" id="settings-btn"></button>
       </div>
     </div>
   </div>
@@ -909,49 +942,42 @@ function buildToolsHtml(): string {
   const zoomReset = document.getElementById("zoom-reset");
   const extStrip = document.getElementById("ext-strip");
   const menuList = document.getElementById("menu-list");
+  const incogBtn = document.getElementById("incog-btn");
+  const settingsBtn = document.getElementById("settings-btn");
 
   const SVG = {
-    vpn: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>',
-    shield: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>',
-    reader: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>',
-    focus: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>',
-    downloads: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>',
-    apps: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><rect width="7" height="7" x="3" y="14" rx="1.5"/></svg>',
-    ext: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.704 1.704a2.4 2.4 0 0 1-.704 1.704l-1.568 1.568c-.23.23-.338.556-.289.878l.195 1.281a2 2 0 0 1-1.977 2.304h-1.298a1.2 1.2 0 0 0-.848.352l-.918.918a2 2 0 0 1-2.828 0l-.918-.918a1.2 1.2 0 0 0-.848-.352H8.485a2 2 0 0 1-1.977-2.304l.195-1.281a1.2 1.2 0 0 0-.289-.878L4.846 13.7a2.4 2.4 0 0 1 0-3.408l1.568-1.568c.23-.23.338-.556.289-.878L6.508 6.565A2 2 0 0 1 8.485 4.26h1.298c.318 0 .624-.126.848-.352l.918-.918a2 2 0 0 1 2.828 0l.918.918c.224.226.53.352.848.352h1.298a2 2 0 0 1 1.977 2.304z"/></svg>',
-    history: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>',
-    vault: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
-    incog: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
-    settings: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>'
+    check: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+    vpn: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>',
+    shield: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>',
+    reader: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>',
+    focus: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>',
+    downloads: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>',
+    apps: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><rect width="7" height="7" x="3" y="14" rx="1.5"/></svg>',
+    ext: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.704 1.704a2.4 2.4 0 0 1-.704 1.704l-1.568 1.568c-.23.23-.338.556-.289.878l.195 1.281a2 2 0 0 1-1.977 2.304h-1.298a1.2 1.2 0 0 0-.848.352l-.918.918a2 2 0 0 1-2.828 0l-.918-.918a1.2 1.2 0 0 0-.848-.352H8.485a2 2 0 0 1-1.977-2.304l.195-1.281a1.2 1.2 0 0 0-.289-.878L4.846 13.7a2.4 2.4 0 0 1 0-3.408l1.568-1.568c.23-.23.338-.556.289-.878L6.508 6.565A2 2 0 0 1 8.485 4.26h1.298c.318 0 .624-.126.848-.352l.918-.918a2 2 0 0 1 2.828 0l.918.918c.224.226.53.352.848.352h1.298a2 2 0 0 1 1.977 2.304z"/></svg>',
+    history: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>',
+    vault: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+    incog: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+    settings: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>'
   };
 
-  function makeTile(title, sub, iconSvg, active, onClick) {
+  function makeControlRow(title, meta, iconSvg, active, onClick) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "tile" + (active ? " active" : "");
-    btn.innerHTML = '<span class="tile-ico">' + iconSvg + '</span><span class="tile-meta"><span class="tile-name"></span><span class="tile-sub"></span></span>';
-    btn.querySelector(".tile-name").textContent = title;
-    btn.querySelector(".tile-sub").textContent = sub;
+    btn.className = "opt-row" + (active ? " active" : "");
+    btn.innerHTML = '<span class="opt-left"><span class="opt-check">' + SVG.check + '</span><span class="opt-ico">' + iconSvg + '</span><span class="opt-label"></span></span><span class="opt-meta"></span>';
+    btn.querySelector(".opt-label").textContent = title;
+    btn.querySelector(".opt-meta").textContent = meta || "";
     btn.addEventListener("click", onClick);
     return btn;
   }
 
-  function makeMenuItem(label, badge, iconSvg, onClick) {
+  function makeNavRow(label, badge, iconSvg, onClick) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "menu-item";
-    const left = document.createElement("span");
-    left.className = "menu-left";
-    left.innerHTML = iconSvg;
-    const text = document.createElement("span");
-    text.textContent = label;
-    left.appendChild(text);
-    btn.appendChild(left);
-    if (badge) {
-      const b = document.createElement("span");
-      b.className = "menu-badge";
-      b.textContent = badge;
-      btn.appendChild(b);
-    }
+    btn.className = "opt-row";
+    btn.innerHTML = '<span class="opt-left"><span class="opt-ico">' + iconSvg + '</span><span class="opt-label"></span></span><span class="opt-meta"></span>';
+    btn.querySelector(".opt-label").textContent = label;
+    btn.querySelector(".opt-meta").textContent = badge || "";
     btn.addEventListener("click", onClick);
     return btn;
   }
@@ -972,38 +998,36 @@ function buildToolsHtml(): string {
 
   window.__applyToolsState = (next) => {
     state = next;
-    document.body.classList.toggle("theme-light", next.theme === "light");
-    document.documentElement.style.setProperty("--accent", next.accentHex || "#8b5cf6");
     incogTag.classList.toggle("hidden", !next.isIncognito);
     zoomReset.textContent = Math.round(next.zoomPercent || 100) + "%";
 
     quickGrid.innerHTML = "";
     const vpnActive = next.vpnStatus === "connected" || next.vpnStatus === "connecting";
-    const vpnSub = next.vpnStatus === "connected"
-      ? (next.vpnExitCountry || next.vpnMode || "Connected")
+    const vpnMeta = next.vpnStatus === "connected"
+      ? (next.vpnExitCountry || "On")
       : next.vpnStatus === "connecting"
-        ? "Connecting..."
-        : "Disconnected";
-    quickGrid.appendChild(makeTile("VPN / Tor", vpnSub, SVG.vpn, vpnActive, () => {
+        ? "..."
+        : "Off";
+    quickGrid.appendChild(makeControlRow("VPN / Tor", vpnMeta, SVG.vpn, vpnActive, () => {
       send({ type: "open-drawer", drawer: "vpn" });
     }));
-    quickGrid.appendChild(makeTile(
+    quickGrid.appendChild(makeControlRow(
       "Shield",
-      next.adblockEnabled ? (next.adblockBlockedCount + " blocked") : "Paused",
+      next.adblockEnabled ? String(next.adblockBlockedCount || 0) : "Off",
       SVG.shield,
       next.adblockEnabled,
       () => send({ type: "open-drawer", drawer: "shield" }),
     ));
-    quickGrid.appendChild(makeTile(
+    quickGrid.appendChild(makeControlRow(
       "Reader",
-      next.readerActive ? "Active" : "Clean view",
+      next.readerActive ? "On" : "",
       SVG.reader,
       next.readerActive,
       () => send({ type: "toggle-reader" }),
     ));
-    quickGrid.appendChild(makeTile(
+    quickGrid.appendChild(makeControlRow(
       "Focus",
-      next.focusMode ? "Minimal UI" : "Full chrome",
+      next.focusMode ? "On" : "",
       SVG.focus,
       next.focusMode,
       () => send({ type: "toggle-focus" }),
@@ -1017,7 +1041,7 @@ function buildToolsHtml(): string {
         const chip = document.createElement("button");
         chip.type = "button";
         chip.className = "ext-chip";
-        if (ext.iconDataUrl) {
+        if (typeof ext.iconDataUrl === "string" && ext.iconDataUrl.startsWith("data:image/")) {
           const img = document.createElement("img");
           img.src = ext.iconDataUrl;
           chip.appendChild(img);
@@ -1036,35 +1060,39 @@ function buildToolsHtml(): string {
     const dlBadge = next.downloadsActive > 0
       ? (next.downloadsActive + " active")
       : (next.downloadsTotal > 0 ? String(next.downloadsTotal) : "");
-    menuList.appendChild(makeMenuItem("Downloads", dlBadge, SVG.downloads, () => {
-      send({ type: "open-drawer", drawer: "downloads" });
+    menuList.appendChild(makeNavRow("Downloads", dlBadge, SVG.downloads, () => {
+      send({ type: "open-url", url: "vizzard://downloads" });
     }));
-    menuList.appendChild(makeMenuItem(
-      next.canInstallActiveApp ? "Install Active Site as App" : "Apps & Web Apps",
+    menuList.appendChild(makeNavRow(
+      next.canInstallActiveApp ? "Install App" : "Web Apps",
       next.installedApps.length ? String(next.installedApps.length) : "",
       SVG.apps,
       () => send({ type: next.canInstallActiveApp ? "install-active-app" : "open-apps" }),
     ));
-    menuList.appendChild(makeMenuItem(
+    menuList.appendChild(makeNavRow(
       "Extensions",
       next.extensions.length ? String(next.extensions.length) : "",
       SVG.ext,
       () => send({ type: "open-drawer", drawer: "extensions" }),
     ));
-    menuList.appendChild(makeMenuItem("Password Vault", "", SVG.vault, () => {
+    menuList.appendChild(makeNavRow("Password Vault", "", SVG.vault, () => {
       send({ type: "open-drawer", drawer: "vault" });
     }));
-    menuList.appendChild(makeMenuItem("History & Tabs", "", SVG.history, () => {
+    menuList.appendChild(makeNavRow("History", "", SVG.history, () => {
       send({ type: "open-url", url: "vizzard://history" });
     }));
-    if (!next.isIncognito) {
-      menuList.appendChild(makeMenuItem("New Incognito Window", "", SVG.incog, () => {
+
+    incogBtn.innerHTML = SVG.incog + "<span>" + (next.isIncognito ? "Browse Time" : "New Incognito") + "</span>";
+    incogBtn.onclick = () => {
+      if (next.isIncognito) {
+        send({ type: "open-url", url: "vizzard://browsetime" });
+      } else {
         send({ type: "new-incognito" });
-      }));
-    }
-    menuList.appendChild(makeMenuItem("Settings", "", SVG.settings, () => {
-      send({ type: "open-url", url: "vizzard://settings" });
-    }));
+      }
+    };
+
+    settingsBtn.innerHTML = SVG.settings + "<span>Settings</span>";
+    settingsBtn.onclick = () => send({ type: "open-url", url: "vizzard://settings" });
 
     window.__setNotchOpen(true);
   };

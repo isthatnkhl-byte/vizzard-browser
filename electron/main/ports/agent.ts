@@ -224,6 +224,15 @@ export interface AgentLoopPort {
   newChat?(): ChatLoopState;
   selectChat?(sessionId: string): boolean;
   deleteChat?(sessionId: string): void;
+  setOnArtifactCreated?(
+    cb?: (artifact: {
+      filePath: string;
+      fileName: string;
+      previewUrl: string;
+      sizeBytes?: number;
+      sourceTool: string;
+    }) => void,
+  ): void;
   listAgentSkills?(domain?: string): AgentSkillItem[];
   saveAgentSkill?(input: {
     name: string;
@@ -252,6 +261,9 @@ export interface ToolExecutorPort {
     sessionId: string;
     name: string;
     input: Record<string, unknown>;
+    turnId?: string;
+    threadId?: string;
+    ownerPromptText?: string;
     signal?: AbortSignal;
   }): Promise<ToolExecutionOutput>;
 }

@@ -9,6 +9,51 @@
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='1' y='1' width='22' height='22' rx='5.5' fill='%23F5EFE2'/%3E%3Cpath fill='%23111111' d='M3.8 5.4h2.3l2.2 6.5 2.2-6.5h2.3L9.5 14.4H7.1L3.8 5.4zm9.6 5.4h6.2v1.6l-3.6 4h3.6v1.6h-6.4v-1.6l3.6-4h-3.4v-1.6z'/%3E%3C/svg%3E"
     />
     <title>Vizzard</title>
+    <script>
+      (() => {
+        try {
+          const root = document.documentElement;
+          const raw = window.localStorage.getItem("vizzard:theme-bootstrap-v1");
+          if (!raw) {
+            const prefersLight =
+              typeof window.matchMedia === "function" &&
+              window.matchMedia("(prefers-color-scheme: light)").matches;
+            const fallbackChrome = prefersLight ? "#f4f3ef" : "#131316";
+            root.dataset.theme = prefersLight ? "light" : "dark";
+            root.style.setProperty("--bg-sidebar", fallbackChrome);
+            root.style.setProperty("--bg-canvas", fallbackChrome);
+            root.style.backgroundColor = fallbackChrome;
+            return;
+          }
+          const t = JSON.parse(raw);
+          if (!t || typeof t !== "object") return;
+          if (t.theme === "light" || t.theme === "dark") root.dataset.theme = t.theme;
+          if (typeof t.accent === "string") root.dataset.accent = t.accent;
+          root.dataset.accentMode = "solid";
+          const set = (k, v) => {
+            if (typeof v === "string" && v.length > 0 && v.length < 160) {
+              root.style.setProperty(k, v);
+            }
+          };
+          set("--accent", t.activeHex);
+          set("--accent-rgb", t.rgb);
+          if (typeof t.rgb === "string") set("--accent-soft", "rgba(" + t.rgb + ", 0.16)");
+          set("--accent-secondary", t.secondaryHex);
+          set("--accent-secondary-rgb", t.srgb);
+          if (typeof t.activeHex === "string" && typeof t.secondaryHex === "string") {
+            set("--accent-gradient", "linear-gradient(135deg, " + t.activeHex + ", " + t.secondaryHex + ")");
+          }
+          set("--bg-sidebar", t.chromeHex);
+          set("--bg-canvas", t.chromeHex);
+          set("--bg-surface", t.surfaceHex);
+          set("--uxp-bg-base", t.chromeHex);
+          set("--uxp-bg-top", t.chromeHex);
+          set("--uxp-bg-bottom", t.chromeHex);
+          set("--border-default", t.borderDefault);
+          if (typeof t.chromeHex === "string") root.style.backgroundColor = t.chromeHex;
+        } catch {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

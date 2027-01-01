@@ -10,6 +10,7 @@ const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const DAEMON_ALLOWED_TOP_LEVEL_KEYS = new Set([
   "theme",
   "accentPreset",
+  "customAccentHex",
   "searchEngine",
   "showBookmarksBar",
   "mobileEmulation",
@@ -82,11 +83,18 @@ const DAEMON_TOP_LEVEL_FIELD_SCHEMAS: Record<string, z.ZodTypeAny> = {
     "indigo",
     "amber",
     "rose",
+    "teal",
+    "crimson",
+    "slate",
+    "sage",
+    "lavender",
+    "copper",
     "aurora",
     "sunset",
     "ocean",
     "prism",
   ]),
+  customAccentHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   searchEngine: z.enum(["google", "duckduckgo", "bing"]),
   showBookmarksBar: z.boolean(),
   mobileEmulation: z.enum(["none", "android", "ios"]),
@@ -401,7 +409,7 @@ export function buildSafeSettingsPatch(
       const schema = DAEMON_TOP_LEVEL_FIELD_SCHEMAS[key];
       patch[key] = schema ? validateWithSchema(schema, value, key) : value;
     } else if (
-      ["httpsOnlyMode", "vpnKillSwitch", "adblockEnabled", "autoTorInIncognito", "antiFingerprint", "autoOnionRedirect"].includes(key) &&
+      ["httpsOnlyMode", "activityMemoryEnabled", "vpnKillSwitch", "adblockEnabled", "autoTorInIncognito", "antiFingerprint", "autoOnionRedirect"].includes(key) &&
       value !== undefined &&
       typeof value !== "boolean"
     ) {

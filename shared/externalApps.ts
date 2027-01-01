@@ -65,6 +65,7 @@ export interface ExternalAppDefinition {
   setupHint?: string;
   endpointEditable?: boolean;
   endpointPlaceholder?: string;
+  pkceConnectorId?: "gmail" | "google_calendar" | "google_drive" | "slack";
   stdioPreset?: {
     command: string;
     args: string[];
@@ -355,8 +356,9 @@ export const EXTERNAL_APPS_CATALOG: ExternalAppDefinition[] = [
     monogram: "GM",
     badgeBg: "#EA4335",
     badgeFg: "#FFFFFF",
-    authStrategy: "stdio_preset",
+    authStrategy: "oauth_or_token",
     transport: "stdio",
+    pkceConnectorId: "gmail",
     supportsDcr: false,
     docsUrl: "https://github.com/GongRzhe/Gmail-MCP-Server",
     tokenPageUrl: "https://console.cloud.google.com/apis/credentials",
@@ -388,8 +390,9 @@ export const EXTERNAL_APPS_CATALOG: ExternalAppDefinition[] = [
     monogram: "SL",
     badgeBg: "#4A154B",
     badgeFg: "#FFFFFF",
-    authStrategy: "stdio_preset",
+    authStrategy: "oauth_or_token",
     transport: "stdio",
+    pkceConnectorId: "slack",
     supportsDcr: false,
     docsUrl: "https://github.com/modelcontextprotocol/servers/tree/main/src/slack",
     tokenPageUrl: "https://api.slack.com/apps",
@@ -425,8 +428,9 @@ export const EXTERNAL_APPS_CATALOG: ExternalAppDefinition[] = [
     monogram: "GC",
     badgeBg: "#1A73E8",
     badgeFg: "#FFFFFF",
-    authStrategy: "stdio_preset",
+    authStrategy: "oauth_or_token",
     transport: "stdio",
+    pkceConnectorId: "google_calendar",
     supportsDcr: false,
     docsUrl: "https://github.com/nspady/google-calendar-mcp",
     tokenPageUrl: "https://console.cloud.google.com/apis/credentials",
@@ -589,8 +593,9 @@ export const EXTERNAL_APPS_CATALOG: ExternalAppDefinition[] = [
     monogram: "GD",
     badgeBg: "#0F9D58",
     badgeFg: "#FFFFFF",
-    authStrategy: "stdio_preset",
+    authStrategy: "oauth_or_token",
     transport: "stdio",
+    pkceConnectorId: "google_drive",
     supportsDcr: false,
     docsUrl: "https://github.com/modelcontextprotocol/servers-archived/tree/main/src/gdrive",
     tokenPageUrl: "https://console.cloud.google.com/apis/credentials",

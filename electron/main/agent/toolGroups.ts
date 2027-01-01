@@ -5,6 +5,7 @@ export type LazyToolGroupId =
   | "workflows"
   | "delegation"
   | "advanced_browser"
+  | "memory"
   | "external_mcp";
 
 export const LAZY_TOOL_GROUP_ORDER: readonly LazyToolGroupId[] = [
@@ -12,6 +13,7 @@ export const LAZY_TOOL_GROUP_ORDER: readonly LazyToolGroupId[] = [
   "workflows",
   "delegation",
   "advanced_browser",
+  "memory",
   "external_mcp",
 ];
 
@@ -31,14 +33,21 @@ export const LAZY_TOOL_GROUP_META: Record<LazyToolGroupId, LazyToolGroupMeta> = 
   },
   workflows: {
     id: "workflows",
-    label: "Workflow Scripts & Skills",
-    description: "Save, list, and replay reusable tab_run scripts and /command agent skills.",
+    label: "Workflow Scripts, Skills & Semantic Recipes",
+    description:
+      "Save, list, and replay reusable tab_run scripts, learned procedural skills, and zero-token compiled semantic recipes.",
     tools: [
       "save_workflow_script",
       "list_workflow_scripts",
       "run_workflow_script",
       "mark_workflow_script",
       "save_agent_skill",
+      "learn_procedure_skill",
+      "read_learned_skill",
+      "compile_semantic_recipe",
+      "list_semantic_recipes",
+      "run_semantic_recipe",
+      "patch_semantic_recipe_step",
     ],
   },
   delegation: {
@@ -50,7 +59,8 @@ export const LAZY_TOOL_GROUP_META: Record<LazyToolGroupId, LazyToolGroupMeta> = 
   advanced_browser: {
     id: "advanced_browser",
     label: "Advanced Browser & File I/O",
-    description: "Low-level mouse/drag/scrollbar gestures, JS evaluate, downloads, and uploads.",
+    description:
+      "Low-level mouse/drag/scrollbar gestures, JS evaluate, structured element search, same-origin API response capture, clipboard copy, downloads, and uploads.",
     tools: [
       "tab_mouse",
       "tab_interact_element",
@@ -58,7 +68,17 @@ export const LAZY_TOOL_GROUP_META: Record<LazyToolGroupId, LazyToolGroupMeta> = 
       "tab_evaluate",
       "tab_download",
       "tab_upload",
+      "tab_responses",
+      "tab_find_elements",
+      "tab_copy_from",
     ],
+  },
+  memory: {
+    id: "memory",
+    label: "Owner Memory",
+    description:
+      "Search, save (with verbatim owner quote proof), and forget persistent owner memory notes.",
+    tools: ["memory_search", "memory_save", "memory_forget"],
   },
   external_mcp: {
     id: "external_mcp",
@@ -80,9 +100,10 @@ export const LOAD_TOOLS_DEFINITION: AgentToolDefinition = {
   description:
     "Load deferred tool groups on demand before calling their tools: " +
     "documents (create_file, create_document, create_presentation, create_spreadsheet); " +
-    "workflows (save_workflow_script, list_workflow_scripts, run_workflow_script, mark_workflow_script, save_agent_skill); " +
+    "workflows (save_workflow_script, list_workflow_scripts, run_workflow_script, mark_workflow_script, save_agent_skill, learn_procedure_skill, read_learned_skill, compile_semantic_recipe, list_semantic_recipes, run_semantic_recipe, patch_semantic_recipe_step); " +
     "delegation (delegate_subagents); " +
-    "advanced_browser (tab_mouse, tab_interact_element, tab_drag, tab_evaluate, tab_download, tab_upload); " +
+    "advanced_browser (tab_mouse, tab_interact_element, tab_drag, tab_evaluate, tab_download, tab_upload, tab_responses, tab_find_elements, tab_copy_from); " +
+    "memory (memory_search, memory_save, memory_forget); " +
     "external_mcp (external_mcp_servers, external_mcp_tools, external_mcp_call).",
   parameters: {
     type: "object",
@@ -134,13 +155,16 @@ const DOCUMENTS_RE =
   /\b(docx|pptx|xlsx|csv|word\s+doc(?:ument)?|powerpoint|slide\s*deck|slides?|presentation|spreadsheet|workbook|google\s+sheets?|excel|create\s+(?:a\s+)?file|save\s+(?:to|as)\s+(?:a\s+)?file|export\s+(?:to|as)\s+(?:csv|json|md|markdown|docx|pptx|xlsx))\b|\.(docx|pptx|xlsx|csv|md|json|html)\b/i;
 
 const WORKFLOWS_RE =
-  /\b(workflows?|save_workflow\w*|run_workflow\w*|list_workflow\w*|reusable\s+scripts?|slash\s+commands?|agent\s+skills?|save_agent_skill)\b|(?:^|\s)\/[a-z][a-z0-9_-]{1,30}\b/i;
+  /\b(workflows?|save_workflow\w*|run_workflow\w*|list_workflow\w*|reusable\s+scripts?|slash\s+commands?|agent\s+skills?|save_agent_skill|semantic\s+recipes?|compile_semantic_recipe|run_semantic_recipe|patch_semantic_recipe|learn_procedure_skill|zero[- ]token\s+replay)\b|(?:^|\s)\/[a-z][a-z0-9_-]{1,30}\b/i;
 
 const DELEGATION_RE =
   /\b(sub-?agents?|delegate|parallel\s+workers?|in\s+parallel|simultaneously)\b/i;
 
 const ADVANCED_BROWSER_RE =
-  /\b(drag(?:ging)?|scrollbars?|sliders?|thumbs?|hover_and_click|press_and_hold|double_click_and_drag|triple_click_and_drag|mouse\s+wheel|right[- ]click|middle[- ]click|downloads?|uploads?|attach\s+(?:a\s+)?file|tab_evaluate|javascript|pdf)\b/i;
+  /\b(drag(?:ging)?|scrollbars?|sliders?|thumbs?|hover_and_click|press_and_hold|double_click_and_drag|triple_click_and_drag|mouse\s+wheel|right[- ]click|middle[- ]click|downloads?|uploads?|attach\s+(?:a\s+)?file|tab_evaluate|tab_responses|tab_find_elements|tab_copy_from|api\s+responses?|network\s+responses?|json\s+responses?|copy\s+button|clipboard|data-testid|javascript|pdf)\b/i;
+
+const MEMORY_RE =
+  /\b(remember|memor(?:y|ies)|forget|recall|preferences?|from\s+now\s+on|my\s+name\s+is|i\s+live\s+in|i\s+prefer|save\s+(?:a\s+)?preference)\b|(?:याद|भूल)/iu;
 
 const EXTERNAL_MCP_RE =
   /\b(mcp|external\s+apps?|connected\s+apps?|integrations?|gmail|emails?|inbox|mail|unread|messages?|notifications?|dms?|tickets?|calendar|github|pull\s+requests?|issues?|slack|notion|linear|google\s+drive)\b/i;
@@ -159,6 +183,7 @@ export function detectToolGroupsForPrompt(
   if (WORKFLOWS_RE.test(text)) detected.push("workflows");
   if (DELEGATION_RE.test(text)) detected.push("delegation");
   if (ADVANCED_BROWSER_RE.test(text)) detected.push("advanced_browser");
+  if (MEMORY_RE.test(text)) detected.push("memory");
   if (opts?.hasExternalMcp) {
     let matchesServer = false;
     for (const rawName of opts.externalServerNames ?? []) {

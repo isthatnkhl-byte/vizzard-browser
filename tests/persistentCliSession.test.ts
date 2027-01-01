@@ -86,7 +86,13 @@ function createFakePersistentAgy() {
     wrapperPath,
     readSpawns,
     readPayloads,
-    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+    cleanup: () => {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
+      } catch {
+        // Ignore transient Windows file lock on temp dir cleanup
+      }
+    },
   };
 }
 

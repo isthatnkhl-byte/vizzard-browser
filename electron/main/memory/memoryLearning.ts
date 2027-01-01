@@ -274,6 +274,7 @@ export async function runReflectBatch(opts: {
   db: VizzardDatabasePort;
   ownerId: string;
   tree: MemoryTree;
+  getTree?: () => MemoryTree;
   curator?: MemoryCuratorPort;
   now?: Date;
   batchSize?: number;
@@ -281,10 +282,11 @@ export async function runReflectBatch(opts: {
   allowInferredSensitive?: boolean;
   signal?: AbortSignal;
 }): Promise<LearningRunResult> {
+  const currentTree = () => (opts.getTree ? opts.getTree() : opts.tree);
   if (!opts.curator?.configured) {
     return {
       processedMessages: 0,
-      tree: opts.tree,
+      tree: currentTree(),
       added: [],
       updated: [],
       archived: [],
@@ -305,7 +307,7 @@ export async function runReflectBatch(opts: {
   if (messages.length === 0) {
     return {
       processedMessages: 0,
-      tree: opts.tree,
+      tree: currentTree(),
       added: [],
       updated: [],
       archived: [],
@@ -324,7 +326,7 @@ export async function runReflectBatch(opts: {
           instructions: REFLECT_INSTRUCTIONS,
           input: {
             messages: messages.map((m) => ({ id: m.id, text: m.text, createdAt: m.createdAt })),
-            existingPaths: opts.tree.entries.map((e) => `${e.area}/${e.slug}`),
+            existingPaths: currentTree().entries.map((e) => `${e.area}/${e.slug}`),
           },
           automatic: true,
         },
@@ -357,7 +359,7 @@ export async function runReflectBatch(opts: {
 
   const msgMap = new Map(messages.map((m) => [m.id, m.text]));
   const ops = normalizeCuratorOps(rawResult, "inferred");
-  const applied = applyMemoryOps(opts.tree, ops, {
+  const applied = applyMemoryOps(currentTree(), ops, {
     nowIso: now.toISOString(),
     messageTextById: msgMap,
     allowInferredSensitive: Boolean(opts.allowInferredSensitive),
@@ -384,16 +386,18 @@ export async function runRememberFromOwnerMessage(opts: {
   db: VizzardDatabasePort;
   ownerId: string;
   tree: MemoryTree;
+  getTree?: () => MemoryTree;
   curator?: MemoryCuratorPort;
   messageId: string;
   messageText: string;
   now?: Date;
   signal?: AbortSignal;
 }): Promise<LearningRunResult> {
+  const currentTree = () => (opts.getTree ? opts.getTree() : opts.tree);
   if (!opts.messageText.trim() || opts.messageText.length > MEMORY_NOTE_MAX_CHARS) {
     return {
       processedMessages: 0,
-      tree: opts.tree,
+      tree: currentTree(),
       added: [],
       updated: [],
       archived: [],
@@ -404,7 +408,7 @@ export async function runRememberFromOwnerMessage(opts: {
   if (unsafeMemoryText(opts.messageText)) {
     return {
       processedMessages: 0,
-      tree: opts.tree,
+      tree: currentTree(),
       added: [],
       updated: [],
       archived: [],
@@ -415,7 +419,7 @@ export async function runRememberFromOwnerMessage(opts: {
   if (!opts.curator?.configured) {
     return {
       processedMessages: 0,
-      tree: opts.tree,
+      tree: currentTree(),
       added: [],
       updated: [],
       archived: [],
@@ -439,7 +443,7 @@ export async function runRememberFromOwnerMessage(opts: {
       input: {
         targetMessage: { id: opts.messageId, text: opts.messageText },
         recentOwnerMessages: recent.map((m) => ({ id: m.id, text: m.text })),
-        existingPaths: opts.tree.entries.map((e) => `${e.area}/${e.slug}`),
+        existingPaths: currentTree().entries.map((e) => `${e.area}/${e.slug}`),
       },
       automatic: false,
     },
@@ -447,7 +451,7 @@ export async function runRememberFromOwnerMessage(opts: {
   );
 
   const ops = normalizeCuratorOps(rawResult, "stated", opts.messageId);
-  const applied = applyMemoryOps(opts.tree, ops, {
+  const applied = applyMemoryOps(currentTree(), ops, {
     nowIso: now.toISOString(),
     messageTextById: msgMap,
     explicitOwnerRequest: true,

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import path from "node:path";
+import { recordLiveTraceEvent } from "../agent/agentTraceTelemetry";
 import {
   app,
   BrowserWindow,
@@ -70,6 +71,7 @@ import { assertPublicAgentUrl, WITHOUT_PASSKEYS_SCRIPT } from "../network/ssrfGu
 import { extractSiteExceptionKey, type AdblockEngine } from "./adblockEngine";
 import { sampleTopStripThemeColor } from "./tabThemeSampler";
 import { AgentDomService } from "./agentDom";
+import { resolveCompanionDisplayName } from "../../../shared/companionPersonas";
 import {
   buildControlPopupScript,
   buildCursorOverlayScript,
@@ -1241,7 +1243,7 @@ export class TabRuntime {
         try {
           await Promise.race([
             wc.loadURL("about:blank").catch(() => {}),
-            new Promise<void>((resolve) => setTimeout(resolve, 450)),
+            new Promise<void>((resolve) => setTimeout(resolve, 220)),
           ]);
         } finally {
           this.pendingBlankBootstrap = false;
@@ -1250,7 +1252,7 @@ export class TabRuntime {
       if (this.released || this.url !== targetUrl || wc.isDestroyed()) return;
       await Promise.race([
         this.syncNavigationUserAgent(targetUrl).catch(() => {}),
-        new Promise<void>((resolve) => setTimeout(resolve, 650)),
+        new Promise<void>((resolve) => setTimeout(resolve, 250)),
       ]);
       if (!this.released && this.url === targetUrl && !wc.isDestroyed()) {
         void wc.loadURL(targetUrl).catch(() => {});
@@ -1512,6 +1514,11 @@ export class TabRuntime {
 
     const variant = this.getCompanionVariant();
     const meta = resolveCompanionCursorMeta(variant);
+    const liveSettings = this.getSettings();
+    const activeCompanionName = resolveCompanionDisplayName(
+      liveSettings.companionName,
+      liveSettings.ownerProfile,
+    );
     const activity = this.agentCursor?.visible
       ? inferCursorActivity(
           this.agentCursor.label,
@@ -1537,7 +1544,7 @@ export class TabRuntime {
     const script = buildControlPopupScript({
       visible: true,
       mode,
-      companionName: meta.name,
+      companionName: activeCompanionName,
       color: meta.color,
       variant,
       activity,
@@ -1579,7 +1586,11 @@ export class TabRuntime {
     const color = cursor.color || "#3b82f6";
     const clicking = Boolean(cursor.clicking);
     const variant = this.getCompanionVariant();
-    const meta = resolveCompanionCursorMeta(variant);
+    const liveSettings = this.getSettings();
+    const activeCompanionName = resolveCompanionDisplayName(
+      liveSettings.companionName,
+      liveSettings.ownerProfile,
+    );
     const frames = this.getCompanionFrames();
     const activity = inferCursorActivity(cursor.label, clicking, cursor.activity ?? this.companionActivity);
     const movedDist = this.lastCursorOverlayPos
@@ -1589,7 +1600,7 @@ export class TabRuntime {
       !clicking &&
       movedDist < 2 &&
       activity === this.lastCursorOverlayActivity &&
-      now - this.lastCursorOverlayPushAt < 18
+      now - this.lastCursorOverlayPushAt < 10
     ) {
       return;
     }
@@ -1604,7 +1615,7 @@ export class TabRuntime {
       clicking,
       activity,
       variant,
-      companionName: meta.name,
+      companionName: activeCompanionName,
       frames,
     });
     if (this.agentDOM.isCdpAttached()) {
@@ -1613,17 +1624,120 @@ export class TabRuntime {
         .then((ctxId) => {
           if (typeof ctxId === "number") {
             this.overlayContextId = ctxId;
+            recordLiveTraceEvent({
+              type: "cursor_event",
+              ts: new Date().toISOString(),
+              tabId: this.id,
+              x,
+              y,
+              clicking,
+              activity,
+              label: cursor.label,
+              path: "cdp",
+              ok: true,
+            });
           } else if (!wc.isDestroyed()) {
-            void wc.executeJavaScript(script, true).catch(() => {});
+            void wc
+              .executeJavaScript(script, true)
+              .then(() => {
+                recordLiveTraceEvent({
+                  type: "cursor_event",
+                  ts: new Date().toISOString(),
+                  tabId: this.id,
+                  x,
+                  y,
+                  clicking,
+                  activity,
+                  label: cursor.label,
+                  path: "fallback",
+                  ok: true,
+                });
+              })
+              .catch((err) => {
+                recordLiveTraceEvent({
+                  type: "cursor_event",
+                  ts: new Date().toISOString(),
+                  tabId: this.id,
+                  x,
+                  y,
+                  clicking,
+                  activity,
+                  label: cursor.label,
+                  path: "fallback",
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              });
           }
         })
-        .catch(() => {
+        .catch((cdpErr) => {
           if (!wc.isDestroyed()) {
-            void wc.executeJavaScript(script, true).catch(() => {});
+            void wc
+              .executeJavaScript(script, true)
+              .then(() => {
+                recordLiveTraceEvent({
+                  type: "cursor_event",
+                  ts: new Date().toISOString(),
+                  tabId: this.id,
+                  x,
+                  y,
+                  clicking,
+                  activity,
+                  label: cursor.label,
+                  path: "fallback",
+                  ok: true,
+                  error: cdpErr instanceof Error ? cdpErr.message : String(cdpErr),
+                });
+              })
+              .catch((jsErr) => {
+                recordLiveTraceEvent({
+                  type: "cursor_event",
+                  ts: new Date().toISOString(),
+                  tabId: this.id,
+                  x,
+                  y,
+                  clicking,
+                  activity,
+                  label: cursor.label,
+                  path: "fallback",
+                  ok: false,
+                  error: jsErr instanceof Error ? jsErr.message : String(jsErr),
+                });
+              });
           }
         });
     } else {
-      void wc.executeJavaScript(script, true).catch(() => {});
+      void wc
+        .executeJavaScript(script, true)
+        .then(() => {
+          recordLiveTraceEvent({
+            type: "cursor_event",
+            ts: new Date().toISOString(),
+            tabId: this.id,
+            x,
+            y,
+            clicking,
+            activity,
+            label: cursor.label,
+            path: "executeJS",
+            ok: true,
+          });
+        })
+        .catch((jsErr) => {
+          recordLiveTraceEvent({
+            type: "cursor_event",
+            ts: new Date().toISOString(),
+            tabId: this.id,
+            x,
+            y,
+            clicking,
+            activity,
+            label: cursor.label,
+            path: "executeJS",
+            ok: false,
+            error: jsErr instanceof Error ? jsErr.message : String(jsErr),
+          });
+        });
     }
   }
 
@@ -2055,6 +2169,11 @@ export class TabRuntime {
     const wc = this.getAliveWebContents();
     if (wc) {
       this.adblock.setWebContentsAgentControlled(wc, mode === "agent");
+      try {
+        wc.send("vizzard:agent-controlled-changed", mode === "agent");
+      } catch {
+        // Ignore if renderer frame is tearing down
+      }
       if (mode === "agent" && !this.isInternalPage()) {
         const currentUrl = typeof wc.getURL === "function" ? wc.getURL() : this.url;
         const isProtectedAuth =
@@ -2358,6 +2477,11 @@ export class TabRuntime {
       const isProtectedAuth =
         isAuthOrIdentityFlowUrl(currentUrl) || isGoogleAuthCompanionUrl(currentUrl);
       if (this.pageControl.kind === "agent" && !isProtectedAuth) {
+        try {
+          wc.send("vizzard:agent-controlled-changed", true);
+        } catch {
+          // Ignore if renderer frame is tearing down
+        }
         void wc.executeJavaScript(WITHOUT_PASSKEYS_SCRIPT, true).catch(() => {});
       }
       this.onDomReady(this.workspaceId, wc, currentUrl);
@@ -2541,6 +2665,15 @@ export class TabRuntime {
     });
 
     wc.on("enter-html-full-screen", () => {
+      if (this.isAgentActivelyControlling()) {
+        // Prevent accidental agent clicks on fullscreen icons from stretching the window and shifting coordinates
+        if (!wc.isDestroyed()) {
+          void wc
+            .executeJavaScript("document.fullscreenElement && document.exitFullscreen().catch(() => {})", true)
+            .catch(() => {});
+        }
+        return;
+      }
       this.htmlFullscreen = true;
       this.onHtmlFullscreenChanged(this.id, true);
     });
@@ -2657,8 +2790,9 @@ export class TabPoolManager {
   private readonly lastActiveGroupByWorkspace = new Map<string, string>();
   private snapshotSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private hibernationTimer: ReturnType<typeof setInterval> | null = null;
-  // Browse time tracking: timestamp when the current active tab gained focus
+  // Browse time tracking: timestamp and domain when the current active tab gained focus
   private activeTabFocusedAt: number | null = null;
+  private activeBrowseDomain: string | null = null;
 
   private scheduleSnapshotSync(): void {
     if (this.snapshotSyncTimer || this.window.isDestroyed()) return;
@@ -2764,6 +2898,18 @@ export class TabPoolManager {
     }
   }
 
+  private extractTrackableDomain(tab: TabRuntime | undefined): string | null {
+    if (!tab || tab.isInternalPage()) return null;
+    try {
+      const parsed = new URL(tab.currentUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      const host = parsed.hostname.replace(/^www\./, "").trim().toLowerCase();
+      return host || null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Record accumulated time for the currently active tab, then reset the clock. */
   private flushBrowseTime(): void {
     if (this.activeTabFocusedAt === null) return;
@@ -2771,40 +2917,77 @@ export class TabPoolManager {
     this.activeTabFocusedAt = null;
     if (elapsed < 1000) return; // ignore sub-second blips
     const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
-    if (!tab || tab.isInternalPage()) return;
-    try {
-      const domain = new URL(tab.currentUrl).hostname.replace(/^www\./, "");
-      if (domain) {
-        this.onBrowseTimeTick(domain, elapsed, tab.currentFaviconUrl, tab.workspaceId);
-      }
-    } catch { /* non-http URL, ignore */ }
+    const domain = this.activeBrowseDomain ?? this.extractTrackableDomain(tab);
+    if (tab && domain) {
+      this.onBrowseTimeTick(domain, elapsed, tab.currentFaviconUrl, tab.workspaceId);
+    }
+  }
+
+  /** Pause browse time tracking when the main window blurs or minimizes. */
+  pauseBrowseTime(): void {
+    this.flushBrowseTime();
+  }
+
+  /** Resume browse time tracking when the main window regains focus. */
+  resumeBrowseTime(): void {
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+    if (!tab) {
+      this.activeTabFocusedAt = null;
+      this.activeBrowseDomain = null;
+      return;
+    }
+    this.activeTabFocusedAt = Date.now();
+    this.activeBrowseDomain = this.extractTrackableDomain(tab);
   }
 
   /** Periodically commit elapsed browse time on the active tab without un-focusing it. */
   tickBrowseTime(): void {
-    if (this.activeTabFocusedAt === null) return;
+    if (!this.window || this.window.isDestroyed() || !this.window.isFocused() || this.window.isMinimized()) {
+      this.pauseBrowseTime();
+      return;
+    }
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+    const currentDomain = this.extractTrackableDomain(tab);
+    if (!tab || !currentDomain) {
+      this.activeTabFocusedAt = null;
+      this.activeBrowseDomain = null;
+      return;
+    }
     const now = Date.now();
+    if (this.activeTabFocusedAt === null) {
+      this.activeTabFocusedAt = now;
+      this.activeBrowseDomain = currentDomain;
+      this.onBrowseVisit(currentDomain, tab.currentFaviconUrl, tab.workspaceId);
+      return;
+    }
+    // If the user navigated to a new domain in the same tab, log the visit and switch clocks cleanly.
+    if (this.activeBrowseDomain && this.activeBrowseDomain !== currentDomain) {
+      const prevElapsed = Math.min(now - this.activeTabFocusedAt, 15_000);
+      if (prevElapsed >= 1000) {
+        this.onBrowseTimeTick(this.activeBrowseDomain, prevElapsed, undefined, tab.workspaceId);
+      }
+      this.activeTabFocusedAt = now;
+      this.activeBrowseDomain = currentDomain;
+      this.onBrowseVisit(currentDomain, tab.currentFaviconUrl, tab.workspaceId);
+      return;
+    }
     const elapsed = Math.min(now - this.activeTabFocusedAt, 15_000);
     if (elapsed < 3000) return; // tick in 3s+ chunks
     this.activeTabFocusedAt = now;
-    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
-    if (!tab || tab.isInternalPage()) return;
-    try {
-      const domain = new URL(tab.currentUrl).hostname.replace(/^www\./, "");
-      if (domain) {
-        this.onBrowseTimeTick(domain, elapsed, tab.currentFaviconUrl, tab.workspaceId);
-      }
-    } catch { /* non-http URL, ignore */ }
+    this.activeBrowseDomain = currentDomain;
+    this.onBrowseTimeTick(currentDomain, elapsed, tab.currentFaviconUrl, tab.workspaceId);
   }
 
   /** Call when the active tab changes or a navigation commits to a new domain. */
   private startBrowseTimeClock(tab: TabRuntime): void {
+    const domain = this.extractTrackableDomain(tab);
+    this.activeBrowseDomain = domain;
+    if (!domain || !this.window || this.window.isDestroyed() || !this.window.isFocused() || this.window.isMinimized()) {
+      this.activeTabFocusedAt = null;
+      return;
+    }
     this.activeTabFocusedAt = Date.now();
-    if (tab.isInternalPage()) return;
-    try {
-      const domain = new URL(tab.currentUrl).hostname.replace(/^www\./, "");
-      if (domain) this.onBrowseVisit(domain, tab.currentFaviconUrl, tab.workspaceId);
-    } catch { /* ignore */ }
+    this.onBrowseVisit(domain, tab.currentFaviconUrl, tab.workspaceId);
   }
 
   setCompanionVariant(variant: string): void {

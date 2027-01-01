@@ -305,7 +305,7 @@ describe("Batch B — Security P1 Fixes", () => {
         tabPool: { getTab: () => tab, listTabs: () => [tab], focusTab: () => {} } as never,
         userRequests: {} as never,
         rateLimiter: { waitForTurn: async () => ({ release: () => {} }), recordRateLimitSuccess: () => {} } as never,
-        getSettings: () => ({ ai: { permissionMode: "full_access", rateLimiterEnabled: true } }) as never,
+        getSettings: () => ({ ai: { permissionMode: "autopilot", rateLimiterEnabled: true } }) as never,
         keepOutStore: keepOut,
       });
 

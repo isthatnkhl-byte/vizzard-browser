@@ -47,7 +47,28 @@ function buildHeaderPickle(headerObj) {
   buf.writeUInt32LE(headerObjectSize, 8);
   buf.writeUInt32LE(jsonBuf.length, 12);
   jsonBuf.copy(buf, 16);
-  return buf;
+  const headerHash = crypto.createHash("sha256").update(jsonBuf).digest("hex");
+  return { buf, headerHash };
+}
+
+function patchEmbeddedAsarIntegrity(asarPath, newHeaderHash) {
+  const exePath = path.resolve(path.dirname(asarPath), "..", "Vizzard.exe");
+  if (!fs.existsSync(exePath)) return false;
+  const exeBuf = fs.readFileSync(exePath);
+  const prefix = Buffer.from('{"file":"resources\\\\app.asar","alg":"SHA256","value":"', "utf8");
+  const idx = exeBuf.indexOf(prefix);
+  if (idx < 0) return false;
+  const hashStart = idx + prefix.length;
+  const hashEnd = hashStart + 64;
+  if (hashEnd > exeBuf.length) return false;
+  const currentHex = exeBuf.subarray(hashStart, hashEnd).toString("utf8");
+  if (!/^[0-9a-f]{64}$/i.test(currentHex)) return false;
+  if (currentHex.toLowerCase() === newHeaderHash.toLowerCase()) return true;
+  Buffer.from(newHeaderHash, "utf8").copy(exeBuf, hashStart);
+  const exeTmp = `${exePath}.sync-tmp`;
+  fs.writeFileSync(exeTmp, exeBuf);
+  fs.renameSync(exeTmp, exePath);
+  return true;
 }
 
 function computeIntegrity(data) {
@@ -201,7 +222,7 @@ function main() {
       nextOffset += item.kind === "buffer" ? item.buf.length : item.size;
     }
 
-    const headerPickle = buildHeaderPickle(newHeader);
+    const { buf: headerPickle, headerHash } = buildHeaderPickle(newHeader);
     newFd = fs.openSync(tmpPath, "w");
     fs.writeSync(newFd, headerPickle, 0, headerPickle.length, 0);
 
@@ -276,11 +297,12 @@ function main() {
 
     assertVizzardStopped();
     fs.renameSync(tmpPath, asarPath);
+    const patchedIntegrity = patchEmbeddedAsarIntegrity(asarPath, headerHash);
 
     const pkgJson = JSON.parse(pkgBuf.toString("utf8"));
     const finalSize = fs.statSync(asarPath).size;
     console.log(
-      `Synced v${pkgJson.version} (dist + dist-electron + package.json) into ${asarPath} in ${Date.now() - t0}ms (${(finalSize / (1024 * 1024)).toFixed(1)} MiB)`,
+      `Synced v${pkgJson.version} (dist + dist-electron + package.json) into ${asarPath} in ${Date.now() - t0}ms (${(finalSize / (1024 * 1024)).toFixed(1)} MiB)${patchedIntegrity ? " [updated Vizzard.exe ASAR integrity hash]" : ""}`,
     );
   } catch (err) {
     try {

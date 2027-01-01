@@ -11,6 +11,7 @@ import {
   ChatMessageView,
   CreatedFileAttachment,
   GenerativePresentation,
+  JournalStepView,
   LiveTabPreview,
   LongTaskContinuePrompt,
   SubagentRunView,
@@ -23,7 +24,14 @@ import {
   type AgentSkillCategory,
   type AgentSkillItem,
 } from "../../../shared/agentSkills";
+import {
+  buildCompanionPersonalizationBlock,
+  resolveCompanionPersona,
+} from "../../../shared/companionPersonas";
+import { findRoutineByQuery } from "../../../shared/routines";
+import { findArtifactByQuery } from "../../../shared/artifacts";
 import { formatAttachmentsForModel } from "./attachments";
+import { recordLiveTraceEvent } from "./agentTraceTelemetry";
 import { redactSecretText } from "../security/redaction";
 import type {
   AgentToolDefinition,
@@ -44,6 +52,13 @@ import { ensureSqliteThread } from "../storage/traces";
 import { requeueReadOnlyTurnFenced } from "../core/locks";
 import { AdmissionPausedError, StepAdmissions } from "./admissions";
 import { TaskCoordinator } from "./tasks";
+import {
+  detectMultiPhaseTask,
+  foldCompletedStepTurns,
+  TaskJournalService,
+  toJournalStepView,
+} from "./taskJournal";
+import { SessionRagStore } from "./sessionRag";
 import { createToolProgress, type ToolBatchOutcome } from "./toolProgress";
 import {
   closeInterruptedConversationTurns,
@@ -89,6 +104,7 @@ import {
   requestParts,
   scheduledInstruction,
   systemPrompt,
+  untrustedBlock,
   type PromptContextInput,
   type PromptTaskEntry,
 } from "./prompt";
@@ -115,7 +131,11 @@ import {
   type LazyToolGroupId,
 } from "./toolGroups";
 import { ActionLocatorCacheStore } from "./actionCache";
+import { ChatDeletionFence } from "./chatDeletionFence";
 import { WorkflowScriptsStore } from "./workflowScripts";
+import { RecallPrefetchCache } from "../memory/memoryRecall";
+import type { LearnedSkillsService } from "../memory/learnedSkills";
+import type { SemanticRecipesStore } from "./semanticRecipes";
 import {
   CoordinatorHandoffGuard,
   CoordinatorHandoffLockedError,
@@ -213,7 +233,7 @@ export interface ModelToolCall {
   thoughtSignature?: string;
 }
 
-const MAX_AGENT_STEPS = 25;
+const MAX_AGENT_STEPS = 500;
 export const LONG_TASK_CHECKIN_INTERVAL_MS = 5 * 60_000;
 
 const ROUTINE_FOLLOWUP_TOOLS = new Set([
@@ -348,6 +368,7 @@ const READ_ONLY_TURN_TOOLS = new Set([
   "external_mcp_servers",
   "external_mcp_tools",
   "load_tools",
+  "memory_search",
   "task",
   "send_message",
 ]);
@@ -446,6 +467,28 @@ export interface SendMessageRunOptions {
  * Agentic Cloud Loop + `ChatRequestBuilder` + Active-Tab Injector,
  * running locally against your chosen LLM provider (Anthropic, OpenAI, Gemini, Ollama, Claude ACP).
  */
+function shouldAllowReactionForMessage(rawUserText: string): boolean {
+  const cleaned = (rawUserText || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?,;:~'"`]+$/g, "")
+    .trim();
+  if (!cleaned) return false;
+  // Casual greetings, acknowledgments, and short social pings should never trigger a task reaction.
+  if (
+    /^(hi+|hey+|hello+|yo+|sup|hiya|heya|namaste|hola|bonjour|gm|gn|good\s+(morning|afternoon|evening|night)|thanks?|thank\s+you|thx|ty|ok|okay|k+|kk+|cool|nice|great|awesome|sweet|got\s+it|alright|sure|bye+|cya|see\s+ya|test|testing|ping|who\s+are\s+you|how\s+are\s+you|what'?s\s+up|wassup|nothing|never\s*mind|nvm|lol|lmao|haha+)$/i.test(
+      cleaned,
+    )
+  ) {
+    return false;
+  }
+  // Very short non-imperative messages (< 6 chars with no spaces) are rarely assigned work.
+  if (cleaned.length < 6 && !cleaned.includes(" ")) {
+    return false;
+  }
+  return true;
+}
+
 function parseAgentReactionPrefix(raw: string): {
   reaction?: "thumbs_up" | "salute";
   text: string;
@@ -523,33 +566,37 @@ export class AiAgentLoop {
   private readonly traces?: ModelTracesPort;
   private readonly database?: VizzardDatabasePort;
   private readonly tasks?: TaskPort;
+  private readonly taskJournal: TaskJournalService;
+  private readonly sessionRag: SessionRagStore;
+  private readonly learnedSkills?: LearnedSkillsService;
+  private readonly semanticRecipes?: SemanticRecipesStore;
   private readonly integrations?: McpIntegrationPort;
   private readonly keepOutStore?: KeepOutStore;
   private readonly workflowScripts: WorkflowScriptsStore;
   private readonly actionCache: ActionLocatorCacheStore;
-  private readonly loadedToolGroups = new Set<LazyToolGroupId>();
   private readonly inFlightPreviews = new Map<string, Promise<void>>();
   private readonly hydratedMcpServers = new Set<string>();
   private readonly failedMcpHydrateAt = new Map<string, number>();
-  private turnMcpSnapshotCache: {
-    key: string;
-    value: {
-      turnTools: AgentToolDefinition[];
-      hasExternalMcp: boolean;
-      externalServerNames: string[];
-      mcpServers?: PromptContextInput["mcpServers"];
-      connectedApps?: PromptContextInput["connectedApps"];
-    };
-  } | null = null;
   private readonly recallMemory?: (
     query: string,
     sessionId: string,
     signal?: AbortSignal,
+    extra?: {
+      currentMessageId?: string;
+      recentHistory?: Array<{ role: string; text: string; at?: string }>;
+    },
   ) => Promise<MemoryBrief | null>;
-  private readonly coordinatorGuard = new CoordinatorHandoffGuard();
+  private readonly getMemoryIndex?: () => string;
+  private readonly rememberOwnerMessage?: (
+    messageId: string,
+    messageText: string,
+    signal?: AbortSignal,
+  ) => Promise<unknown>;
   private readonly cooldowns = new ModelCooldownTracker();
   private readonly ollamaContextCache = new Map<string, number>();
   private readonly sentMemory: SentMemoryStore = new Map();
+  private readonly recallPrefetch = new RecallPrefetchCache();
+  private readonly deletionFence = new ChatDeletionFence();
   private readonly contextOutput: ReturnType<typeof createContextOutput>;
   private readonly checkpoints: SessionCheckpointStore;
   private readonly chatSessions = new Map<
@@ -576,6 +623,206 @@ export class AiAgentLoop {
   private retryReason: string | undefined;
   private activeAbort: AbortController | null = null;
   private activeTurnId: string | null = null;
+  private readonly sessionStates = new Map<
+    string,
+    {
+      coordinatorGuard: CoordinatorHandoffGuard;
+      loadedToolGroups: Set<LazyToolGroupId>;
+      continuePrompt: LongTaskContinuePrompt | null;
+      continueWaiter: ((continueRunning: boolean) => void) | null;
+      continueCheckInTimer: ReturnType<typeof setTimeout> | null;
+      onContinueResolvedHook?: (continueRunning: boolean) => void;
+      retryCountdownSec: number;
+      retryTotalSec: number;
+      retryReason?: string;
+      lastContextUsedTokens: number;
+      lastActivityAt: number;
+      requestStartedAt: number;
+      lastCachedProvider?: string;
+      lastCachedModel?: string;
+      subagentAborts: Map<string, AbortController>;
+      turnMcpSnapshotCache: {
+        key: string;
+        value: {
+          turnTools: AgentToolDefinition[];
+          hasExternalMcp: boolean;
+          externalServerNames: string[];
+          mcpServers?: PromptContextInput["mcpServers"];
+          connectedApps?: PromptContextInput["connectedApps"];
+        };
+      } | null;
+    }
+  >();
+
+  private getSessionState(sessionId: string) {
+    let st = this.sessionStates.get(sessionId);
+    if (!st) {
+      st = {
+        coordinatorGuard: new CoordinatorHandoffGuard(),
+        loadedToolGroups: new Set<LazyToolGroupId>(),
+        continuePrompt: null,
+        continueWaiter: null,
+        continueCheckInTimer: null,
+        retryCountdownSec: 0,
+        retryTotalSec: 0,
+        lastContextUsedTokens: 0,
+        lastActivityAt: 0,
+        requestStartedAt: Date.now(),
+        subagentAborts: new Map<string, AbortController>(),
+        turnMcpSnapshotCache: null,
+      };
+      this.sessionStates.set(sessionId, st);
+    }
+    return st;
+  }
+
+  get lastActivityAt(): number {
+    return this.getSessionState(this.sessionId).lastActivityAt;
+  }
+
+  private hydrateSessionsFromDb(limit = 30): void {
+    if (!this.database || this.database.isClosed()) return;
+    try {
+      const threads = this.database.primary.all<{
+        id: string;
+        created_at: string;
+        updated_at: string;
+      }>(
+        `SELECT id, created_at, updated_at
+         FROM threads
+         WHERE owner_id = 'owner-local' AND archived_at IS NULL
+         ORDER BY updated_at DESC
+         LIMIT ?`,
+        limit,
+      );
+      for (const th of threads) {
+        if (!th.id || this.chatSessions.has(th.id)) continue;
+        // Fetch the NEWEST 120 messages in chronological order so long threads never lose recent turns
+        const rows = this.database.primary.all<{
+          id: string;
+          role: string;
+          text: string;
+          presentation_json: string | null;
+          created_at: string;
+        }>(
+          `SELECT id, role, text, presentation_json, created_at
+           FROM (
+             SELECT id, role, text, presentation_json, created_at, rowid
+             FROM messages
+             WHERE owner_id = 'owner-local' AND thread_id = ? AND hidden_at IS NULL
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 120
+           )
+           ORDER BY created_at ASC, rowid ASC`,
+          th.id,
+        );
+        if (rows.length === 0) continue;
+        const hydratedMessages: ChatMessageView[] = rows
+          .filter((r) => r.role === "user" || r.role === "assistant" || r.role === "system")
+          .map((r) => {
+            let meta: {
+              presentation?: GenerativePresentation;
+              journalStep?: JournalStepView;
+              createdFiles?: ChatMessageView["createdFiles"];
+              modelUsed?: string;
+            } = {};
+            if (r.presentation_json) {
+              try {
+                const parsed = JSON.parse(r.presentation_json) as Record<string, unknown>;
+                if (parsed && parsed.__vizzardMeta) {
+                  meta = parsed as typeof meta;
+                } else if (parsed && typeof parsed === "object") {
+                  meta = { presentation: parsed as unknown as GenerativePresentation };
+                }
+              } catch {
+                // ignore malformed metadata JSON
+              }
+            }
+            return {
+              id: r.id,
+              role: r.role as "user" | "assistant" | "system",
+              text: r.text,
+              ...(meta.presentation ? { presentation: meta.presentation } : {}),
+              ...(meta.journalStep ? { journalStep: meta.journalStep } : {}),
+              ...(meta.createdFiles?.length ? { createdFiles: meta.createdFiles } : {}),
+              ...(meta.modelUsed ? { modelUsed: meta.modelUsed } : {}),
+              timestamp: Date.parse(r.created_at) || Date.now(),
+            };
+          });
+        const firstUser = hydratedMessages.find((m) => m.role === "user")?.text.trim();
+        const title = firstUser
+          ? firstUser.replace(/\s+/g, " ").slice(0, 44) + (firstUser.length > 44 ? "..." : "")
+          : "Previous Chat";
+        this.chatSessions.set(th.id, {
+          id: th.id,
+          title,
+          createdAt: Date.parse(th.created_at) || Date.now(),
+          updatedAt: Date.parse(th.updated_at) || Date.now(),
+          messages: hydratedMessages,
+          status: "idle",
+        });
+      }
+    } catch {
+      // Non-fatal hydration error must never block startup
+    }
+  }
+
+  private evictExcessSessions(maxSessions = 50): void {
+    if (this.chatSessions.size <= maxSessions) return;
+    const candidates = [...this.chatSessions.values()]
+      .filter((s) => s.id !== this.sessionId && !this.sessionRuns.has(s.id))
+      .sort((a, b) => a.updatedAt - b.updatedAt);
+    while (this.chatSessions.size > maxSessions && candidates.length > 0) {
+      const victim = candidates.shift()!;
+      this.chatSessions.delete(victim.id);
+      this.sessionStates.delete(victim.id);
+      this.sessionRag.clearSession(victim.id);
+    }
+  }
+
+  private pruneStaleMessageScreenshots(messages: ChatMessageView[], keepLastAssistant = 2): void {
+    let seenAssistantWithPreview = 0;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i]!;
+      if (m.role !== "assistant") continue;
+      const hasPreview = Boolean(
+        m.screenshotPreview ||
+          m.tabPreview?.screenshotDataUrl ||
+          m.tabPreviews?.some((p) => Boolean(p.screenshotDataUrl)) ||
+          m.subagents?.some((s) => Boolean(s.screenshotDataUrl)),
+      );
+      if (!hasPreview) continue;
+      seenAssistantWithPreview += 1;
+      if (seenAssistantWithPreview <= keepLastAssistant) continue;
+      delete m.screenshotPreview;
+      if (m.tabPreview?.screenshotDataUrl) {
+        m.tabPreview = { ...m.tabPreview, screenshotDataUrl: undefined };
+      }
+      if (m.tabPreviews?.length) {
+        m.tabPreviews = m.tabPreviews.map((p) =>
+          p.screenshotDataUrl ? { ...p, screenshotDataUrl: undefined } : p,
+        );
+      }
+      if (m.subagents?.length) {
+        m.subagents = m.subagents.map((s) =>
+          s.screenshotDataUrl ? { ...s, screenshotDataUrl: undefined } : s,
+        );
+      }
+    }
+  }
+
+  private readonly sessionRuns = new Map<
+    string,
+    {
+      sessionId: string;
+      turnId: string;
+      abort: AbortController;
+      messages: ChatMessageView[];
+      pendingSteer: string | null;
+      status: ChatLoopState["status"];
+      error?: string;
+    }
+  >();
   private readonly subagentAborts = new Map<string, AbortController>();
   private subagentColorSeq = 0;
   private readonly longTaskCheckInMs: number;
@@ -584,12 +831,14 @@ export class AiAgentLoop {
   private continueWaiter: ((continueRunning: boolean) => void) | null = null;
   private continueCheckInTimer: ReturnType<typeof setTimeout> | null = null;
   private onContinueResolvedHook?: (continueRunning: boolean) => void;
+  private onArtifactCreatedHook?: (artifact: {
+    filePath: string;
+    fileName: string;
+    previewUrl: string;
+    sizeBytes?: number;
+    sourceTool: string;
+  }) => void;
   private pendingSteer: string | null = null;
-  private requestStartedAt = Date.now();
-  private lastActivityAt = 0;
-  private lastContextUsedTokens = 0;
-  private lastCachedProvider: string | undefined;
-  private lastCachedModel: string | undefined;
 
   constructor(opts: {
     tabPool: TabPoolManager;
@@ -606,6 +855,10 @@ export class AiAgentLoop {
     threadQueue?: ThreadQueue;
     traces?: ModelTracesPort;
     tasks?: TaskPort;
+    taskJournal?: TaskJournalService;
+    sessionRag?: SessionRagStore;
+    learnedSkills?: LearnedSkillsService;
+    semanticRecipes?: SemanticRecipesStore;
     integrations?: McpIntegrationPort;
     keepOutStore?: KeepOutStore;
     database?: VizzardDatabasePort;
@@ -616,7 +869,24 @@ export class AiAgentLoop {
       query: string,
       sessionId: string,
       signal?: AbortSignal,
+      extra?: {
+        currentMessageId?: string;
+        recentHistory?: Array<{ role: string; text: string; at?: string }>;
+      },
     ) => Promise<MemoryBrief | null>;
+    getMemoryIndex?: () => string;
+    rememberOwnerMessage?: (
+      messageId: string,
+      messageText: string,
+      signal?: AbortSignal,
+    ) => Promise<unknown>;
+    onArtifactCreated?: (artifact: {
+      filePath: string;
+      fileName: string;
+      previewUrl: string;
+      sizeBytes?: number;
+      sourceTool: string;
+    }) => void;
   }) {
     this.tabPool = opts.tabPool;
     this.toolExecutor = opts.toolExecutor;
@@ -630,6 +900,9 @@ export class AiAgentLoop {
     this.integrations = opts.integrations;
     this.keepOutStore = opts.keepOutStore;
     this.recallMemory = opts.recallMemory;
+    this.getMemoryIndex = opts.getMemoryIndex;
+    this.rememberOwnerMessage = opts.rememberOwnerMessage;
+    this.onArtifactCreatedHook = opts.onArtifactCreated;
     this.longTaskCheckInMs =
       typeof opts.longTaskCheckInMs === "number" && opts.longTaskCheckInMs > 0
         ? opts.longTaskCheckInMs
@@ -644,6 +917,12 @@ export class AiAgentLoop {
             keepOutStore: opts.keepOutStore,
           })
         : undefined);
+    this.taskJournal =
+      opts.taskJournal ?? new TaskJournalService({ database: opts.database });
+    this.sessionRag =
+      opts.sessionRag ?? new SessionRagStore({ getSecrets: opts.getSecrets });
+    this.learnedSkills = opts.learnedSkills;
+    this.semanticRecipes = opts.semanticRecipes;
     this.collectLiveSecrets = opts.getSecrets;
     this.contextOutput = createContextOutput(
       join(baseDataDir, "outputs"),
@@ -670,8 +949,11 @@ export class AiAgentLoop {
       workflowScripts: this.workflowScripts,
       actionCache: this.actionCache,
       contextOutput: this.contextOutput,
+      taskJournal: this.taskJournal,
+      sessionRag: this.sessionRag,
       runSubagents: (req) => this.runDelegatedSubagents(req),
     });
+    this.hydrateSessionsFromDb(30);
   }
 
   getTasks(): TaskPort | undefined {
@@ -697,7 +979,7 @@ export class AiAgentLoop {
       { role: "user", text: ctx.prompt || ctx.task.doneWhen, timestamp: Date.now() },
     ];
     const progress = createToolProgress(5);
-    const taskLoadedGroups = new Set(this.loadedToolGroups);
+    const taskLoadedGroups = new Set(this.getSessionState(ctx.sessionId).loadedToolGroups);
     const taskCtxPrompt = await this.buildPromptContext(null, ctx.signal, ai, {
       prompt: ctx.prompt || ctx.task.doneWhen,
       step: 0,
@@ -804,7 +1086,29 @@ export class AiAgentLoop {
             };
           }
           batchOutcomes.push({ name: tc.name, ...(out.isError ? { error: out.output } : {}) });
-          return { id: tc.id, name: tc.name, output: out.output, isError: out.isError };
+          if (tc.name !== "load_tools") {
+            this.recordTurnStepEvent({
+              turnId: ctx.turnId,
+              sessionId: ctx.sessionId,
+              toolName: tc.name,
+              input: tc.input,
+              isError: out.isError,
+              outputSnippet: out.output,
+            });
+          }
+          const safeBgOut = redactSecretText(out.output, this.collectLiveSecrets?.() ?? []);
+          let finalBgOut = safeBgOut;
+          if (safeBgOut.length > 16_000) {
+            const ingested = this.sessionRag.ingest({
+              sessionId: ctx.sessionId,
+              source: tc.name,
+              text: safeBgOut,
+            });
+            finalBgOut =
+              `${untrustedBlock(tc.name, safeBgOut.slice(0, 2_000))}\n` +
+              `[Indexed in Session RAG as "${ingested.docId}" (${ingested.storedChunkCount}/${ingested.chunkCount} chunks). Call session_rag_search({ docId: "${ingested.docId}", query: "..." }) to fetch exact paragraphs.]`;
+          }
+          return { id: tc.id, name: tc.name, output: finalBgOut, isError: out.isError };
         }),
       );
       results.push(...calls);
@@ -825,8 +1129,16 @@ export class AiAgentLoop {
     return { result: `Reached max steps (${MAX_AGENT_STEPS}) for "${ctx.task.title}".` };
   }
 
-  preparePromptMemory(brief: MemoryBrief, mode: SentMemoryMode = "reuse") {
-    return prepareSentMemory(this.sessionId, brief, mode, this.sentMemory);
+  preparePromptMemory(
+    brief: MemoryBrief,
+    mode: SentMemoryMode = "reuse",
+    targetSessionId?: string,
+  ) {
+    return prepareSentMemory(targetSessionId || this.sessionId, brief, mode, this.sentMemory);
+  }
+
+  forgetSessionSentMemory(sessionId?: string): void {
+    forgetSentMemory(sessionId || this.sessionId, this.sentMemory);
   }
 
   getCheckpoints(): SessionCheckpointStore {
@@ -902,23 +1214,89 @@ export class AiAgentLoop {
     };
   }
 
-  private isActiveIncognito(): boolean {
+  private isActiveIncognito(targetSessionId?: string, targetTabId?: string | null): boolean {
+    const sid = targetSessionId || this.sessionId;
+    if (sid.startsWith("incognito:")) return true;
     try {
       const pool = this.tabPool as unknown as {
         getActiveWorkspace?: () => string;
         getTab?: (id: string) => { workspaceId?: string } | undefined;
       };
-      const ws = pool.getActiveWorkspace?.();
-      if (ws && isIncognitoWorkspace(ws)) return true;
-      const curTabId = this.getState().activeTabId;
-      if (curTabId) {
-        const tab = pool.getTab?.(curTabId);
-        if (tab?.workspaceId && isIncognitoWorkspace(tab.workspaceId)) return true;
+      if (targetTabId) {
+        const tab = pool.getTab?.(targetTabId);
+        if (tab?.workspaceId) return isIncognitoWorkspace(tab.workspaceId);
+      }
+      // Only consult the UI's currently focused workspace/tab for the foreground active session,
+      // never allowing a foreground tab switch to suppress a normal background chat's persistence.
+      if (!targetSessionId || targetSessionId === this.sessionId) {
+        const ws = pool.getActiveWorkspace?.();
+        if (ws && isIncognitoWorkspace(ws)) return true;
+        const curTabId = this.getState().activeTabId;
+        if (curTabId) {
+          const tab = pool.getTab?.(curTabId);
+          if (tab?.workspaceId && isIncognitoWorkspace(tab.workspaceId)) return true;
+        }
       }
     } catch {
       // Ignore inspection errors
     }
-    return this.sessionId.startsWith("incognito:");
+    return false;
+  }
+
+  private recordTurnStepEvent(opts: {
+    turnId?: string;
+    sessionId: string;
+    toolName: string;
+    input?: Record<string, unknown>;
+    isError?: boolean;
+    outputSnippet?: string;
+    site?: string;
+  }): void {
+    if (!opts.turnId || !this.database || this.database.isClosed() || this.isActiveIncognito(opts.sessionId)) {
+      return;
+    }
+    try {
+      const secrets = this.collectLiveSecrets?.() ?? [];
+      const argHints: string[] = [];
+      if (opts.input) {
+        for (const key of ["url", "query", "target", "name", "action", "selector", "text"]) {
+          const val = opts.input[key];
+          if (typeof val === "string" && val.trim()) {
+            const cleaned = key === "url" ? redactSensitiveUrlParams(val.trim()) : val.trim();
+            argHints.push(`${key}=${cleaned.slice(0, 64)}`);
+            if (argHints.length >= 2) break;
+          }
+        }
+      }
+      const rawSummary = `${opts.toolName}(${argHints.join(", ")}) -> ${opts.isError ? "error" : "ok"}`;
+      const summary = redactSecretText(rawSummary, secrets).slice(0, 240);
+      const detail = opts.outputSnippet
+        ? redactSecretText(opts.outputSnippet.replace(/\s+/g, " ").trim(), secrets).slice(0, 320)
+        : null;
+      let site = opts.site;
+      if (!site && typeof opts.input?.url === "string") {
+        try {
+          site = new URL(opts.input.url).hostname;
+        } catch {
+          site = undefined;
+        }
+      }
+      this.database.primary.run(
+        `INSERT INTO turn_events(id, turn_id, type, summary, session_id, detail, site, created_at)
+         SELECT ?, ?, 'step', ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM turns WHERE id = ?)`,
+        crypto.randomUUID(),
+        opts.turnId,
+        summary,
+        opts.sessionId,
+        detail,
+        site ?? null,
+        new Date().toISOString(),
+        opts.turnId,
+      );
+    } catch {
+      // Telemetry must never interrupt a live tool turn
+    }
   }
 
   private persistSqlMessage(entry: {
@@ -929,10 +1307,24 @@ export class AiAgentLoop {
     threadId?: string;
     source?: "user" | "chat" | "task";
     createdAt?: number;
+    presentation?: GenerativePresentation;
+    journalStep?: JournalStepView;
+    createdFiles?: ChatMessageView["createdFiles"];
+    modelUsed?: string;
   }): void {
-    if (!this.database || this.database.isClosed() || !entry.text || this.isActiveIncognito()) return;
+    const targetThreadId = entry.threadId || this.sessionId;
+    if (
+      !this.database ||
+      this.database.isClosed() ||
+      !entry.text ||
+      this.isActiveIncognito(targetThreadId) ||
+      this.deletionFence.isBlocked(targetThreadId)
+    ) {
+      return;
+    }
+    const releaseWrite = this.deletionFence.beginWrite(targetThreadId);
+    if (!releaseWrite) return;
     try {
-      const targetThreadId = entry.threadId || this.sessionId;
       const iso = new Date(entry.createdAt ?? Date.now()).toISOString();
       const turnSource = entry.source ?? (entry.role === "user" ? "user" : "chat");
       ensureSqliteThread(this.database, "owner-local", targetThreadId, iso);
@@ -948,14 +1340,27 @@ export class AiAgentLoop {
           iso,
         );
       }
+      const hasMeta = Boolean(
+        entry.presentation || entry.journalStep || entry.createdFiles?.length || entry.modelUsed,
+      );
+      const metaJson = hasMeta
+        ? JSON.stringify({
+            __vizzardMeta: 1,
+            ...(entry.presentation ? { presentation: entry.presentation } : {}),
+            ...(entry.journalStep ? { journalStep: entry.journalStep } : {}),
+            ...(entry.createdFiles?.length ? { createdFiles: entry.createdFiles } : {}),
+            ...(entry.modelUsed ? { modelUsed: entry.modelUsed } : {}),
+          })
+        : null;
       this.database.primary.run(
-        `INSERT OR IGNORE INTO messages(id, owner_id, role, text, thread_id, turn_id, created_at)
-         VALUES (?, 'owner-local', ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO messages(id, owner_id, role, text, thread_id, turn_id, presentation_json, created_at)
+         VALUES (?, 'owner-local', ?, ?, ?, ?, ?, ?)`,
         entry.id,
         entry.role,
         entry.text,
         targetThreadId,
         entry.turnId ?? null,
+        metaJson,
         iso,
       );
       if (entry.turnId && entry.role === "user" && turnSource === "user") {
@@ -972,11 +1377,19 @@ export class AiAgentLoop {
       }
     } catch {
       // Persistence failure must never interrupt a live conversation step
+    } finally {
+      releaseWrite();
     }
   }
 
-  private persistConversationCheckpoint(turns: TimestampedConversationTurn[]): void {
-    if (this.isActiveIncognito()) return;
+  private persistConversationCheckpoint(
+    turns: TimestampedConversationTurn[],
+    targetSessionId?: string,
+  ): void {
+    const ckptSessionId = targetSessionId || this.sessionId;
+    if (this.isActiveIncognito(ckptSessionId) || this.deletionFence.isBlocked(ckptSessionId)) return;
+    const releaseWrite = this.deletionFence.beginWrite(ckptSessionId);
+    if (!releaseWrite) return;
     try {
       const checkpointMsgs: CheckpointMessage[] = turns.flatMap((t, idx): CheckpointMessage[] => {
         if (t.role === "assistant") {
@@ -1024,15 +1437,59 @@ export class AiAgentLoop {
           },
         ];
       });
-      this.checkpoints.saveMessages(this.sessionId, checkpointMsgs);
+      this.checkpoints.saveMessages(ckptSessionId, checkpointMsgs);
     } catch {
       // Checkpoint write failure must never block live agent step
+    } finally {
+      releaseWrite();
     }
+  }
+
+  private schedulePostReplyRecallPrefetch(
+    sessionId: string,
+    messages: ChatMessageView[],
+  ): void {
+    if (
+      !this.recallMemory ||
+      this.isActiveIncognito(sessionId) ||
+      this.deletionFence.isBlocked(sessionId)
+    ) {
+      return;
+    }
+    const tail = messages
+      .filter((m) => (m.role === "user" || m.role === "assistant") && m.text.trim())
+      .slice(-6);
+    if (tail.length === 0) return;
+    const topicText = tail
+      .slice(-2)
+      .map((m) => m.text.slice(0, 600))
+      .join("\n");
+    const recentHistory = tail.map((m) => ({
+      role: m.role,
+      text: m.text.slice(0, 800),
+      ...(typeof m.timestamp === "number" ? { at: new Date(m.timestamp).toISOString() } : {}),
+    }));
+    const prefetchEpoch = this.recallPrefetch.getEpoch();
+    const prefetchCtrl = new AbortController();
+    const unregisterAbort = this.deletionFence.registerAbortController(sessionId, prefetchCtrl);
+    const timer = setTimeout(() => prefetchCtrl.abort(), 1_500);
+    void this.recallMemory(topicText, sessionId, prefetchCtrl.signal, { recentHistory })
+      .then((brief) => {
+        if (brief && !prefetchCtrl.signal.aborted && !this.deletionFence.isBlocked(sessionId)) {
+          this.recallPrefetch.set(sessionId, topicText, brief, prefetchEpoch);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(timer);
+        unregisterAbort();
+      });
   }
 
   private syncCurrentSessionSnapshot(statusOverride?: ChatLoopState["status"]): void {
     const now = Date.now();
     const existing = this.chatSessions.get(this.sessionId);
+    const activeRun = this.sessionRuns.get(this.sessionId);
     const firstUser = this.messages.find((m) => m.role === "user")?.text.trim();
     const derivedTitle =
       existing && existing.title !== "New Chat"
@@ -1040,6 +1497,7 @@ export class AiAgentLoop {
         : firstUser
           ? firstUser.replace(/\s+/g, " ").slice(0, 44) + (firstUser.length > 44 ? "..." : "")
           : "New Chat";
+    const resolvedStatus = statusOverride ?? activeRun?.status ?? this.status;
     this.chatSessions.set(this.sessionId, {
       id: this.sessionId,
       title: derivedTitle,
@@ -1048,8 +1506,31 @@ export class AiAgentLoop {
       messages: this.messages,
       ...(this.liveTabPreview ? { liveTabPreview: this.liveTabPreview } : {}),
       error: this.error,
-      status: statusOverride ?? this.status,
+      status: resolvedStatus,
     });
+    this.evictExcessSessions(50);
+  }
+
+  private setSessionRunStatus(
+    runSessionId: string,
+    nextStatus: ChatLoopState["status"],
+    nextError?: string,
+  ): void {
+    const run = this.sessionRuns.get(runSessionId);
+    if (run) {
+      run.status = nextStatus;
+      if (nextError !== undefined) run.error = nextError;
+    }
+    const snap = this.chatSessions.get(runSessionId);
+    if (snap) {
+      snap.status = nextStatus;
+      snap.updatedAt = Date.now();
+      if (nextError !== undefined) snap.error = nextError;
+    }
+    if (this.sessionId === runSessionId) {
+      this.status = nextStatus;
+      if (nextError !== undefined) this.error = nextError;
+    }
   }
 
   getState(): ChatLoopState {
@@ -1058,6 +1539,7 @@ export class AiAgentLoop {
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map((s) => {
         const lastMsg = s.messages[s.messages.length - 1];
+        const liveRun = this.sessionRuns.get(s.id);
         return {
           id: s.id,
           title: s.title,
@@ -1065,21 +1547,26 @@ export class AiAgentLoop {
           updatedAt: s.updatedAt,
           messageCount: s.messages.length,
           ...(lastMsg?.text ? { preview: lastMsg.text.slice(0, 80) } : {}),
-          status: s.id === this.sessionId ? this.status : s.status,
+          status: liveRun ? liveRun.status : s.id === this.sessionId ? this.status : s.status,
         };
       });
+    const curState = this.getSessionState(this.sessionId);
+    const activeRetrySec = curState.retryCountdownSec || this.retryCountdownSec;
+    const activeRetryTotal = curState.retryTotalSec || this.retryTotalSec;
+    const activeRetryReason = curState.retryReason || this.retryReason;
+    const activeContinuePrompt = curState.continuePrompt ?? this.continuePrompt;
     return {
       sessionId: this.sessionId,
       status: this.status,
       error: this.error,
-      ...(this.retryCountdownSec > 0 ? { retryCountdownSec: this.retryCountdownSec } : {}),
-      ...(this.retryCountdownSec > 0 && this.retryTotalSec > 0 ? { retryTotalSec: this.retryTotalSec } : {}),
-      ...(this.retryCountdownSec > 0 && this.retryReason ? { retryReason: this.retryReason } : {}),
+      ...(activeRetrySec > 0 ? { retryCountdownSec: activeRetrySec } : {}),
+      ...(activeRetrySec > 0 && activeRetryTotal > 0 ? { retryTotalSec: activeRetryTotal } : {}),
+      ...(activeRetrySec > 0 && activeRetryReason ? { retryReason: activeRetryReason } : {}),
       activeTabId: this.tabPool.getActiveTabId(),
       messages: this.messages,
       sessions,
       ...(this.liveTabPreview ? { liveTabPreview: this.liveTabPreview } : {}),
-      continuePrompt: this.continuePrompt,
+      continuePrompt: activeContinuePrompt,
       rateNotices: [],
     };
   }
@@ -1214,9 +1701,21 @@ export class AiAgentLoop {
       msg.tabPreview = nextEntry;
     }
 
-    if (screenshotDataUrl) {
+    if (screenshotDataUrl && (!msg || this.messages.includes(msg))) {
       this.liveTabPreview = nextEntry;
     }
+  }
+
+  setOnArtifactCreated(
+    cb?: (artifact: {
+      filePath: string;
+      fileName: string;
+      previewUrl: string;
+      sizeBytes?: number;
+      sourceTool: string;
+    }) => void,
+  ): void {
+    this.onArtifactCreatedHook = cb;
   }
 
   private recordCreatedFileFromToolOutput(
@@ -1267,6 +1766,17 @@ export class AiAgentLoop {
       if (idx >= 0) existing[idx] = item;
       else existing.push(item);
       msg.createdFiles = existing;
+      try {
+        this.onArtifactCreatedHook?.({
+          filePath: item.filePath,
+          fileName: item.fileName,
+          previewUrl: item.previewUrl,
+          sizeBytes: item.sizeBytes,
+          sourceTool: toolName,
+        });
+      } catch {
+        // Non-fatal artifact registry hook error
+      }
     } catch {
       // Ignore malformed JSON outputs from tool calls
     }
@@ -1321,38 +1831,40 @@ export class AiAgentLoop {
     if (!tab || tab.isInternalPage()) return;
     if (this.keepOutStore?.isBlocked(tab.currentUrl)) return;
     const shot = await tab.agentDOM.captureScreenshotWithHiddenFallback?.(signal).catch(() => null);
-    if (!shot?.base64 || signal?.aborted || this.sessionId !== expectedSessionId) return;
-    this.updateMessageTabPreviewState(msg, tab, {
-      screenshotBase64: shot.base64,
-      ...(statusText !== undefined ? { statusText } : {}),
-    });
+    if (!shot?.base64 || signal?.aborted) return;
+    if (this.sessionId === expectedSessionId) {
+      this.updateMessageTabPreviewState(msg, tab, {
+        screenshotBase64: shot.base64,
+        ...(statusText !== undefined ? { statusText } : {}),
+      });
+    } else if (msg) {
+      const snap = tab.getSnapshot();
+      msg.tabPreview = {
+        ...(msg.tabPreview ?? {}),
+        tabId: tab.id,
+        url: snap.url,
+        title: snap.title,
+        screenshotDataUrl: `data:image/jpeg;base64,${shot.base64}`,
+        ...(statusText !== undefined ? { statusText } : {}),
+        updatedAt: Date.now(),
+      };
+    }
     this.publish();
   }
 
   newChat(): ChatLoopState {
     const prevId = this.sessionId;
-    const prevEmpty = this.messages.length === 0;
-    this.stop();
+    const prevEmpty = this.messages.length === 0 && !this.sessionRuns.has(prevId);
     if (prevEmpty) {
       this.chatSessions.delete(prevId);
     } else {
-      this.syncCurrentSessionSnapshot("idle");
+      this.syncCurrentSessionSnapshot(this.sessionRuns.get(prevId)?.status ?? this.status);
     }
-    forgetSentMemory(prevId, this.sentMemory);
     this.sessionId = `chat-${crypto.randomUUID().slice(0, 8)}`;
     this.messages = [];
     this.liveTabPreview = undefined;
     this.error = undefined;
     this.status = "idle";
-    this.requestStartedAt = Date.now();
-    this.lastActivityAt = 0;
-    this.lastContextUsedTokens = 0;
-    this.lastCachedProvider = undefined;
-    this.lastCachedModel = undefined;
-    this.coordinatorGuard.markReplied();
-    this.loadedToolGroups.clear();
-    this.turnMcpSnapshotCache = null;
-    this.toolExecutor.clearCache();
     this.syncCurrentSessionSnapshot("idle");
     this.publish();
     return this.getState();
@@ -1366,50 +1878,52 @@ export class AiAgentLoop {
       return true;
     }
     const prevId = this.sessionId;
-    const prevEmpty = this.messages.length === 0;
-    this.stop();
+    const prevEmpty = this.messages.length === 0 && !this.sessionRuns.has(prevId);
     if (prevEmpty) {
       this.chatSessions.delete(prevId);
+      this.sessionStates.delete(prevId);
     } else {
-      this.syncCurrentSessionSnapshot("idle");
+      this.syncCurrentSessionSnapshot(this.sessionRuns.get(prevId)?.status ?? this.status);
     }
+    const targetRun = this.sessionRuns.get(target.id);
     this.sessionId = target.id;
     this.messages = target.messages;
     this.liveTabPreview = target.liveTabPreview;
-    this.error = target.error;
-    this.status = "idle";
-    this.requestStartedAt = Date.now();
-    this.lastActivityAt = 0;
-    this.lastContextUsedTokens = 0;
-    this.lastCachedProvider = undefined;
-    this.lastCachedModel = undefined;
-    this.coordinatorGuard.markReplied();
-    this.loadedToolGroups.clear();
-    this.turnMcpSnapshotCache = null;
-    this.toolExecutor.clearCache();
-    this.syncCurrentSessionSnapshot("idle");
+    this.error = targetRun?.error ?? target.error;
+    this.status = targetRun?.status ?? target.status ?? "idle";
+    this.syncCurrentSessionSnapshot(this.status);
     this.publish();
     return true;
   }
 
   deleteChat(sessionId: string): void {
-    disposePersistentCliSession(threadPromptCacheKey(sessionId));
-    this.chatSessions.delete(sessionId);
+    this.deletionFence.deleteSync(sessionId, () => {
+      this.stopSession(sessionId);
+      this.sessionRag.clearSession(sessionId);
+      this.recallPrefetch.invalidate(sessionId);
+      this.checkpoints.deleteThread(sessionId);
+      try {
+        this.database?.primary.run("DELETE FROM messages WHERE thread_id = ?", sessionId);
+        this.database?.primary.run("DELETE FROM threads WHERE id = ?", sessionId);
+      } catch {
+        // Non-fatal if DB schema uses external storage
+      }
+      forgetSentMemory(sessionId, this.sentMemory);
+      disposePersistentCliSession(threadPromptCacheKey(sessionId));
+      this.sessionStates.delete(sessionId);
+      this.chatSessions.delete(sessionId);
+    });
     if (this.sessionId === sessionId) {
       const remaining = [...this.chatSessions.values()].sort(
         (a, b) => b.updatedAt - a.updatedAt,
       );
       if (remaining[0]) {
+        const nextRun = this.sessionRuns.get(remaining[0].id);
         this.sessionId = remaining[0].id;
         this.messages = remaining[0].messages;
         this.liveTabPreview = remaining[0].liveTabPreview;
-        this.error = remaining[0].error;
-        this.status = "idle";
-        this.requestStartedAt = Date.now();
-        this.lastActivityAt = 0;
-        this.lastContextUsedTokens = 0;
-        this.lastCachedProvider = undefined;
-        this.lastCachedModel = undefined;
+        this.error = nextRun?.error ?? remaining[0].error;
+        this.status = nextRun?.status ?? remaining[0].status ?? "idle";
         this.publish();
         return;
       }
@@ -1421,72 +1935,106 @@ export class AiAgentLoop {
 
   clearSession(): void {
     const prevSessionId = this.sessionId;
-    this.stop({ skipQueueStop: true });
-    disposePersistentCliSession(threadPromptCacheKey(prevSessionId));
-    if (this.threadQueue) {
-      void this.threadQueue.clearChat("web", undefined, prevSessionId).catch(() => {});
-    }
-    forgetSentMemory(prevSessionId, this.sentMemory);
-    this.chatSessions.delete(prevSessionId);
+    this.deletionFence.deleteSync(prevSessionId, () => {
+      this.stopSession(prevSessionId, { skipQueueStop: true });
+      this.sessionRag.clearSession(prevSessionId);
+      this.recallPrefetch.invalidate(prevSessionId);
+      this.checkpoints.deleteThread(prevSessionId);
+      disposePersistentCliSession(threadPromptCacheKey(prevSessionId));
+      if (this.threadQueue) {
+        void this.threadQueue.clearChat("web", undefined, prevSessionId).catch(() => {});
+      }
+      forgetSentMemory(prevSessionId, this.sentMemory);
+      this.chatSessions.delete(prevSessionId);
+      this.sessionStates.delete(prevSessionId);
+    });
     this.sessionId = `chat-${crypto.randomUUID().slice(0, 8)}`;
     this.messages = [];
     this.liveTabPreview = undefined;
     this.error = undefined;
-    this.requestStartedAt = Date.now();
-    this.lastActivityAt = 0;
-    this.lastContextUsedTokens = 0;
-    this.lastCachedProvider = undefined;
-    this.lastCachedModel = undefined;
-    this.coordinatorGuard.markReplied();
-    this.loadedToolGroups.clear();
-    this.turnMcpSnapshotCache = null;
-    this.toolExecutor.clearCache();
+    if (this.sessionRuns.size === 0) {
+      this.toolExecutor.clearCache();
+    }
     this.publish();
   }
 
   steer(instruction: string): void {
     const clean = instruction.trim();
     if (!clean) return;
+    const activeRun = this.sessionRuns.get(this.sessionId);
+    if (activeRun) {
+      activeRun.pendingSteer = clean;
+    }
     this.pendingSteer = clean;
-    this.coordinatorGuard.incrementRevision();
+    this.getSessionState(this.sessionId).coordinatorGuard.incrementRevision();
     this.messages.push({
       id: crypto.randomUUID(),
       role: "user",
-      text: `[Steer] ${this.pendingSteer}`,
+      text: `[Steer] ${clean}`,
       timestamp: Date.now(),
     });
     this.publish();
   }
 
-  private clearLongTaskCheckIn(): void {
-    if (this.continueCheckInTimer) {
-      clearTimeout(this.continueCheckInTimer);
-      this.continueCheckInTimer = null;
+  private clearLongTaskCheckIn(targetSessionId?: string): void {
+    const sid = targetSessionId ?? this.sessionId;
+    const st = this.sessionStates.get(sid);
+    if (st) {
+      if (st.continueCheckInTimer) {
+        clearTimeout(st.continueCheckInTimer);
+        st.continueCheckInTimer = null;
+      }
+      st.continuePrompt = null;
+      st.continueWaiter = null;
+      st.onContinueResolvedHook = undefined;
     }
-    this.continuePrompt = null;
-    this.continueWaiter = null;
-    this.onContinueResolvedHook = undefined;
+    if (sid === this.sessionId) {
+      if (this.continueCheckInTimer) {
+        clearTimeout(this.continueCheckInTimer);
+        this.continueCheckInTimer = null;
+      }
+      this.continuePrompt = null;
+      this.continueWaiter = null;
+      this.onContinueResolvedHook = undefined;
+    }
   }
 
   resolveContinuePrompt(promptId: string, continueRunning: boolean): boolean {
-    if (!this.continuePrompt || this.continuePrompt.promptId !== promptId) {
-      return false;
+    let ownerSessionId: string | null = null;
+    for (const [sid, st] of this.sessionStates.entries()) {
+      if (st.continuePrompt?.promptId === promptId) {
+        ownerSessionId = sid;
+        break;
+      }
     }
-    const waiter = this.continueWaiter;
-    const onResolved = this.onContinueResolvedHook;
-    this.continuePrompt = null;
-    this.continueWaiter = null;
-    this.onContinueResolvedHook = undefined;
+    if (!ownerSessionId && this.continuePrompt?.promptId === promptId) {
+      ownerSessionId = this.sessionId;
+    }
+    if (!ownerSessionId) return false;
+
+    const st = this.getSessionState(ownerSessionId);
+    const waiter = st.continueWaiter ?? (ownerSessionId === this.sessionId ? this.continueWaiter : null);
+    const onResolved =
+      st.onContinueResolvedHook ?? (ownerSessionId === this.sessionId ? this.onContinueResolvedHook : undefined);
+    st.continuePrompt = null;
+    st.continueWaiter = null;
+    st.onContinueResolvedHook = undefined;
+    if (ownerSessionId === this.sessionId) {
+      this.continuePrompt = null;
+      this.continueWaiter = null;
+      this.onContinueResolvedHook = undefined;
+    }
     if (waiter) {
       if (continueRunning) {
-        this.status = "running";
+        this.setSessionRunStatus(ownerSessionId, "running");
       }
       waiter(continueRunning);
       this.publish();
       return true;
     }
     if (!continueRunning) {
-      this.stop();
+      this.stopSession(ownerSessionId);
+      this.publish();
     } else {
       onResolved?.(true);
       this.publish();
@@ -1494,45 +2042,113 @@ export class AiAgentLoop {
     return true;
   }
 
-  stop(opts: { skipQueueStop?: boolean } = {}): void {
-    if (this.activeTurnId) {
-      cancelTurnOperations([this.activeTurnId]);
+  private stopSession(
+    targetSessionId: string,
+    opts: { skipQueueStop?: boolean } = {},
+  ): void {
+    const run = this.sessionRuns.get(targetSessionId);
+    const st = this.sessionStates.get(targetSessionId);
+    if (run) {
+      cancelTurnOperations([run.turnId]);
+      run.abort.abort(new DOMException("Stopped by user", "AbortError"));
+      this.sessionRuns.delete(targetSessionId);
+      if (this.activeAbort === run.abort) this.activeAbort = null;
+      if (this.activeTurnId === run.turnId) this.activeTurnId = null;
+    } else if (targetSessionId === this.sessionId) {
+      if (this.activeTurnId) {
+        cancelTurnOperations([this.activeTurnId]);
+      }
+      if (this.activeAbort) {
+        this.activeAbort.abort(new DOMException("Stopped by user", "AbortError"));
+        this.activeAbort = null;
+      }
     }
-    if (this.continueCheckInTimer) {
-      clearTimeout(this.continueCheckInTimer);
-      this.continueCheckInTimer = null;
+    if (st) {
+      if (st.continueCheckInTimer) {
+        clearTimeout(st.continueCheckInTimer);
+        st.continueCheckInTimer = null;
+      }
+      const waiter = st.continueWaiter;
+      st.continuePrompt = null;
+      st.continueWaiter = null;
+      st.onContinueResolvedHook = undefined;
+      waiter?.(false);
+      for (const ac of st.subagentAborts.values()) {
+        ac.abort(new DOMException("Stopped by user", "AbortError"));
+      }
+      st.subagentAborts.clear();
+      st.retryCountdownSec = 0;
+      st.retryTotalSec = 0;
+      st.retryReason = undefined;
     }
-    const waiter = this.continueWaiter;
-    this.continuePrompt = null;
-    this.continueWaiter = null;
-    this.onContinueResolvedHook = undefined;
-    waiter?.(false);
-    for (const ac of this.subagentAborts.values()) {
-      ac.abort(new DOMException("Stopped by user", "AbortError"));
+    if (targetSessionId === this.sessionId) {
+      if (this.continueCheckInTimer) {
+        clearTimeout(this.continueCheckInTimer);
+        this.continueCheckInTimer = null;
+      }
+      const waiter = this.continueWaiter;
+      this.continuePrompt = null;
+      this.continueWaiter = null;
+      this.onContinueResolvedHook = undefined;
+      waiter?.(false);
+      for (const [subId, ac] of this.subagentAborts.entries()) {
+        if (!subId.includes("::") || subId.startsWith(`${targetSessionId}::`)) {
+          ac.abort(new DOMException("Stopped by user", "AbortError"));
+          this.subagentAborts.delete(subId);
+        }
+      }
+      this.status = "idle";
     }
-    this.subagentAborts.clear();
-    if (this.activeAbort) {
-      this.activeAbort.abort(new DOMException("Stopped by user", "AbortError"));
-      this.activeAbort = null;
+    // Transition any active running journal step to "unfinished" so UI stops pulsing immediately
+    const abortedStep = this.taskJournal.abortActiveStep(targetSessionId, "Stopped by user.");
+    const snap = this.chatSessions.get(targetSessionId);
+    if (snap) {
+      snap.status = "idle";
+      if (abortedStep) {
+        for (let i = 0; i < snap.messages.length; i += 1) {
+          if (snap.messages[i]?.journalStep?.stepId === abortedStep.stepId) {
+            snap.messages[i] = { ...snap.messages[i]!, journalStep: abortedStep };
+          }
+        }
+      }
     }
     if (this.threadQueue && !opts.skipQueueStop) {
-      void this.threadQueue.stopAll(this.sessionId, this.sessionId).catch(() => {});
+      void this.threadQueue.stopAll(targetSessionId, targetSessionId).catch(() => {});
     }
-    this.status = "idle";
     for (const tab of this.tabPool.listTabs()) {
-      if (tab.pageControl.kind === "agent" && tab.pageControl.agentId === this.sessionId) {
+      const agentId = tab.pageControl.kind === "agent" ? tab.pageControl.agentId : "";
+      if (
+        agentId &&
+        (agentId === targetSessionId || agentId.startsWith(`${targetSessionId}::subagent:`))
+      ) {
         tab.releaseAgentDrive();
       }
     }
+  }
+
+  stop(opts: { skipQueueStop?: boolean; all?: boolean } = {}): void {
+    if (opts.all) {
+      for (const sid of [...this.sessionRuns.keys()]) {
+        this.stopSession(sid, opts);
+      }
+    }
+    this.stopSession(this.sessionId, opts);
     this.publish();
   }
 
   stopSubagent(subagentId: string): boolean {
     const cleanId = String(subagentId ?? "").trim();
     if (!cleanId) return false;
-    const ac = this.subagentAborts.get(cleanId);
-    if (!ac) return false;
-    ac.abort(new DOMException("Subagent stopped by user", "AbortError"));
+    for (const st of this.sessionStates.values()) {
+      const ac = st.subagentAborts.get(cleanId);
+      if (ac) {
+        ac.abort(new DOMException("Subagent stopped by user", "AbortError"));
+        return true;
+      }
+    }
+    const legacy = this.subagentAborts.get(cleanId);
+    if (!legacy) return false;
+    legacy.abort(new DOMException("Subagent stopped by user", "AbortError"));
     return true;
   }
 
@@ -1592,13 +2208,29 @@ export class AiAgentLoop {
 
     if (slashCmd?.command === "skills") {
       const catalog = this.workflowScripts.listAllSkillsCatalog(activeTabUrl);
-      const formatted = catalog
-        .map((sk) => `/${sk.command} — ${sk.name}: ${sk.description}`)
-        .join("\n");
+      const lines = catalog.map((sk) => `/${sk.command} — ${sk.name}: ${sk.description}`);
+      if (!this.isActiveIncognito()) {
+        const seen = new Set(catalog.map((sk) => sk.command.toLowerCase()));
+        for (const learned of this.learnedSkills?.index() ?? []) {
+          if (seen.has(learned.name.toLowerCase())) continue;
+          seen.add(learned.name.toLowerCase());
+          lines.push(
+            `/${learned.name} — Learned procedure${learned.overlayFor ? ` (refines /${learned.overlayFor})` : ""}: ${learned.description}`,
+          );
+        }
+        for (const recipe of this.semanticRecipes?.listRecipes({
+          domain: activeTabUrl,
+          includeStale: false,
+        }) ?? []) {
+          lines.push(
+            `recipe:${recipe.slug} — Zero-token recipe (${recipe.domain}, ${recipe.steps.length} steps): ${recipe.description}`,
+          );
+        }
+      }
       this.messages.push({
         id: crypto.randomUUID(),
         role: "system",
-        text: `Available / commands & agent skills (${catalog.length}):\n${formatted}`,
+        text: `Available / commands & agent skills (${lines.length}):\n${lines.join("\n")}`,
         timestamp: Date.now(),
       });
       this.publish();
@@ -1606,13 +2238,20 @@ export class AiAgentLoop {
     }
 
     let modelPrompt = trimmed;
+    const activeLearnedSkillNames: string[] = [];
     if (slashCmd) {
       const customSkill = this.workflowScripts.getPromptSkill(slashCmd.command, activeTabUrl);
       const savedScript = customSkill
         ? undefined
         : this.workflowScripts.getScript(slashCmd.command, activeTabUrl);
+      const learnedProcedure =
+        customSkill || savedScript || this.isActiveIncognito()
+          ? undefined
+          : this.learnedSkills?.read(slashCmd.command);
+      const activeLearnedProcedure =
+        learnedProcedure && !learnedProcedure.stale ? learnedProcedure : undefined;
       const builtinSkill =
-        customSkill || savedScript
+        customSkill || savedScript || activeLearnedProcedure
           ? undefined
           : BUILTIN_AGENT_SKILLS.find((s) => s.command === slashCmd.command);
 
@@ -1638,12 +2277,77 @@ export class AiAgentLoop {
           },
           slashCmd.args,
         );
+      } else if (activeLearnedProcedure) {
+        activeLearnedSkillNames.push(activeLearnedProcedure.name);
+        modelPrompt =
+          `[Learned procedure /${activeLearnedProcedure.name} (v${activeLearnedProcedure.version})]\n` +
+          `${activeLearnedProcedure.body}` +
+          (slashCmd.args ? `\n\nUser request:\n${slashCmd.args}` : "");
+      } else if (slashCmd.command === "artifact") {
+        const savedArtifacts = this.getSettings().artifacts ?? [];
+        const matchedArtifact = findArtifactByQuery(savedArtifacts, slashCmd.args);
+        if (matchedArtifact) {
+          modelPrompt =
+            `[Workspace Artifact: ${matchedArtifact.title} (${matchedArtifact.fileName}, kind=${matchedArtifact.kind})]\n` +
+            `Local path: ${matchedArtifact.filePath}\n` +
+            `Preview URL: ${matchedArtifact.previewUrl}\n` +
+            `User request: ${slashCmd.args.trim()}\n\n` +
+            `Inspect or update this saved artifact cleanly (using documents tools if edits are requested so the Artifacts vault stays up to date).`;
+        } else if (savedArtifacts.length > 0 && !slashCmd.args.trim()) {
+          const listing = savedArtifacts
+            .slice(0, 20)
+            .map((a) => `- ${a.title} (${a.fileName} · ${a.kind})`)
+            .join("\n");
+          modelPrompt =
+            `The user invoked /artifact to inspect their workspace Artifacts vault. Here are their saved files, websites, and documents:\n${listing}\n\n` +
+            `Summarize these saved artifacts concisely, mention they can open them anytime in vizzard://artifacts, and ask if they would like to open, edit, or build a new website/file/document.`;
+        } else if (builtinSkill && builtinSkill.promptTemplate) {
+          modelPrompt = expandAgentSkillPrompt(builtinSkill, slashCmd.args);
+        }
+      } else if (slashCmd.command === "routine") {
+        const savedRoutines = this.getSettings().routines ?? [];
+        const matchedRoutine = findRoutineByQuery(savedRoutines, slashCmd.args);
+        if (matchedRoutine) {
+          modelPrompt =
+            `[Saved Workspace Routine: ${matchedRoutine.name} (/routine ${matchedRoutine.command})]\n` +
+            `${matchedRoutine.prompt}` +
+            (slashCmd.args &&
+            slashCmd.args.trim().toLowerCase() !== matchedRoutine.command.toLowerCase() &&
+            slashCmd.args.trim().toLowerCase() !== matchedRoutine.name.toLowerCase()
+              ? `\n\nAdditional user note:\n${slashCmd.args.trim()}`
+              : "");
+        } else if (savedRoutines.length > 0 && !slashCmd.args.trim()) {
+          const listing = savedRoutines
+            .map((r) => `- /routine ${r.command} (${r.name}): ${r.description || r.prompt.slice(0, 90)}`)
+            .join("\n");
+          modelPrompt =
+            `The user invoked /routine without specifying a routine name. Here are their saved routines in this workspace:\n${listing}\n\n` +
+            `Briefly list these routines and ask which one they would like to run, or offer to create a new routine.`;
+        } else if (builtinSkill && builtinSkill.promptTemplate) {
+          modelPrompt = expandAgentSkillPrompt(builtinSkill, slashCmd.args);
+        }
       } else if (builtinSkill && builtinSkill.promptTemplate) {
         modelPrompt = expandAgentSkillPrompt(builtinSkill, slashCmd.args);
+        if (!this.isActiveIncognito() && this.learnedSkills) {
+          const overlays = this.learnedSkills.overlayFor(builtinSkill.command);
+          if (overlays.length > 0) {
+            const overlayBlocks: string[] = [];
+            for (const ov of overlays) {
+              this.learnedSkills.read(ov.name);
+              activeLearnedSkillNames.push(ov.name);
+              overlayBlocks.push(
+                `[Learned refinement /${ov.name} (v${ov.version}) for /${builtinSkill.command}]:\n${ov.body}`,
+              );
+            }
+            modelPrompt = `${modelPrompt}\n\n${overlayBlocks.join("\n\n")}`;
+          }
+        }
       }
     }
 
-    if (this.activeAbort) {
+    const runSessionId = this.sessionId;
+    const runMessages = this.messages;
+    if (this.sessionRuns.has(runSessionId)) {
       this.steer(modelPrompt);
       return;
     }
@@ -1653,7 +2357,7 @@ export class AiAgentLoop {
     const userMsgId = crypto.randomUUID();
     const turnId = crypto.randomUUID();
     const userTimestamp = Date.now();
-    this.coordinatorGuard.incrementRevision([userMsgId]);
+    this.getSessionState(runSessionId).coordinatorGuard.incrementRevision([userMsgId]);
     const userMsg: ChatMessageView = {
       id: userMsgId,
       role: "user",
@@ -1661,21 +2365,32 @@ export class AiAgentLoop {
       ...(attachments ? { attachments } : {}),
       timestamp: userTimestamp,
     };
-    this.messages.push(userMsg);
+    runMessages.push(userMsg);
     this.persistSqlMessage({
       id: userMsgId,
       role: "user",
       text: trimmed,
       turnId,
+      threadId: runSessionId,
       createdAt: userTimestamp,
     });
-    this.publish();
 
-    const runSessionId = this.sessionId;
     const controller = new AbortController();
     let turnFailed = false;
+    const runCtx = {
+      sessionId: runSessionId,
+      turnId,
+      abort: controller,
+      messages: runMessages,
+      pendingSteer: null as string | null,
+      status: "running" as ChatLoopState["status"],
+      error: undefined as string | undefined,
+    };
+    this.sessionRuns.set(runSessionId, runCtx);
     this.activeAbort = controller;
     this.activeTurnId = turnId;
+    this.syncCurrentSessionSnapshot("running");
+    this.publish();
 
     try {
       const settings = this.getSettings();
@@ -1687,7 +2402,7 @@ export class AiAgentLoop {
         settings.ai.provider !== "compatible" &&
         !isCliAgentProvider(settings.ai.provider)
       ) {
-        this.messages.push({
+        runMessages.push({
           id: crypto.randomUUID(),
           role: "assistant",
           text:
@@ -1700,12 +2415,21 @@ export class AiAgentLoop {
 
       await withTurnCancellation(
         turnId,
-        (cancelSignal) => this.runToolLoop(settings.ai, targetTabId, cancelSignal, modelPrompt, runOpts),
+        (cancelSignal) =>
+          this.runToolLoop(
+            settings.ai,
+            targetTabId,
+            cancelSignal,
+            modelPrompt,
+            runOpts,
+            runCtx,
+            activeLearnedSkillNames,
+          ),
         controller.signal,
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        this.messages.push({
+        runMessages.push({
           id: crypto.randomUUID(),
           role: "system",
           text: "Agent turn stopped.",
@@ -1714,16 +2438,19 @@ export class AiAgentLoop {
       } else {
         turnFailed = true;
         const rawErr = err instanceof Error ? err.message : String(err);
-        this.error = formatUiSafeAiError(rawErr);
-        this.status = "error";
-        this.messages.push({
+        const uiErr = formatUiSafeAiError(rawErr);
+        this.setSessionRunStatus(runSessionId, "error", uiErr);
+        runMessages.push({
           id: crypto.randomUUID(),
           role: "system",
-          text: `AI error: ${this.error}`,
+          text: `AI error: ${uiErr}`,
           timestamp: Date.now(),
         });
       }
     } finally {
+      if (this.sessionRuns.get(runSessionId) === runCtx) {
+        this.sessionRuns.delete(runSessionId);
+      }
       if (this.activeAbort === controller) {
         this.activeAbort = null;
       }
@@ -1754,16 +2481,45 @@ export class AiAgentLoop {
           // Non-fatal turn status cleanup.
         }
       }
-      if (this.sessionId === runSessionId && (this.activeTurnId === null || this.activeTurnId === turnId)) {
-        if (this.status !== "error") {
-          this.status = "idle";
-        }
-        this.tabPool.setCompanionActivity?.("idle");
-        for (const tab of this.tabPool.listTabs()) {
-          if (tab.pageControl?.kind === "agent" && tab.pageControl.agentId === runSessionId) {
-            tab.releaseAgentDrive?.();
+      if (
+        activeLearnedSkillNames.length > 0 &&
+        !controller.signal.aborted &&
+        !this.isActiveIncognito() &&
+        this.learnedSkills
+      ) {
+        const uniqueSkillNames = [...new Set(activeLearnedSkillNames)];
+        for (const skillName of uniqueSkillNames) {
+          try {
+            this.learnedSkills.recordOutcome(skillName, !turnFailed);
+          } catch {
+            // Non-fatal outcome recording
           }
         }
+      }
+      const finalStatus: ChatLoopState["status"] =
+        runCtx.status === "error" ? "error" : "idle";
+      if (turnFailed || controller.signal.aborted) {
+        const abortedStep = this.taskJournal.abortActiveStep(
+          runSessionId,
+          controller.signal.aborted ? "Stopped by user." : runCtx.error || "Turn ended with error.",
+        );
+        if (abortedStep) {
+          for (let i = 0; i < runMessages.length; i += 1) {
+            if (runMessages[i]?.journalStep?.stepId === abortedStep.stepId) {
+              runMessages[i] = { ...runMessages[i]!, journalStep: abortedStep };
+            }
+          }
+        }
+      }
+      this.pruneStaleMessageScreenshots(runMessages, 2);
+      this.setSessionRunStatus(runSessionId, finalStatus);
+      for (const tab of this.tabPool.listTabs()) {
+        if (tab.pageControl?.kind === "agent" && tab.pageControl.agentId === runSessionId) {
+          tab.releaseAgentDrive?.();
+        }
+      }
+      if (this.sessionRuns.size === 0) {
+        this.tabPool.setCompanionActivity?.("idle");
       }
       this.publish();
     }
@@ -1775,26 +2531,42 @@ export class AiAgentLoop {
     signal: AbortSignal,
     userPromptText?: string,
     runOpts?: SendMessageRunOptions,
+    runCtx?: {
+      sessionId: string;
+      turnId: string;
+      messages: ChatMessageView[];
+      pendingSteer: string | null;
+      status: ChatLoopState["status"];
+    },
+    usedLearnedSkills?: string[],
   ): Promise<void> {
+    const runSessionId = runCtx?.sessionId ?? this.sessionId;
+    const runTurnId = runCtx?.turnId ?? this.activeTurnId ?? undefined;
+    const runMessages = runCtx?.messages ?? this.messages;
+    const sessionState = this.getSessionState(runSessionId);
+    const runIncognito = this.isActiveIncognito(runSessionId, focusTabId);
     const scratchConversation: TimestampedConversationTurn[] = [];
     const toolProgress = createToolProgress(5);
     let handedOffToTask = false;
     let deliveredFinalMessage = false;
     let hasCommittedSideEffect = false;
+    let stoppedAtCheckIn = false;
+    let completedNaturally = false;
     let readOnlyRetries = 0;
+    let contextTooLargeRetries = 0;
     const now = Date.now();
     const spec = resolveModelSpec(ai);
     const coldTurnBoundary =
-      now - this.lastActivityAt >= WARM_CACHE_MS ||
-      this.lastCachedProvider !== ai.provider ||
-      this.lastCachedModel !== spec.id;
+      now - sessionState.lastActivityAt >= WARM_CACHE_MS ||
+      sessionState.lastCachedProvider !== ai.provider ||
+      sessionState.lastCachedModel !== spec.id;
     if (coldTurnBoundary) {
-      this.requestStartedAt = now;
+      sessionState.requestStartedAt = now;
     }
-    this.lastCachedProvider = ai.provider;
-    this.lastCachedModel = spec.id;
+    sessionState.lastCachedProvider = ai.provider;
+    sessionState.lastCachedModel = spec.id;
 
-    for (const msg of this.messages) {
+    for (const msg of runMessages) {
       if (msg.role === "user" || msg.role === "assistant") {
         const attachmentXml =
           msg.role === "user" ? formatAttachmentsForModel(msg.attachments) : "";
@@ -1816,11 +2588,17 @@ export class AiAgentLoop {
       }
     }
 
+    // Keep rawOwnerTurnText strictly bound to actual owner-authored text (not expanded slash templates)
+    // and append live steer() messages so memory_save quote verification stays authentic and responsive.
+    const latestOwnerMessage = [...runMessages].reverse().find((m) => m.role === "user");
+    let rawOwnerTurnText = latestOwnerMessage?.text || userPromptText || "";
+    let calledMemoryWriteTool = false;
     const latestInstruction =
       userPromptText ??
       ([...scratchConversation].reverse().find((m) => m.role === "user")?.text || "");
 
     const repetitionCounts = new Map<string, number>();
+    const exactClickTargetCounts = new Map<string, number>();
     let pendingRepetitionHint: string | undefined;
     let lastStepRanTabTool = false;
     let workedOnTabInTurn = false;
@@ -1829,23 +2607,23 @@ export class AiAgentLoop {
     const turnStartedAt = Date.now();
     const turnTimeIso = `${new Date(turnStartedAt).toISOString().slice(0, 16)}:00Z`;
     const turnMcpCacheKey = `turn-${turnStartedAt}-${crypto.randomUUID().slice(0, 6)}`;
-    this.turnMcpSnapshotCache = null;
+    sessionState.turnMcpSnapshotCache = null;
     let previousStepRoutineOk = false;
     let previousStepHadError = false;
     let checkInElapsedSteps = 0;
     let nextCheckInAt = turnStartedAt + this.longTaskCheckInMs;
 
     const scheduleNextCheckInTimer = () => {
-      if (this.continueCheckInTimer) {
-        clearTimeout(this.continueCheckInTimer);
-        this.continueCheckInTimer = null;
+      if (sessionState.continueCheckInTimer) {
+        clearTimeout(sessionState.continueCheckInTimer);
+        sessionState.continueCheckInTimer = null;
       }
       if (signal.aborted) return;
       const delayMs = Math.max(50, nextCheckInAt - Date.now());
-      this.continueCheckInTimer = setTimeout(() => {
-        if (signal.aborted || this.continuePrompt) return;
+      sessionState.continueCheckInTimer = setTimeout(() => {
+        if (signal.aborted || sessionState.continuePrompt) return;
         const elapsedMs = Date.now() - turnStartedAt;
-        this.continuePrompt = {
+        sessionState.continuePrompt = {
           promptId: `cont-${crypto.randomUUID().slice(0, 8)}`,
           startedAt: turnStartedAt,
           elapsedMs,
@@ -1853,7 +2631,7 @@ export class AiAgentLoop {
           message:
             "This task has been running for over 5 minutes. Continue running it, or stop to prevent stale processes and extra token usage?",
         };
-        this.onContinueResolvedHook = (cont) => {
+        sessionState.onContinueResolvedHook = (cont) => {
           if (cont) {
             nextCheckInAt = Date.now() + this.longTaskCheckInMs;
             scheduleNextCheckInTimer();
@@ -1868,9 +2646,9 @@ export class AiAgentLoop {
     for (let step = 0; step < MAX_AGENT_STEPS; step++) {
       if (signal.aborted) break;
       checkInElapsedSteps = step + 1;
-      if (this.continuePrompt || Date.now() >= nextCheckInAt) {
+      if (sessionState.continuePrompt || Date.now() >= nextCheckInAt) {
         const promptObj =
-          this.continuePrompt ??
+          sessionState.continuePrompt ??
           ({
             promptId: `cont-${crypto.randomUUID().slice(0, 8)}`,
             startedAt: turnStartedAt,
@@ -1879,8 +2657,8 @@ export class AiAgentLoop {
             message:
               "This task has been running for over 5 minutes. Continue running it, or stop to prevent stale processes and extra token usage?",
           } satisfies LongTaskContinuePrompt);
-        this.continuePrompt = promptObj;
-        this.status = "waiting_user";
+        sessionState.continuePrompt = promptObj;
+        this.setSessionRunStatus(runSessionId, "waiting_user");
         this.publish();
         const shouldContinue = await new Promise<boolean>((resolve) => {
           if (signal.aborted) {
@@ -1889,19 +2667,20 @@ export class AiAgentLoop {
           }
           const onAbort = () => resolve(false);
           signal.addEventListener("abort", onAbort, { once: true });
-          this.continueWaiter = (val) => {
+          sessionState.continueWaiter = (val) => {
             signal.removeEventListener("abort", onAbort);
             resolve(val);
           };
         });
         if (!shouldContinue || signal.aborted) {
-          const activeMsg = [...this.messages]
+          stoppedAtCheckIn = true;
+          const activeMsg = [...runMessages]
             .reverse()
             .find((m) => m.role === "assistant" && m.streaming);
           if (activeMsg && !activeMsg.text.trim()) {
             activeMsg.text = "Paused and stopped after 5-minute check-in to save tokens.";
           } else if (!activeMsg) {
-            this.messages.push({
+            runMessages.push({
               id: crypto.randomUUID(),
               role: "assistant",
               text: "Paused and stopped after 5-minute check-in to save tokens.",
@@ -1923,6 +2702,9 @@ export class AiAgentLoop {
         previousStepHadError,
       });
       const ctx = await this.buildPromptContext(focusTabId, signal, activeAiForStep, {
+        sessionId: runSessionId,
+        threadId: runSessionId,
+        messages: runMessages,
         prompt: latestInstruction,
         step,
         turnTimeIso,
@@ -1946,29 +2728,67 @@ export class AiAgentLoop {
         this.publish();
       }
 
-      if (this.pendingSteer) {
+      const pendingSteerText = runCtx ? runCtx.pendingSteer : this.pendingSteer;
+      if (pendingSteerText) {
+        rawOwnerTurnText = rawOwnerTurnText
+          ? `${rawOwnerTurnText}\n${pendingSteerText}`
+          : pendingSteerText;
         scratchConversation.push({
           role: "user",
-          text: `Live steering instruction from user: ${this.pendingSteer}`,
+          text: `Live steering instruction from user: ${pendingSteerText}`,
           timestamp: Date.now(),
         });
-        this.pendingSteer = null;
+        if (runCtx) runCtx.pendingSteer = null;
+        if (this.sessionId === runSessionId) this.pendingSteer = null;
       }
 
       const closedTurns = closeInterruptedConversationTurns(scratchConversation);
+      // Use getLatestRunForFolding so completing the final journal step never un-folds prior steps before final synthesis
+      const activeJournalRunForFold = this.taskJournal.getLatestRunForFolding(runSessionId);
+      const foldedForTurn = activeJournalRunForFold
+        ? foldCompletedStepTurns(
+            closedTurns as Array<ConversationTurn & { journalStepId?: string }>,
+            this.taskJournal.getFoldedStepMap(activeJournalRunForFold),
+          ).turns
+        : closedTurns;
       const activeProvider = this.getSettings().ai.provider;
       const keepPersistentCliPrefix =
         isCliAgentProvider(activeProvider) &&
         Boolean(resolveCliPreset(activeProvider).supportsPersistentStreamJson);
+
+      // Proactive pre-send compaction when accumulated multi-turn history approaches context window
+      if (!keepPersistentCliPrefix && scratchConversation.length >= 2) {
+        const preBudget = modelContext(stepSpec);
+        const preThreshold = Math.max(
+          preBudget.margin,
+          preBudget.model.contextWindow - preBudget.compaction.reserveTokens,
+        );
+        const estBeforeSend = estimateConversationTokens(
+          [ctx.systemText, ctx.ownerContextText, ctx.dynamicSystemSuffix].filter(Boolean).join("\n"),
+          foldedForTurn,
+        );
+        if (estBeforeSend >= preThreshold) {
+          await this.compactScratchConversation(scratchConversation, signal, runSessionId);
+        }
+      }
+
+      const postCompactClosed = closeInterruptedConversationTurns(scratchConversation);
+      const postCompactFolded = activeJournalRunForFold
+        ? foldCompletedStepTurns(
+            postCompactClosed as Array<ConversationTurn & { journalStepId?: string }>,
+            this.taskJournal.getFoldedStepMap(activeJournalRunForFold),
+          ).turns
+        : postCompactClosed;
+
       // Persistent CLI sessions keep history natively in-memory; mutating earlier turns breaks prefixHashes and forces a cold respawn.
       const prunedTurns = keepPersistentCliPrefix
-        ? closedTurns
+        ? postCompactClosed
         : pruneRecentImages(
             collapseSupersededTabSnapshots(
-              pruneEarlierResults(closedTurns, this.requestStartedAt).turns,
+              pruneEarlierResults(postCompactFolded, sessionState.requestStartedAt).turns,
             ).turns,
           ).turns;
-      this.lastActivityAt = Date.now();
+      sessionState.lastActivityAt = Date.now();
 
       const prevTurnMsg = turnAssistantMsgs[turnAssistantMsgs.length - 1];
       const assistantMsg: ChatMessageView = {
@@ -1987,7 +2807,7 @@ export class AiAgentLoop {
         delete prevTurnMsg.createdFiles;
       }
       turnAssistantMsgs.push(assistantMsg);
-      this.messages.push(assistantMsg);
+      runMessages.push(assistantMsg);
       this.publish();
       this.tabPool.setCompanionActivity?.("thinking", focusTabId ?? undefined);
 
@@ -1998,7 +2818,7 @@ export class AiAgentLoop {
           lastStreamPush = Date.now();
           if (this.onStreamDelta) {
             this.onStreamDelta({
-              sessionId: this.sessionId,
+              sessionId: runSessionId,
               messageId: assistantMsg.id,
               text: assistantMsg.text,
               ...(assistantMsg.thinkingText ? { thinkingText: assistantMsg.thinkingText } : {}),
@@ -2022,6 +2842,17 @@ export class AiAgentLoop {
         }
       };
 
+      const llmStepStartAt = Date.now();
+      recordLiveTraceEvent({
+        type: "llm_turn",
+        ts: new Date().toISOString(),
+        sessionId: runSessionId,
+        step,
+        durationMs: 0,
+        toolCallCount: -1,
+        tools: [],
+        replyPreview: `[calling ${activeAiForStep.provider}/${activeAiForStep.model}]`,
+      });
       let modelReply: ModelTurnResponse;
       try {
         modelReply = await this.callProvider(
@@ -2032,6 +2863,8 @@ export class AiAgentLoop {
           prunedTurns,
           signal,
           {
+            sessionId: runSessionId,
+            turnId: runTurnId,
             tools: ctx.turnTools,
             stableCache: ctx.stableCache,
             moveOwnerFirst: ctx.moveOwnerFirst,
@@ -2039,8 +2872,12 @@ export class AiAgentLoop {
               if (step === 0) {
                 const parsed = parseAgentReactionPrefix(accumulated);
                 if (parsed.reaction) {
-                  const latestUser = [...this.messages].reverse().find((m) => m.role === "user");
-                  if (latestUser && !latestUser.reaction) {
+                  const latestUser = [...runMessages].reverse().find((m) => m.role === "user");
+                  if (
+                    latestUser &&
+                    !latestUser.reaction &&
+                    shouldAllowReactionForMessage(latestUser.text)
+                  ) {
                     latestUser.reaction = parsed.reaction;
                     this.publish();
                   }
@@ -2059,11 +2896,21 @@ export class AiAgentLoop {
           },
         );
       } catch (err) {
+        recordLiveTraceEvent({
+          type: "llm_turn",
+          ts: new Date().toISOString(),
+          sessionId: runSessionId,
+          step,
+          durationMs: Date.now() - llmStepStartAt,
+          toolCallCount: 0,
+          tools: [],
+          error: err instanceof Error ? err.message : String(err),
+        });
         if (trailingStreamTimer) {
           clearTimeout(trailingStreamTimer);
           trailingStreamTimer = null;
         }
-        const idx = this.messages.indexOf(assistantMsg);
+        const idx = runMessages.indexOf(assistantMsg);
         const rawErrMsg = err instanceof Error ? err.message : String(err);
         const failure = modelFailure(rawErrMsg);
         const isRateOrQuota429 =
@@ -2095,8 +2942,27 @@ export class AiAgentLoop {
             failure.kind === "unknown" ||
             isSuddenDrop);
 
+        if (
+          !signal.aborted &&
+          failure.kind === "context_too_large" &&
+          contextTooLargeRetries < 1 &&
+          scratchConversation.length >= 2
+        ) {
+          contextTooLargeRetries += 1;
+          if (idx !== -1 && !assistantMsg.toolCalls?.length) {
+            runMessages.splice(idx, 1);
+          } else {
+            assistantMsg.streaming = false;
+          }
+          const compacted = await this.compactScratchConversation(scratchConversation, signal);
+          if (compacted && !signal.aborted) {
+            step -= 1;
+            continue;
+          }
+        }
+
         if (shouldRetryCall) {
-          const activeTurnId = this.activeTurnId;
+          const activeTurnId = runTurnId ?? null;
           const activeLease = activeTurnId ? this.threadQueue?.getActiveLease(activeTurnId) : undefined;
           const reasonLabel =
             failure.kind === "rate_limited" ||
@@ -2112,33 +2978,38 @@ export class AiAgentLoop {
           if (readOnlyRetries < 5) {
             // Drop the incomplete assistant bubble from this failed provider call (zero tool calls ran for it).
             if (idx !== -1 && !assistantMsg.toolCalls?.length) {
-              this.messages.splice(idx, 1);
+              runMessages.splice(idx, 1);
             } else {
               assistantMsg.streaming = false;
             }
             readOnlyRetries += 1;
-            // Progressive linear backoff: 5s, 10s, 15s, 20s, 25s across up to 5 retries
+            // Progressive linear backoff (5s, 10s, 15s, 20s, 25s), respecting server-provided
+            // "retry in Xs" hints on 429 rate-limit responses so we wait once instead of burning retries.
+            const serverRetryMatch = /retry\s+in\s+(\d+(?:\.\d+)?)\s*s/i.exec(rawErrMsg);
+            const serverRetryMs = serverRetryMatch
+              ? Math.min(62_000, Math.ceil(Number(serverRetryMatch[1]) * 1000) + 1_000)
+              : 0;
             const waitMs =
               runOpts?.retryDelayMs !== undefined
                 ? runOpts.retryDelayMs
-                : readOnlyRetries * 5_000;
+                : Math.max(readOnlyRetries * 5_000, serverRetryMs);
             if (waitMs > 0) {
               if (waitMs >= 1000) {
                 const totalSec = Math.ceil(waitMs / 1000);
-                this.retryTotalSec = totalSec;
-                this.retryReason = reasonLabel;
+                sessionState.retryTotalSec = totalSec;
+                sessionState.retryReason = reasonLabel;
                 try {
                   for (let rem = totalSec; rem >= 1; rem -= 1) {
                     if (signal.aborted) break;
-                    this.retryCountdownSec = rem;
+                    sessionState.retryCountdownSec = rem;
                     this.publish();
                     const stepMs = rem === 1 ? waitMs - (totalSec - 1) * 1000 : 1000;
                     await delayAbortable(Math.max(1, stepMs), signal);
                   }
                 } finally {
-                  this.retryCountdownSec = 0;
-                  this.retryTotalSec = 0;
-                  this.retryReason = undefined;
+                  sessionState.retryCountdownSec = 0;
+                  sessionState.retryTotalSec = 0;
+                  sessionState.retryReason = undefined;
                   this.publish();
                 }
               } else {
@@ -2152,13 +3023,13 @@ export class AiAgentLoop {
 
           if (!hasCommittedSideEffect && this.database && !this.database.isClosed() && activeTurnId && activeLease) {
             if (idx !== -1 && !assistantMsg.text && !assistantMsg.toolCalls?.length) {
-              this.messages.splice(idx, 1);
+              runMessages.splice(idx, 1);
               this.publish();
             }
             const requeued = this.database.transactionSync((tx) =>
               requeueReadOnlyTurnFenced(tx, {
                 turnId: activeTurnId,
-                threadId: this.sessionId,
+                threadId: runSessionId,
                 fenceToken: activeLease.fenceToken,
               }),
             );
@@ -2170,7 +3041,7 @@ export class AiAgentLoop {
         }
 
         if (idx !== -1 && !assistantMsg.text && !assistantMsg.toolCalls?.length) {
-          this.messages.splice(idx, 1);
+          runMessages.splice(idx, 1);
           this.publish();
         } else {
           assistantMsg.streaming = false;
@@ -2180,6 +3051,19 @@ export class AiAgentLoop {
 
       // Reset per-step transient retry budget after a successful provider response
       readOnlyRetries = 0;
+      recordLiveTraceEvent({
+        type: "llm_turn",
+        ts: new Date().toISOString(),
+        sessionId: runSessionId,
+        step,
+        durationMs: Date.now() - llmStepStartAt,
+        toolCallCount: modelReply.toolCalls.length,
+        tools: modelReply.toolCalls.map((tc) => tc.name),
+        inputTokens: modelReply.usage?.inputTokens,
+        outputTokens: modelReply.usage?.outputTokens,
+        cachedTokens: modelReply.usage?.cacheReadTokens,
+        replyPreview: modelReply.text?.slice(0, 200),
+      });
 
       if (trailingStreamTimer) {
         clearTimeout(trailingStreamTimer);
@@ -2194,34 +3078,87 @@ export class AiAgentLoop {
       if (step === 0 && modelReply.text) {
         const parsedReply = parseAgentReactionPrefix(modelReply.text);
         if (parsedReply.reaction) {
-          stepReaction = parsedReply.reaction;
-          const latestUser = [...this.messages].reverse().find((m) => m.role === "user");
-          if (latestUser) {
+          const latestUser = [...runMessages].reverse().find((m) => m.role === "user");
+          const allowReaction = Boolean(
+            latestUser &&
+              shouldAllowReactionForMessage(latestUser.text) &&
+              (modelReply.toolCalls.length > 0 || latestUser.text.trim().length >= 12),
+          );
+          if (latestUser && allowReaction) {
+            stepReaction = parsedReply.reaction;
             latestUser.reaction = parsedReply.reaction;
+          } else if (latestUser && !allowReaction) {
+            delete latestUser.reaction;
           }
           modelReply = { ...modelReply, text: parsedReply.text };
         }
       }
 
       if (modelReply.text.trim().length > 0) {
-        this.coordinatorGuard.markReplied();
+        sessionState.coordinatorGuard.markReplied();
       }
 
       if (modelReply.toolCalls.length === 0) {
+        // Cold-start continuation guard: if Step 0 emitted ONLY a short promise/acknowledgement
+        // (e.g. "[react:salute] I am starting the quiz...") without any tool calls yet,
+        // keep that acknowledgement visible and nudge the model once to execute the first tool call.
+        const ackText = (modelReply.text || "").trim();
+        const isColdStartAckOnly =
+          step === 0 &&
+          !handedOffToTask &&
+          ackText.length > 0 &&
+          ackText.length <= 220 &&
+          (Boolean(stepReaction) ||
+            /\b(?:i(?:'ll| will|'m| am)|on it|got it|let me|starting|opening|checking|working on|answering|navigating|reading)\b/i.test(
+              ackText,
+            ));
+        if (isColdStartAckOnly) {
+          assistantMsg.text = ackText;
+          this.publish();
+          scratchConversation.push(
+            {
+              role: "assistant",
+              text: ackText,
+              ...(modelReply.rawGeminiParts?.length ? { rawGeminiParts: modelReply.rawGeminiParts } : {}),
+              timestamp: Date.now(),
+            },
+            {
+              role: "user",
+              text: "Proceed now and execute the first required tool call immediately without repeating your acknowledgement.",
+              timestamp: Date.now(),
+            },
+          );
+          continue;
+        }
         this.tabPool.setCompanionActivity?.("idle", focusTabId ?? undefined);
         const suppressDuplicateHandoff =
           handedOffToTask &&
           !deliveredFinalMessage &&
-          this.coordinatorGuard.shouldSuppressOutput();
+          sessionState.coordinatorGuard.shouldSuppressOutput();
         if (suppressDuplicateHandoff) {
-          const idx = this.messages.indexOf(assistantMsg);
+          completedNaturally = true;
+          const idx = runMessages.indexOf(assistantMsg);
           if (idx !== -1) {
-            this.messages.splice(idx, 1);
+            runMessages.splice(idx, 1);
           }
           this.publish();
           return;
         }
+        completedNaturally = true;
         assistantMsg.text = modelReply.text || "(Done)";
+        recordLiveTraceEvent({
+          type: "run_end",
+          ts: new Date().toISOString(),
+          sessionId: runSessionId,
+          totalMs: Date.now() - sessionState.requestStartedAt,
+          steps: step + 1,
+          toolCalls: turnAssistantMsgs.reduce((s, m) => s + (m.toolCalls?.length ?? 0), 0),
+          failedTools: turnAssistantMsgs.reduce(
+            (s, m) => s + (m.toolCalls?.filter((t) => t.status === "error").length ?? 0),
+            0,
+          ),
+          finalPreview: assistantMsg.text.slice(0, 200),
+        });
         if (workedOnTabInTurn || assistantMsg.tabPreview || (assistantMsg.tabPreviews?.length ?? 0) > 0) {
           if (focusTabId) turnTabIds.add(focusTabId);
           if (assistantMsg.tabPreview?.tabId) turnTabIds.add(assistantMsg.tabPreview.tabId);
@@ -2237,7 +3174,7 @@ export class AiAgentLoop {
                 }
                 await Promise.allSettled(
                   refreshTargets.map((tid) =>
-                    this.refreshLiveTabPreviewAsync(tid, this.sessionId, signal, assistantMsg, undefined),
+                    this.refreshLiveTabPreviewAsync(tid, runSessionId, signal, assistantMsg, undefined),
                   ),
                 );
               })(),
@@ -2257,17 +3194,37 @@ export class AiAgentLoop {
             }));
           }
         }
-        this.coordinatorGuard.markReplied();
-        if (this.activeTurnId && this.tasks instanceof TaskCoordinator) {
-          this.tasks.settleTurn(this.activeTurnId, assistantMsg.text, assistantMsg.id);
+        sessionState.coordinatorGuard.markReplied();
+        if (runTurnId && this.tasks instanceof TaskCoordinator) {
+          this.tasks.settleTurn(runTurnId, assistantMsg.text, assistantMsg.id);
         }
         this.persistSqlMessage({
           id: assistantMsg.id,
           role: "assistant",
           text: assistantMsg.text,
-          turnId: this.activeTurnId ?? undefined,
+          turnId: runTurnId,
+          threadId: runSessionId,
           createdAt: assistantMsg.timestamp,
+          presentation: assistantMsg.presentation,
+          journalStep: assistantMsg.journalStep,
+          createdFiles: assistantMsg.createdFiles,
+          modelUsed: assistantMsg.modelUsed,
         });
+        if (
+          !calledMemoryWriteTool &&
+          !runIncognito &&
+          this.rememberOwnerMessage &&
+          rawOwnerTurnText.trim() &&
+          /\b(?:remember\s+(?:that|this|my)|please\s+remember|don't\s+forget|save\s+(?:this|my)\s+preference)\b|(?:याद\s+रख)/iu.test(
+            rawOwnerTurnText,
+          )
+        ) {
+          const msgId = latestOwnerMessage?.id || runTurnId || `owner-${Date.now()}`;
+          void this.rememberOwnerMessage(msgId, rawOwnerTurnText).catch(() => {});
+        }
+        if (!runIncognito) {
+          this.schedulePostReplyRecallPrefetch(runSessionId, runMessages);
+        }
         this.publish();
         return;
       }
@@ -2281,8 +3238,46 @@ export class AiAgentLoop {
       }));
 
       const trimmedStepText = modelReply.text.trim();
-      if (step === 0 && (stepReaction || trimmedStepText.length > 0) && trimmedStepText.length > 0 && trimmedStepText.length <= 180) {
-        const msgIdx = this.messages.indexOf(assistantMsg);
+      const latestUserForAck = [...runMessages].reverse().find((m) => m.role === "user");
+      const canAutoAckAssignedWork = Boolean(
+        step === 0 &&
+          !trimmedStepText &&
+          !stepReaction &&
+          latestUserForAck &&
+          shouldAllowReactionForMessage(latestUserForAck.text) &&
+          modelReply.toolCalls.length > 0 &&
+          modelReply.toolCalls.some((tc) => tc.name !== "task_journal" && tc.name !== "load_tools"),
+      );
+      if (canAutoAckAssignedWork && latestUserForAck) {
+        // Providers like Gemini API often return tool calls on Step 0 with empty text;
+        // provide a clean reaction + natural brief ack so UX stays consistent across all providers.
+        stepReaction = "salute";
+        latestUserForAck.reaction = "salute";
+        const firstTool = modelReply.toolCalls[0]?.name ?? "";
+        const autoAckText =
+          firstTool === "tab_open" || firstTool === "tab_navigate"
+            ? "On it — opening that up now."
+            : firstTool === "tab_read" || firstTool === "tab_screenshot"
+              ? "On it — inspecting the page now."
+              : firstTool === "web_search"
+                ? "On it — searching for that now."
+                : "On it — working on that right now.";
+        const msgIdx = runMessages.indexOf(assistantMsg);
+        const ackMsg: ChatMessageView = {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          text: autoAckText,
+          isAck: true,
+          timestamp: Date.now(),
+        };
+        if (msgIdx !== -1) {
+          runMessages.splice(msgIdx, 0, ackMsg);
+        } else {
+          runMessages.push(ackMsg);
+        }
+        assistantMsg.text = "";
+      } else if (step === 0 && (stepReaction || trimmedStepText.length > 0) && trimmedStepText.length > 0 && trimmedStepText.length <= 180) {
+        const msgIdx = runMessages.indexOf(assistantMsg);
         const ackMsg: ChatMessageView = {
           id: crypto.randomUUID(),
           role: "assistant",
@@ -2291,25 +3286,41 @@ export class AiAgentLoop {
           timestamp: Date.now(),
         };
         if (msgIdx !== -1) {
-          this.messages.splice(msgIdx, 0, ackMsg);
+          runMessages.splice(msgIdx, 0, ackMsg);
         } else {
-          this.messages.push(ackMsg);
+          runMessages.push(ackMsg);
         }
         assistantMsg.text = "";
       } else {
         assistantMsg.text = modelReply.text;
       }
+      const activeRunBeforeStep = this.taskJournal.getActiveRun(runSessionId);
+      const activeJournalStepObj = activeRunBeforeStep?.activeStepId
+        ? activeRunBeforeStep.steps.find((s) => s.id === activeRunBeforeStep.activeStepId)
+        : undefined;
+      const activeJournalStepView: JournalStepView | undefined =
+        activeRunBeforeStep && activeJournalStepObj
+          ? toJournalStepView(activeJournalStepObj, activeRunBeforeStep.steps.length)
+          : undefined;
+      if (activeJournalStepView && !assistantMsg.journalStep) {
+        assistantMsg.journalStep = activeJournalStepView;
+      }
+
       assistantMsg.toolCalls = toolLogs;
       this.publish();
 
-      scratchConversation.push({
+      const assistantConvTurn: TimestampedConversationTurn & { journalStepId?: string } = {
         role: "assistant",
         text: modelReply.text,
         provider: modelReply.provider,
         model: modelReply.model,
         toolCalls: modelReply.toolCalls,
         rawGeminiParts: modelReply.rawGeminiParts,
-      });
+        ...(activeJournalStepView ? { journalStepId: activeJournalStepView.stepId } : {}),
+      };
+      (scratchConversation as Array<TimestampedConversationTurn & { journalStepId?: string }>).push(
+        assistantConvTurn,
+      );
 
       const resultsForModel: Array<{
         id: string;
@@ -2322,10 +3333,12 @@ export class AiAgentLoop {
       const primarySpec = resolveModelSpec(ai);
       const baseBudget = modelContext(primarySpec);
       const remainingRoom =
-        this.lastContextUsedTokens > 0
+        sessionState.lastContextUsedTokens > 0
           ? Math.max(
               0,
-              baseBudget.model.contextWindow - baseBudget.margin - this.lastContextUsedTokens,
+              baseBudget.model.contextWindow -
+                baseBudget.margin -
+                sessionState.lastContextUsedTokens,
             )
           : undefined;
       const parallelCalls = Math.max(1, modelReply.toolCalls.length);
@@ -2348,7 +3361,7 @@ export class AiAgentLoop {
 
       const stepAdmissions = new StepAdmissions(signal);
       const batchOutcomes: ToolBatchOutcome[] = [];
-      const activeTurnId = this.activeTurnId ?? undefined;
+      const activeTurnId = runTurnId;
 
       const executeSingleCall = async (i: number) => {
         if (signal.aborted) {
@@ -2421,36 +3434,41 @@ export class AiAgentLoop {
           tc.name === "tab_request_payment" ||
           tc.name === "ask_user";
         if (isTakeoverTool) {
-          this.status = "waiting_user";
+          this.setSessionRunStatus(runSessionId, "waiting_user");
           toolLogs[i].status = "waiting_feedback";
           this.publish();
         }
 
+        if (tc.name === "memory_save" || tc.name === "memory_forget") {
+          calledMemoryWriteTool = true;
+          this.recallPrefetch.bumpEpoch();
+        }
         let out: { output: string; isError?: boolean; screenshotBase64?: string };
         if (!READ_ONLY_TURN_TOOLS.has(tc.name)) {
           hasCommittedSideEffect = true;
         }
         try {
-          this.coordinatorGuard.assertToolAllowed(tc.name);
+          sessionState.coordinatorGuard.assertToolAllowed(tc.name);
           if (tc.name === "load_tools") {
             const requested = parseRequestedToolGroups(tc.input);
             const loadedRes = formatLoadedToolResult(requested, {
               allTools: [...AGENT_TOOL_DEFINITIONS, ...EXTERNAL_MCP_TOOL_DEFINITIONS],
               hasExternalMcp: ctx.hasExternalMcp,
             });
-            for (const g of loadedRes.loaded) this.loadedToolGroups.add(g);
+            for (const g of loadedRes.loaded) sessionState.loadedToolGroups.add(g);
             out = { output: loadedRes.output };
           } else {
             const lazyGroup = getToolGroupForName(tc.name);
-            if (lazyGroup) this.loadedToolGroups.add(lazyGroup);
+            if (lazyGroup) sessionState.loadedToolGroups.add(lazyGroup);
             out = await stepAdmissions.run(async (admittedSignal) => {
               const res = await this.toolExecutor.execute({
               toolCallId: tc.id,
-              sessionId: this.sessionId,
+              sessionId: runSessionId,
               name: tc.name,
               input: tc.input,
               turnId: activeTurnId,
-              threadId: this.sessionId,
+              threadId: runSessionId,
+              ownerPromptText: rawOwnerTurnText,
               priorText: modelReply.text,
               priorHandoff: handedOffToTask,
               flattenPresentationOnRetry: toolProgress.rejected(tc.name),
@@ -2508,6 +3526,11 @@ export class AiAgentLoop {
                     role: "assistant",
                     text: delivery.text,
                     turnId: activeTurnId,
+                    threadId: runSessionId,
+                    presentation:
+                      delivery.presentation && typeof delivery.presentation === "object"
+                        ? (delivery.presentation as GenerativePresentation)
+                        : undefined,
                     createdAt: Date.now(),
                   });
                 }
@@ -2517,9 +3540,9 @@ export class AiAgentLoop {
                 this.publish();
                 if (delivery.intent === "final") {
                   deliveredFinalMessage = true;
-                  this.coordinatorGuard.markReplied();
+                  sessionState.coordinatorGuard.markReplied();
                 } else if (delivery.intent === "update") {
-                  this.coordinatorGuard.markReplied();
+                  sessionState.coordinatorGuard.markReplied();
                 }
               },
               signal: admittedSignal,
@@ -2527,14 +3550,17 @@ export class AiAgentLoop {
             return res;
           });
           }
+          if (tc.name === "read_learned_skill" && !out.isError && typeof tc.input?.name === "string") {
+            usedLearnedSkills?.push(tc.input.name.trim());
+          }
           if (
             tc.name === "task" &&
             !out.isError &&
             (tc.input?.action === "start" || tc.input?.action === "reply")
           ) {
             handedOffToTask = true;
-            this.coordinatorGuard.markTaskStarted();
-            this.coordinatorGuard.markReplied();
+            sessionState.coordinatorGuard.markTaskStarted();
+            sessionState.coordinatorGuard.markReplied();
           }
         } catch (err) {
           if (err instanceof CoordinatorHandoffLockedError || err instanceof AdmissionPausedError) {
@@ -2548,34 +3574,106 @@ export class AiAgentLoop {
           name: tc.name,
           ...(out.isError ? { error: out.output } : {}),
         });
+        if (tc.name !== "load_tools") {
+          const stepTab = this.resolveTabSafely(
+            typeof tc.input?.tabId === "string" && tc.input.tabId.trim()
+              ? tc.input.tabId.trim()
+              : focusTabId ?? undefined,
+          );
+          let stepSite: string | undefined;
+          if (stepTab?.currentUrl) {
+            try {
+              stepSite = new URL(stepTab.currentUrl).hostname;
+            } catch {
+              stepSite = undefined;
+            }
+          }
+          this.recordTurnStepEvent({
+            turnId: activeTurnId,
+            sessionId: runSessionId,
+            toolName: tc.name,
+            input: tc.input,
+            isError: out.isError,
+            outputSnippet: out.output,
+            site: stepSite,
+          });
+        }
 
         const safeToolOut = redactSecretText(out.output, this.collectLiveSecrets?.() ?? []);
-        const spilled = this.isActiveIncognito()
+        const SESSION_RAG_SPILL_CHARS = 45_000;
+        const effectiveMaxBytes = Math.min(parallelBudget.toolOutput.maxBytes, SESSION_RAG_SPILL_CHARS);
+        const spilled = runIncognito
           ? (() => {
               const limitChars = Math.min(parallelBudget.toolOutput.maxBytes, 16_000);
-              return safeToolOut.length > limitChars
-                ? {
-                    text: `${safeToolOut.slice(0, limitChars)}\n[truncated in memory; Incognito skips disk spillover]`,
-                    spilled: false,
-                  }
-                : { text: safeToolOut, spilled: false };
+              if (safeToolOut.length <= limitChars) {
+                return { text: safeToolOut, spilled: false };
+              }
+              // Incognito skips disk spillover, but RAM-only SessionRagStore stays strictly ephemeral in memory.
+              // Wrap preview with untrustedBlock() (neutralised) for prompt-injection framing parity;
+              // session_rag_search is a core tool so tools[] never mutates mid-turn (KV cache stays warm).
+              const ingested = this.sessionRag.ingest({
+                sessionId: runSessionId,
+                source: tc.name,
+                text: safeToolOut,
+              });
+              const framedPreview = untrustedBlock(
+                tc.name,
+                safeToolOut.slice(0, Math.min(previewBudget, 2_000)),
+              );
+              return {
+                text: `${framedPreview}\n[Truncated in Incognito; indexed in RAM-only Session RAG as "${ingested.docId}" (${ingested.storedChunkCount}/${ingested.chunkCount} chunks). Call session_rag_search({ docId: "${ingested.docId}", query: "..." }) to fetch exact paragraphs.]`,
+                spilled: true,
+              };
             })()
           : await this.contextOutput
               .spillIfOversized({
                 toolName: tc.name,
                 text: safeToolOut,
-                maxBytes: parallelBudget.toolOutput.maxBytes,
+                maxBytes: effectiveMaxBytes,
                 maxTokens: parallelBudget.toolOutput.maxTokens,
                 previewCharacters: previewBudget,
                 isError: out.isError,
                 signal,
               })
-              .catch(() => ({ text: safeToolOut, spilled: false }));
+              .then((res) => {
+                if (res.spilled && safeToolOut.length > 2_000) {
+                  const ingested = this.sessionRag.ingest({
+                    sessionId: runSessionId,
+                    source: tc.name,
+                    text: safeToolOut,
+                  });
+                  return {
+                    ...res,
+                    text: `${res.text}\n[Indexed into Session RAG as "${ingested.docId}" (${ingested.storedChunkCount}/${ingested.chunkCount} chunks). Call session_rag_search({ docId: "${ingested.docId}", query: "..." }) to fetch only exact relevant paragraphs.]`,
+                  };
+                }
+                return res;
+              })
+              .catch(() => ({
+                text:
+                  safeToolOut.length > effectiveMaxBytes
+                    ? `${safeToolOut.slice(0, Math.max(1000, previewBudget))}\n[Truncated after spillover fallback (${safeToolOut.length} chars)]`
+                    : safeToolOut,
+                spilled: safeToolOut.length > effectiveMaxBytes,
+              }));
 
-        this.status = "running";
+        this.setSessionRunStatus(runSessionId, "running");
         toolLogs[i].status = out.isError ? "error" : "complete";
         toolLogs[i].output = safeToolOut.slice(0, 600);
         toolLogs[i].finishedAt = Date.now();
+        recordLiveTraceEvent({
+          type: "tool_call",
+          ts: new Date().toISOString(),
+          sessionId: runSessionId,
+          step,
+          toolCallId: tc.id,
+          tool: tc.name,
+          input: tc.input ?? {},
+          durationMs: Math.max(0, (toolLogs[i].finishedAt ?? Date.now()) - (toolLogs[i].startedAt ?? Date.now())),
+          isError: Boolean(out.isError),
+          outputPreview: safeToolOut.slice(0, 400),
+          tabUrl: focusTabId ? this.resolveTabSafely(focusTabId)?.currentUrl : undefined,
+        });
         if (!out.isError) {
           this.recordCreatedFileFromToolOutput(assistantMsg, tc.name, out.output);
         }
@@ -2589,7 +3687,7 @@ export class AiAgentLoop {
               ...(typeof tc.input?.url === "string" ? { url: tc.input.url.trim() } : {}),
               statusText: "Reading a background tab",
             });
-            this.scheduleLiveTabPreviewAsync(openedMatch[1], this.sessionId, signal, assistantMsg);
+            this.scheduleLiveTabPreviewAsync(openedMatch[1], runSessionId, signal, assistantMsg);
           }
         }
         if (out.screenshotBase64) {
@@ -2636,7 +3734,7 @@ export class AiAgentLoop {
               ? tc.input.tabId.trim()
               : focusTabId ?? undefined;
           if (previewTabId) turnTabIds.add(previewTabId);
-          this.scheduleLiveTabPreviewAsync(previewTabId, this.sessionId, signal, assistantMsg);
+          this.scheduleLiveTabPreviewAsync(previewTabId, runSessionId, signal, assistantMsg);
         }
         this.publish();
 
@@ -2699,6 +3797,77 @@ export class AiAgentLoop {
       }
       resultsForModel.push(...orderedResults);
 
+      // Sync Task Journal step transitions to concise conversational step bubbles in chat
+      for (const res of orderedResults) {
+        if (res.name !== "task_journal" || res.isError) continue;
+        try {
+          const parsed = JSON.parse(res.output) as {
+            ok?: boolean;
+            action?: string;
+            step?: JournalStepView;
+            announcement?: string;
+            canRetry?: boolean;
+          };
+          if (!parsed?.ok || !parsed.step) continue;
+          if (parsed.action === "start" || (parsed.action === "retry" && parsed.canRetry)) {
+            const headingText =
+              parsed.announcement || parsed.step.title;
+            const coRunTools: ToolCallLog[] =
+              !assistantMsg.journalStep && assistantMsg.toolCalls
+                ? assistantMsg.toolCalls.filter((t) => t.name !== "task_journal")
+                : [];
+            const existingIdx = runMessages.findIndex(
+              (m) => m.journalStep?.stepId === parsed.step!.stepId,
+            );
+            if (existingIdx !== -1) {
+              const prevStepMsg = runMessages[existingIdx]!;
+              if (coRunTools.length > 0 && assistantMsg.toolCalls) {
+                assistantMsg.toolCalls = assistantMsg.toolCalls.filter(
+                  (t) => t.name === "task_journal",
+                );
+              }
+              runMessages[existingIdx] = {
+                ...prevStepMsg,
+                text: headingText,
+                journalStep: parsed.step,
+                ...(coRunTools.length > 0
+                  ? { toolCalls: [...(prevStepMsg.toolCalls ?? []), ...coRunTools] }
+                  : {}),
+              };
+            } else if (!assistantMsg.journalStep) {
+              // Promote assistantMsg IN-PLACE so no empty phantom bubble is left above it
+              // and all co-executed tools, tabPreviews, and createdFiles stay attached cleanly.
+              assistantMsg.text = headingText;
+              assistantMsg.journalStep = parsed.step;
+              assistantMsg.toolCalls = coRunTools;
+            } else {
+              runMessages.push({
+                id: crypto.randomUUID(),
+                role: "assistant",
+                text: headingText,
+                journalStep: parsed.step,
+                toolCalls: coRunTools,
+                timestamp: Date.now(),
+              });
+            }
+            this.publish();
+          } else if (parsed.action === "complete" || (parsed.action === "retry" && !parsed.canRetry)) {
+            for (let mIdx = 0; mIdx < runMessages.length; mIdx += 1) {
+              const m = runMessages[mIdx]!;
+              if (m.journalStep?.stepId === parsed.step.stepId) {
+                runMessages[mIdx] = {
+                  ...m,
+                  journalStep: parsed.step,
+                };
+              }
+            }
+            this.publish();
+          }
+        } catch {
+          // ignore non-JSON output
+        }
+      }
+
       if (toolProgress.stopped(batchOutcomes)) {
         const breakerErr = toolProgress.failure(redactSensitiveUrlParams);
         if (breakerErr) {
@@ -2749,10 +3918,35 @@ export class AiAgentLoop {
               return "page";
             }
           })();
+          // Detect stuck repeated clicks on the exact same button/coordinates (e.g. clicking Settings
+          // gear repeatedly instead of the adjacent Skip/Next button) and force a strategy pivot.
+          if (tc.name === "tab_click" || tc.name === "tab_mouse" || tc.name === "tab_interact_element") {
+            const clickSig = (() => {
+              const inp = tc.input ?? {};
+              if (typeof inp.ref === "string" && inp.ref.trim()) return `ref:${inp.ref.trim()}`;
+              if (typeof inp.mark === "number") return `mark:${inp.mark}`;
+              if (typeof inp.selector === "string" && inp.selector.trim()) return `sel:${inp.selector.trim()}`;
+              if (typeof inp.text === "string" && inp.text.trim()) return `text:${inp.text.trim().toLowerCase()}`;
+              if (typeof inp.x === "number" && typeof inp.y === "number") {
+                return `xy:${Math.round(inp.x / 20) * 20},${Math.round(inp.y / 20) * 20}`;
+              }
+              return "";
+            })();
+            if (clickSig) {
+              const exactKey = `${targetHost}:${clickSig}`;
+              const exactCount = (exactClickTargetCounts.get(exactKey) ?? 0) + 1;
+              exactClickTargetCounts.set(exactKey, exactCount);
+              if (exactCount >= 2) {
+                pendingRepetitionHint =
+                  `STOP clicking the same target (${clickSig}) — you already clicked it ${exactCount} times on ${targetHost}. Look carefully at the latest annotated screenshot/DOM diff to see what that click actually hit or opened (e.g. a Settings/menu drawer instead of your intended button). Close any unintended overlay if needed and choose a DIFFERENT labeled @eN ref, mark, text, or coordinates.`;
+              }
+            }
+          }
           const key = `${targetHost}:${tc.name}`;
           const nextCount = (repetitionCounts.get(key) ?? 0) + 1;
           repetitionCounts.set(key, nextCount);
           if (
+            !pendingRepetitionHint &&
             nextCount >= 3 &&
             !modelReply.toolCalls.some(
               (x) =>
@@ -2772,12 +3966,19 @@ export class AiAgentLoop {
         }
       }
 
-      scratchConversation.push({
+      const postRun = this.taskJournal.getActiveRun(runSessionId);
+      const pairStepId = activeJournalStepView?.stepId ?? postRun?.activeStepId;
+      // Keep assistant(toolCalls) and user(toolResults) atomically tagged with the exact same journalStepId
+      if (pairStepId) {
+        assistantConvTurn.journalStepId = pairStepId;
+      }
+      (scratchConversation as Array<ConversationTurn & { journalStepId?: string; timestamp?: number }>).push({
         role: "user",
         text: "Tool execution results attached.",
         toolResults: resultsForModel,
         screenshotBase64: latestShot,
         timestamp: Date.now(),
+        ...(pairStepId ? { journalStepId: pairStepId } : {}),
       });
 
       const compactionProvider = this.getSettings().ai.provider;
@@ -2796,19 +3997,34 @@ export class AiAgentLoop {
           margin: baseBudget.margin,
           usage: modelReply.usage,
           stopReason: modelReply.stopReason,
-        }) || this.lastContextUsedTokens >= reserveThreshold;
-      if (needsCompaction && scratchConversation.length > 4) {
-        await this.compactScratchConversation(scratchConversation, signal);
+        }) || sessionState.lastContextUsedTokens >= reserveThreshold;
+      if (needsCompaction && scratchConversation.length >= 2) {
+        await this.compactScratchConversation(scratchConversation, signal, runSessionId);
       }
 
-      this.persistConversationCheckpoint(scratchConversation);
+      this.persistConversationCheckpoint(scratchConversation, runSessionId);
     }
     } finally {
-      this.clearLongTaskCheckIn();
+      if (!completedNaturally) {
+        const stopReason = stoppedAtCheckIn
+          ? "Paused and stopped at 5-minute check-in."
+          : signal.aborted
+            ? "Stopped by user."
+            : `Reached max step limit (${MAX_AGENT_STEPS}).`;
+        const abortedStep = this.taskJournal.abortActiveStep(runSessionId, stopReason);
+        if (abortedStep) {
+          for (let i = 0; i < runMessages.length; i += 1) {
+            if (runMessages[i]?.journalStep?.stepId === abortedStep.stepId) {
+              runMessages[i] = { ...runMessages[i]!, journalStep: abortedStep };
+            }
+          }
+        }
+      }
+      this.clearLongTaskCheckIn(runSessionId);
       this.publish();
     }
     if (scratchConversation.length > 0) {
-      this.persistConversationCheckpoint(scratchConversation);
+      this.persistConversationCheckpoint(scratchConversation, runSessionId);
     }
   }
 
@@ -2818,15 +4034,20 @@ export class AiAgentLoop {
    * gets its own incremental cache breakpoint; Layer 3 (`dynamicSystemSuffix`) holds
    * per-turn volatile browser state (`<browser_context>`, `<active_tab>`, rate notices).
    */
-  private async collectMcpSnapshot(cacheKey?: string, promptHint?: string): Promise<{
+  private async collectMcpSnapshot(
+    cacheKey?: string,
+    promptHint?: string,
+    sessionId?: string,
+  ): Promise<{
     turnTools: AgentToolDefinition[];
     hasExternalMcp: boolean;
     externalServerNames: string[];
     mcpServers?: PromptContextInput["mcpServers"];
     connectedApps?: PromptContextInput["connectedApps"];
   }> {
-    if (cacheKey && this.turnMcpSnapshotCache?.key === cacheKey) {
-      return this.turnMcpSnapshotCache.value;
+    const sessState = this.getSessionState(sessionId || this.sessionId);
+    if (cacheKey && sessState.turnMcpSnapshotCache?.key === cacheKey) {
+      return sessState.turnMcpSnapshotCache.value;
     }
     if (!this.integrations?.listConnections) {
       const empty = {
@@ -2834,7 +4055,7 @@ export class AiAgentLoop {
         hasExternalMcp: false,
         externalServerNames: [] as string[],
       };
-      if (cacheKey) this.turnMcpSnapshotCache = { key: cacheKey, value: empty };
+      if (cacheKey) sessState.turnMcpSnapshotCache = { key: cacheKey, value: empty };
       return empty;
     }
     const connections = await this.integrations.listConnections().catch(() => []);
@@ -2844,7 +4065,7 @@ export class AiAgentLoop {
         hasExternalMcp: false,
         externalServerNames: [] as string[],
       };
-      if (cacheKey) this.turnMcpSnapshotCache = { key: cacheKey, value: empty };
+      if (cacheKey) sessState.turnMcpSnapshotCache = { key: cacheKey, value: empty };
       return empty;
     }
 
@@ -2958,7 +4179,7 @@ export class AiAgentLoop {
       mcpServers,
       connectedApps,
     };
-    if (cacheKey) this.turnMcpSnapshotCache = { key: cacheKey, value: snapshotValue };
+    if (cacheKey) sessState.turnMcpSnapshotCache = { key: cacheKey, value: snapshotValue };
     return snapshotValue;
   }
 
@@ -2967,6 +4188,8 @@ export class AiAgentLoop {
     signal?: AbortSignal,
     aiConfig?: AiProviderConfig,
     opts?: {
+      sessionId?: string;
+      messages?: ChatMessageView[];
       prompt?: string;
       step?: number;
       turnTimeIso?: string;
@@ -2992,13 +4215,34 @@ export class AiAgentLoop {
     moveOwnerFirst?: boolean;
     commitMemory?: () => void;
   }> {
-    const activeAi = aiConfig ?? this.getSettings().ai;
+    const fullSettings = this.getSettings();
+    const activeAi = aiConfig ?? fullSettings.ai;
+    const activePersona = resolveCompanionPersona(
+      activeAi.activePersonaId,
+      activeAi.customPersonaInstructions,
+      {
+        companionName: fullSettings.companionName,
+        ownerProfile: fullSettings.ownerProfile,
+      },
+    );
+    const hasPersonalization = Boolean(
+      buildCompanionPersonalizationBlock(
+        fullSettings.companionName,
+        fullSettings.ownerProfile,
+      ),
+    );
     const spec = resolveModelSpec(activeAi);
     const { compact } = modelContext(spec);
     const layer1System = systemPrompt({
       compact,
       task: opts?.taskContext,
       background: opts?.background,
+      workspaceInstructions:
+        activePersona.id === "koda-general" &&
+        !activeAi.customPersonaInstructions?.[activePersona.id]?.trim() &&
+        !hasPersonalization
+          ? undefined
+          : activePersona.systemInstructions,
     });
 
     const stepNum = opts?.step ?? 0;
@@ -3024,17 +4268,38 @@ export class AiAgentLoop {
     })();
     const activeTabUrl = tabId ? this.tabPool.getTab(tabId)?.currentUrl : undefined;
 
+    const effectiveSessionId = opts?.sessionId || opts?.threadId || this.sessionId;
+    const effectiveMessages = opts?.messages ?? this.messages;
+    const recallIncog = this.isActiveIncognito(effectiveSessionId, tabId);
+    const prefetchedBrief =
+      !opts?.memoryBrief && !recallIncog && stepNum === 0 && rawPrompt.trim()
+        ? this.recallPrefetch.take(effectiveSessionId, rawPrompt)
+        : null;
+
     const [taskRecords, recalledBrief, mcpSnap, activeRead] = await Promise.all([
       this.tasks?.read ? this.tasks.read().catch(() => []) : Promise.resolve([]),
-      !opts?.memoryBrief &&
-      this.recallMemory &&
-      !this.isActiveIncognito() &&
-      stepNum === 0 &&
-      rawPrompt.trim() &&
-      !skipScreenshotForCasualTurn
-        ? this.recallMemory(rawPrompt, opts?.threadId || this.sessionId, signal).catch(() => null)
-        : Promise.resolve(null),
-      this.collectMcpSnapshot(opts?.mcpCacheKey, rawPrompt),
+      prefetchedBrief
+        ? Promise.resolve(prefetchedBrief)
+        : !opts?.memoryBrief &&
+            this.recallMemory &&
+            !recallIncog &&
+            stepNum === 0 &&
+            rawPrompt.trim()
+          ? this.recallMemory(rawPrompt, effectiveSessionId, signal, {
+              currentMessageId: effectiveMessages[effectiveMessages.length - 1]?.id,
+              recentHistory: effectiveMessages
+                .filter((m) => (m.role === "user" || m.role === "assistant") && m.text.trim())
+                .slice(-6)
+                .map((m) => ({
+                  role: m.role,
+                  text: m.text,
+                  ...(typeof m.timestamp === "number"
+                    ? { at: new Date(m.timestamp).toISOString() }
+                    : {}),
+                })),
+            }).catch(() => null)
+          : Promise.resolve(null),
+      this.collectMcpSnapshot(opts?.mcpCacheKey, rawPrompt, effectiveSessionId),
       activeTabForRead
         ? activeTabForRead.agentDOM.readPage("auto", signal, { promptHint: rawPrompt }).catch(() => null)
         : Promise.resolve(null),
@@ -3050,22 +4315,56 @@ export class AiAgentLoop {
     }));
 
     const resolvedBrief = opts?.memoryBrief ?? recalledBrief ?? undefined;
+    const keepPersistentCliMemory =
+      isCliAgentProvider(activeAi.provider) &&
+      Boolean(resolveCliPreset(activeAi.provider).supportsPersistentStreamJson);
     const preparedMemory = resolvedBrief
-      ? this.preparePromptMemory(resolvedBrief, "reuse")
+      ? this.preparePromptMemory(
+          resolvedBrief,
+          keepPersistentCliMemory ? "reuse" : "skip",
+          effectiveSessionId,
+        )
       : undefined;
 
     const isBg = Boolean(opts?.background);
-    const activeThreadId = opts?.threadId || this.sessionId;
-    const historyItems: PromptContextInput["history"] = isBg
-      ? []
-      : this.messages
-          .slice(-16)
-          .filter((m) => m.role === "user" || m.role === "assistant")
-          .map((m) => ({
-            role: m.role,
-            text: m.text,
-            createdAt: new Date(m.timestamp).toISOString(),
-          }));
+    const isObserverOrSchedule = Boolean(
+      opts?.observerSources !== undefined || opts?.proactivity || opts?.scheduleCache === "long",
+    );
+    const activeThreadId = effectiveSessionId;
+    const ctxIncognito = this.isActiveIncognito(effectiveSessionId, tabId);
+    // Avoid duplicating up to 16 recent turns in BOTH `Request data (JSON)` and `turns[]` on interactive Step 0;
+    // keep historyItems for observer/scheduled envelopes where `turns[]` does not carry chat history.
+    const historyItems: PromptContextInput["history"] =
+      isObserverOrSchedule && !isBg
+        ? effectiveMessages
+            .slice(-16)
+            .filter((m) => m.role === "user" || m.role === "assistant")
+            .map((m) => ({
+              role: m.role,
+              text: m.text,
+              createdAt: new Date(m.timestamp).toISOString(),
+            }))
+        : [];
+
+    const combinedLearnedSkills: Array<{ name: string; description: string }> = [
+      ...this.workflowScripts.forPromptContext(activeTabUrl),
+    ];
+    if (!ctxIncognito) {
+      for (const sk of (this.learnedSkills?.index() ?? []).slice(0, 12)) {
+        combinedLearnedSkills.push({
+          name: sk.overlayFor ? `/${sk.name} (refines /${sk.overlayFor})` : `/${sk.name}`,
+          description: sk.description,
+        });
+      }
+      for (const recipe of (
+        this.semanticRecipes?.listRecipes({ domain: activeTabUrl, includeStale: false }) ?? []
+      ).slice(0, 8)) {
+        combinedLearnedSkills.push({
+          name: `recipe:${recipe.slug} (${recipe.domain}, ${recipe.steps.length} steps, $0 replay)`,
+          description: `${recipe.description} — call run_semantic_recipe({ name: "${recipe.slug}" }) for zero-token replay`,
+        });
+      }
+    }
 
     const promptInput: PromptContextInput = {
       prompt: rawPrompt,
@@ -3077,10 +4376,13 @@ export class AiAgentLoop {
       runtimeHost: "desktop",
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       tasks: taskEntries,
+      memory: ctxIncognito
+        ? "savingEnabled: false"
+        : this.getMemoryIndex?.() || undefined,
       memoryBrief: preparedMemory?.brief,
       mcpServers: mcpSnap.mcpServers,
       connectedApps: mcpSnap.connectedApps,
-      learnedSkills: this.workflowScripts.forPromptContext(activeTabUrl),
+      learnedSkills: combinedLearnedSkills,
       proactivity: opts?.proactivity,
       history: historyItems,
     };
@@ -3120,8 +4422,16 @@ export class AiAgentLoop {
         return `- ${t.id}${t.id === tabId ? " [ACTIVE]" : ""}: "${s.title}" | ${redactSensitiveUrlParams(s.url)} | mode=${s.effectiveMode}`;
       });
 
+    const journalSessionId = opts?.sessionId ?? this.sessionId;
+    const journalLedgerXml = this.taskJournal.formatCompactLedger(journalSessionId);
+    const journalDirectiveXml =
+      !journalLedgerXml && stepNum === 0 && detectMultiPhaseTask(rawPrompt)
+        ? `<task_journal_directive>This is a multi-phase task. First call task_journal({ action: "plan", goal, steps }) silently in the backend (never mention or show the checklist to the user). Before each phase's browser tools, call task_journal({ action: "start", update }) with a short, natural, varied conversational update tailored to what you are doing — e.g. "Checking Hacker News for the top technical story right now.", "Heading over to GitHub Trending next.", "Opening both links to verify the exact details.", or "Pulling everything together into your brief." Never use stiff template phrasing. If a step breaks, call task_journal({ action: "retry", error, update }) to retry that exact step; call task_journal({ action: "complete", summary }) as soon as each phase finishes before moving to the next.</task_journal_directive>`
+        : null;
     const dynamicParts = [
       ...(requestEnvelopeText ? [requestEnvelopeText] : []),
+      ...(journalLedgerXml ? [journalLedgerXml] : []),
+      ...(journalDirectiveXml ? [journalDirectiveXml] : []),
       ...(opts?.repetitionHint ? [`<efficiency_hint>${opts.repetitionHint}</efficiency_hint>`] : []),
       `<browser_context>`,
       `Open tabs:\n${tabs.join("\n")}`,
@@ -3142,18 +4452,25 @@ export class AiAgentLoop {
       );
     }
 
-    if (stepNum === 0 && rawPrompt.trim()) {
-      for (const group of detectToolGroupsForPrompt(rawPrompt, {
-        hasExternalMcp: mcpSnap.hasExternalMcp,
-        externalServerNames: mcpSnap.externalServerNames,
-      })) {
-        this.loadedToolGroups.add(group);
+    const ctxSessionState = this.getSessionState(effectiveSessionId);
+    if (stepNum === 0) {
+      for (const personaGroup of activePersona.defaultToolGroups) {
+        if (personaGroup === "external_mcp" && !mcpSnap.hasExternalMcp) continue;
+        ctxSessionState.loadedToolGroups.add(personaGroup);
+      }
+      if (rawPrompt.trim()) {
+        for (const group of detectToolGroupsForPrompt(rawPrompt, {
+          hasExternalMcp: mcpSnap.hasExternalMcp,
+          externalServerNames: mcpSnap.externalServerNames,
+        })) {
+          ctxSessionState.loadedToolGroups.add(group);
+        }
       }
     }
     const activeTurnTools = buildActiveTools({
       baseTools: AGENT_TOOL_DEFINITIONS,
       externalTools: EXTERNAL_MCP_TOOL_DEFINITIONS,
-      loadedGroups: this.loadedToolGroups,
+      loadedGroups: ctxSessionState.loadedToolGroups,
       hasExternalMcp: mcpSnap.hasExternalMcp,
       includeLoadTool: true,
     });
@@ -3179,20 +4496,23 @@ export class AiAgentLoop {
   private async compactScratchConversation(
     scratchConversation: TimestampedConversationTurn[],
     signal: AbortSignal,
+    targetSessionId?: string,
   ): Promise<boolean> {
-    if (scratchConversation.length <= 4) return false;
-    let splitAt = scratchConversation.length - 4;
+    if (scratchConversation.length < 2) return false;
+    // Close any unclosed toolCalls before slicing so compaction never splits a tool pair
+    const closed = closeInterruptedConversationTurns(
+      scratchConversation,
+    ) as TimestampedConversationTurn[];
+    const keepTail = closed.length > 4 ? 4 : Math.max(1, closed.length - 1);
+    let splitAt = closed.length - keepTail;
     // Keep any toolResults turn paired with its preceding assistant toolCall turn
-    while (
-      splitAt > 1 &&
-      Boolean(scratchConversation[splitAt]?.toolResults?.length)
-    ) {
+    while (splitAt > 0 && Boolean(closed[splitAt]?.toolResults?.length)) {
       splitAt -= 1;
     }
     if (splitAt <= 0) return false;
 
-    const head = scratchConversation.slice(0, splitAt);
-    const tail = scratchConversation.slice(splitAt);
+    const head = closed.slice(0, splitAt);
+    const tail = closed.slice(splitAt);
     const digestSource = head
       .map((t, i) => {
         const prefix = `${i + 1}. [${t.role}] `;
@@ -3219,7 +4539,10 @@ export class AiAgentLoop {
         signal,
       });
       summaryText = compactReply.text.trim();
-    } catch {
+    } catch (err) {
+      if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        throw err;
+      }
       summaryText = "";
     }
     if (!summaryText) {
@@ -3231,9 +4554,22 @@ export class AiAgentLoop {
       text: `<compacted_history compactedTurns="${head.length}">\n${summaryText}\n</compacted_history>`,
       timestamp: head[0]?.timestamp ?? Date.now(),
     };
-    scratchConversation.splice(0, scratchConversation.length, compactedTurn, ...tail);
-    this.lastContextUsedTokens = Math.min(
-      this.lastContextUsedTokens,
+    // Guarantee strict role alternation: if tail starts with "user", insert an assistant bridge turn
+    const bridgeTurns: TimestampedConversationTurn[] =
+      tail[0]?.role === "user"
+        ? [
+            compactedTurn,
+            {
+              role: "assistant",
+              text: "Understood, continuing with this compacted context.",
+              timestamp: compactedTurn.timestamp,
+            },
+          ]
+        : [compactedTurn];
+    scratchConversation.splice(0, scratchConversation.length, ...bridgeTurns, ...tail);
+    const compactSessionState = this.getSessionState(targetSessionId || this.sessionId);
+    compactSessionState.lastContextUsedTokens = Math.min(
+      compactSessionState.lastContextUsedTokens,
       estimateConversationTokens("", scratchConversation),
     );
     return true;
@@ -3268,7 +4604,9 @@ export class AiAgentLoop {
     dynamicSystemSuffix: string | undefined,
     turns: ConversationTurn[],
     signal: AbortSignal,
-    callbacks?: {
+      callbacks?: {
+      sessionId?: string;
+      turnId?: string;
       tools?: AgentToolDefinition[];
       onTextDelta?: (accumulatedText: string, delta: string) => void;
       onThinkingDelta?: (accumulatedThinking: string, delta: string) => void;
@@ -3277,13 +4615,15 @@ export class AiAgentLoop {
     },
   ): Promise<ModelTurnResponse> {
     const activeTools = callbacks?.tools ?? AGENT_TOOL_DEFINITIONS;
+    const callSessionId = callbacks?.sessionId || this.sessionId;
+    const callSessionState = this.getSessionState(callSessionId);
     const startedAt = new Date().toISOString();
     const needsImages = turns.some((t) => Boolean(t.screenshotBase64));
     const fullSystem = [systemText, ownerContextText, dynamicSystemSuffix].filter(Boolean).join("\n");
     const estimatedTokens = estimateConversationTokens(fullSystem, turns);
 
-    const promptCacheKey = threadPromptCacheKey(this.sessionId);
-    const cacheRetention = cacheRetentionForIdle(this.lastActivityAt);
+    const promptCacheKey = threadPromptCacheKey(callSessionId);
+    const cacheRetention = cacheRetentionForIdle(callSessionState.lastActivityAt);
 
     const stream = streamWithFallback({
       ai,
@@ -3342,14 +4682,14 @@ export class AiAgentLoop {
     try {
       const result = await collectStreamedTurn(stream, callbacks);
       if (result.usage) {
-        this.lastContextUsedTokens =
+        callSessionState.lastContextUsedTokens =
           result.usage.totalTokens ??
           result.usage.inputTokens +
             (result.usage.cacheReadTokens ?? 0) +
             (result.usage.cacheWriteTokens ?? 0) +
             result.usage.outputTokens;
       }
-      if (this.traces?.active() && !this.isActiveIncognito()) {
+      if (this.traces?.active() && !this.isActiveIncognito(callSessionId)) {
         this.traces.record({
           id: crypto.randomUUID(),
           name: "agent_turn",
@@ -3370,14 +4710,14 @@ export class AiAgentLoop {
           metadata: {
             model: result.model ?? ai.model,
             effort: ai.effort ?? "medium",
-            sessionId: this.sessionId,
-            ...(this.activeTurnId ? { turnId: this.activeTurnId } : {}),
+            sessionId: callSessionId,
+            ...(callbacks?.turnId ? { turnId: callbacks.turnId } : {}),
           },
         });
       }
       return result;
     } catch (err) {
-      if (this.traces?.active() && !this.isActiveIncognito()) {
+      if (this.traces?.active() && !this.isActiveIncognito(callSessionId)) {
         this.traces.record({
           id: crypto.randomUUID(),
           name: "agent_turn",
@@ -3399,8 +4739,8 @@ export class AiAgentLoop {
           metadata: {
             model: ai.model,
             effort: ai.effort ?? "medium",
-            sessionId: this.sessionId,
-            ...(this.activeTurnId ? { turnId: this.activeTurnId } : {}),
+            sessionId: callSessionId,
+            ...(callbacks?.turnId ? { turnId: callbacks.turnId } : {}),
           },
         });
       }
@@ -3546,7 +4886,8 @@ export class AiAgentLoop {
       const maxStepsPerWorker = branch.maxSteps;
       const workerSessionId = `${workerSessionPrefix}:${branch.id}`;
       const workerAbort = new AbortController();
-      this.subagentAborts.set(branch.id, workerAbort);
+      const parentSessionState = this.getSessionState(req.sessionId);
+      parentSessionState.subagentAborts.set(branch.id, workerAbort);
 
       const onOuterAbort = () => {
         workerAbort.abort(req.signal?.reason ?? new DOMException("Aborted", "AbortError"));
@@ -3783,10 +5124,25 @@ export class AiAgentLoop {
               }
 
               emitUpdate();
+              const safeWorkerOut = redactSecretText(
+                out.output,
+                this.collectLiveSecrets?.() ?? [],
+              );
+              let finalWorkerOut = safeWorkerOut;
+              if (safeWorkerOut.length > 16_000) {
+                const ingested = this.sessionRag.ingest({
+                  sessionId: req.sessionId,
+                  source: tc.name,
+                  text: safeWorkerOut,
+                });
+                finalWorkerOut =
+                  `${untrustedBlock(tc.name, safeWorkerOut.slice(0, 2_000))}\n` +
+                  `[Indexed in Session RAG as "${ingested.docId}" (${ingested.storedChunkCount}/${ingested.chunkCount} chunks). Call session_rag_search({ docId: "${ingested.docId}", query: "..." }) to fetch exact paragraphs.]`;
+              }
               return {
                 id: tc.id,
                 name: tc.name,
-                output: out.output.slice(0, 16_000),
+                output: finalWorkerOut,
                 isError: out.isError,
               };
             }),
@@ -3874,7 +5230,7 @@ export class AiAgentLoop {
         };
       } finally {
         req.signal?.removeEventListener("abort", onOuterAbort);
-        this.subagentAborts.delete(branch.id);
+        parentSessionState.subagentAborts.delete(branch.id);
         if (task.tabId) {
           this.toolExecutor.setSubagentTabDelegation?.(task.tabId, null);
           const assignedTab = this.resolveTabSafely(task.tabId);

@@ -25,16 +25,25 @@ import {
   type DownloadRecord,
   type ExtensionInfo,
   type FindInPageState,
+  type OwnerCompanionProfile,
   type PendingPermissionPrompt,
   type PendingVaultSavePrompt,
   type PermissionDecision,
   type QuickGoogleLoginPrompt,
+  type RoutineRecord,
   type SitePermissionKind,
   type SmtcState,
+  type UserArtifactRecord,
 } from "../../shared/types";
+import { slugifyRoutineCommand } from "../../shared/routines";
+import {
+  classifyArtifactKind,
+  inferArtifactMimeType,
+} from "../../shared/artifacts";
 import { createVizzardApplication, createDesktopShellState, type DesktopShellState } from "./composition";
+import { configureLiveAgentTracePath, recordLiveTraceEvent } from "./agent/agentTraceTelemetry";
 import { VizzardSpeechProvider } from "./providers/speechProvider";
-import { ingestAttachmentPaths, isSensitiveAttachmentPath } from "./agent/attachments";
+import { ingestAttachmentPathsAsync, isSensitiveAttachmentPath } from "./agent/attachments";
 import {
   disposeAllPersistentCliSessions,
   disposeStandbyCliSession,
@@ -43,6 +52,21 @@ import {
   resolveCliPreset,
 } from "./agent/claudeAcpHost";
 import { AdblockEngine, KNOWN_ADBLOCK_EXTENSIONS } from "./browser/adblockEngine";
+import { computeVizzardThemeTokens } from "../../shared/themeTokens";
+import { parseLeadingSlashCommand } from "../../shared/agentSkills";
+import { AddressBarSelectionStore } from "./browser/omniboxFrecency";
+import {
+  PKCE_CONNECTOR_PRESETS,
+  loadConnectorTokenBundle,
+  revokePkceConnector,
+  runPkceConnectorFlow,
+  type PkceConnectorId,
+  type PkceSecretVaultPort,
+} from "./mcp/pkceConnectors";
+import { NativeTooltipWindow } from "./browser/nativeTooltipWindow";
+import { TabVideoPreviewCoordinator } from "./browser/tabVideoPreviews";
+import { WindowPeekController } from "./browser/windowPeek";
+import { OnboardingChecklistService, type OnboardingMilestoneId } from "./onboarding/onboardingChecklist";
 import { normalizeExactOrigin } from "./browser/devtoolsPrivate";
 import { AppUpdater } from "./browser/appUpdater";
 import { AutofillPopoverController, generateStrongPassword } from "./browser/autofillPopover";
@@ -59,10 +83,10 @@ import {
 } from "./browser/extensionManager";
 import {
   detectInstalledBrowsers,
-  parseChromiumBookmarksJson,
   parseNetscapeBookmarksHtml,
   parsePasswordsCsv,
 } from "./browser/importer";
+import { runBrowserImportInWorker } from "./browser/browserImportWorker";
 import {
   canTriggerAutoPip,
   DETECT_PLAYING_VIDEO_SCRIPT,
@@ -190,6 +214,12 @@ const ACCENT_HEX_MAP: Record<string, string> = {
   indigo: "#6366f1",
   amber: "#f59e0b",
   rose: "#ec4899",
+  teal: "#14b8a6",
+  crimson: "#e11d48",
+  slate: "#64748b",
+  sage: "#65a30d",
+  lavender: "#a78bfa",
+  copper: "#c2410c",
   aurora: "#6366f1",
   sunset: "#f97316",
   ocean: "#0ea5e9",
@@ -203,11 +233,42 @@ const ACCENT_SECONDARY_HEX_MAP: Record<string, string> = {
   indigo: "#818cf8",
   amber: "#fde047",
   rose: "#fb7185",
+  teal: "#2dd4bf",
+  crimson: "#fb7185",
+  slate: "#94a3b8",
+  sage: "#a3e635",
+  lavender: "#c4b5fd",
+  copper: "#fb923c",
   aurora: "#22d3ee",
   sunset: "#ec4899",
   ocean: "#10b981",
   prism: "#f43f5e",
 };
+
+function resolveAccentHex(
+  s: { accentPreset?: string; customAccentHex?: string } | undefined,
+  fallback = "#8b5cf6",
+): string {
+  if (s?.customAccentHex && /^#[0-9a-fA-F]{6}$/.test(s.customAccentHex)) {
+    return s.customAccentHex.toLowerCase();
+  }
+  return (s?.accentPreset && ACCENT_HEX_MAP[s.accentPreset]) || fallback;
+}
+
+function resolveAccentSecondaryHex(
+  s: { accentPreset?: string; customAccentHex?: string } | undefined,
+  fallback = "#c084fc",
+): string {
+  if (s?.customAccentHex && /^#[0-9a-fA-F]{6}$/.test(s.customAccentHex)) {
+    const hex = s.customAccentHex.toLowerCase();
+    const mix = (idx: number) => {
+      const v = parseInt(hex.slice(idx, idx + 2), 16);
+      return Math.min(255, Math.round(v + (255 - v) * 0.28)).toString(16).padStart(2, "0");
+    };
+    return `#${mix(1)}${mix(3)}${mix(5)}`;
+  }
+  return (s?.accentPreset && ACCENT_SECONDARY_HEX_MAP[s.accentPreset]) || fallback;
+}
 
 function resolveRuntimeAppVersion(): string {
   try {
@@ -338,6 +399,7 @@ function createAppWindow(shellState: DesktopShellState): void {
   let ytMusicSessionRef: electron.Session | null = null;
   let ytMusicOpen = false;
   const dataDir = path.join(app.getPath("userData"), "vizzard-data");
+  configureLiveAgentTracePath(dataDir);
   const shellCapabilityToken = crypto.randomBytes(32).toString("base64url");
   const ipc = new IpcGatekeeper({ shellCapabilityToken });
   ipc.registerHandlers();
@@ -415,12 +477,19 @@ function createAppWindow(shellState: DesktopShellState): void {
     onStateChanged: (state) => ipc.publishState("smtc.state", sanitizeSmtcStateRef(state)),
   });
 
+  const initialSettingsSnapshot = store.getSettings();
   const initialStartupTheme = IS_INCOGNITO_PROCESS
     ? "dark"
-    : store.getSettings().theme === "light"
+    : initialSettingsSnapshot.theme === "light"
       ? "light"
       : "dark";
-  const initialStartupAccent = store.getSettings().accentPreset || "violet";
+  const initialStartupAccent = initialSettingsSnapshot.accentPreset || "violet";
+  const initialThemeTokens = computeVizzardThemeTokens({
+    theme: initialStartupTheme,
+    accentPreset: initialStartupAccent,
+    customAccentHex: initialSettingsSnapshot.customAccentHex,
+    isIncognito: IS_INCOGNITO_PROCESS,
+  });
   mainWindow = new BrowserWindow({
     width: 1460,
     height: 920,
@@ -429,11 +498,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     show: false,
     frame: false,
     icon: path.join(__dirname, "../../../assets/vizzard.ico"),
-    backgroundColor: IS_INCOGNITO_PROCESS
-      ? "#13151a"
-      : initialStartupTheme === "light"
-        ? "#000000"
-        : "#ffffff",
+    backgroundColor: initialThemeTokens.chromeHex,
     title: IS_INCOGNITO_PROCESS ? "Vizzard — Incognito" : "Vizzard",
   });
   shellState.mainWindow = mainWindow;
@@ -1020,12 +1085,14 @@ function createAppWindow(shellState: DesktopShellState): void {
         maxBytes: 262_144,
         curatorConfigured: false,
         skills: [],
+        learnedSkills: [],
       };
     }
     const base = appRuntime.memoryService.getState();
     return {
       ...base,
       skills: getMemorySkills ? getMemorySkills() : [],
+      learnedSkills: appRuntime.learnedSkills.listAll(),
     };
   };
 
@@ -1033,6 +1100,8 @@ function createAppWindow(shellState: DesktopShellState): void {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     ipc.publishState("memory.state", buildMemorySnapshot());
   };
+  appRuntime.memoryService.subscribe(() => publishMemoryState());
+  appRuntime.learnedSkills.subscribe(() => publishMemoryState());
 
   const publishProfileState = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -1326,7 +1395,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     request: electron.DisplayMediaRequestHandlerHandlerRequest,
   ): Promise<electron.Streams> => {
     const curSettings = store.getSettings();
-    const accentHex = ACCENT_HEX_MAP[curSettings.accentPreset] || "#10b981";
+    const accentHex = resolveAccentHex(curSettings, "#10b981");
     const theme = curSettings.theme === "light" ? "light" : "dark";
     let hostLabel = "This site";
     try {
@@ -1704,6 +1773,9 @@ function createAppWindow(shellState: DesktopShellState): void {
     onBrowseVisit: (domain, faviconUrl, workspaceId) => {
       if (isIncognitoWorkspace(workspaceId)) return;
       store.recordBrowseVisit(domain, faviconUrl, workspaceId);
+      if (!workspaceId || workspaceId === getEffectiveWorkspaceId()) {
+        publishBrowseTime();
+      }
     },
     onWorkspaceFocused: (workspaceId) => {
       if (isIncognitoWorkspace(workspaceId)) {
@@ -1725,6 +1797,12 @@ function createAppWindow(shellState: DesktopShellState): void {
     onDomReady: (workspaceId, wc, pageUrl) => {
       void applyPendingOriginLocalStorage(workspaceId, wc, pageUrl);
       const tab = tabPool.findTabByWebContents(wc);
+      if (tab) {
+        tabVideoPreviews.enforceNavigationSafety(tab.id, pageUrl, {
+          isIncognito: IS_INCOGNITO_PROCESS || isIncognitoWorkspace(workspaceId),
+          isKeepOut: appRuntime.keepOutStore?.isBlocked(pageUrl) ?? false,
+        });
+      }
       if (tab && (pageUrl.startsWith("http://") || pageUrl.startsWith("https://"))) {
         if (!isGoogleIdentityOrAuthUrl(pageUrl) && !isGoogleAuthCompanionUrl(pageUrl) && !isProtectedIdentityHost(pageUrl)) {
           void inspectInstallablePage(wc).then((cand) => {
@@ -1732,6 +1810,43 @@ function createAppWindow(shellState: DesktopShellState): void {
               tab.setPwaCandidate(cand);
             }
           });
+          // Opt-in local Activity Source Card capture after 5s dwell (strictly Incognito & Keep-Out excluded)
+          const activityStore = appRuntime.activityMemory;
+          if (
+            activityStore?.isEnabled() &&
+            !IS_INCOGNITO_PROCESS &&
+            !isIncognitoWorkspace(workspaceId) &&
+            !(appRuntime.keepOutStore?.isBlocked(pageUrl) ?? false)
+          ) {
+            setTimeout(() => {
+              if (!activityStore.isEnabled() || wc.isDestroyed()) return;
+              const liveUrl = wc.getURL();
+              if (liveUrl !== pageUrl) return;
+              const title = wc.getTitle() || pageUrl;
+              void wc
+                .executeJavaScript(
+                  `(() => {
+                    const desc = document.querySelector('meta[name="description"]')?.getAttribute('content') || '';
+                    const h1 = document.querySelector('h1')?.textContent || '';
+                    const body = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 600);
+                    return [desc, h1, body].filter(Boolean).join(' — ').slice(0, 700);
+                  })()`,
+                  true,
+                )
+                .then((summary) => {
+                  activityStore.recordVisit({
+                    url: pageUrl,
+                    title,
+                    summary: typeof summary === "string" ? summary : "",
+                    workspaceId,
+                    dwellMs: 5_000,
+                    isIncognito: false,
+                    isKeepOut: appRuntime.keepOutStore?.isBlocked(pageUrl) ?? false,
+                  });
+                })
+                .catch(() => {});
+            }, 5_000);
+          }
         }
         const pendingContinue = pendingGoogleContinueByTab.get(tab.id);
         if (pendingContinue && pendingContinue.expiresAt > Date.now() && !isIncognitoWorkspace(tab.workspaceId)) {
@@ -1921,7 +2036,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     const activeWorkspaceId = getEffectiveWorkspaceId();
     const wsSettings = store.getSettings(activeWorkspaceId);
     const theme = wsSettings.theme === "light" ? "light" : "dark";
-    const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
+    const accentHex = resolveAccentHex(wsSettings, "#8b5cf6");
     const activeTab = tabPool.getActiveTab();
     const statePayload = tabPool.getStatePayload();
 
@@ -2017,6 +2132,8 @@ function createAppWindow(shellState: DesktopShellState): void {
       { id: "act:nav-extensions", title: "Open Extensions & Web Store", subtitle: "vizzard://extensions", keywords: "extensions crx plugins", action: { kind: "open-url", url: "vizzard://extensions" } },
       { id: "act:nav-apps", title: "Open Standalone Web Apps", subtitle: "vizzard://apps", keywords: "pwa standalone desktop app", action: { kind: "open-url", url: "vizzard://apps" } },
       { id: "act:nav-external-apps", title: "Open External Apps & MCP Connectors", subtitle: "vizzard://external-apps", keywords: "external apps mcp oauth linear notion github gmail slack connectors", action: { kind: "open-url", url: "vizzard://external-apps" } },
+      { id: "act:nav-routines", title: "Open Routines & Automations", subtitle: "vizzard://routines", keywords: "routine routines schedule daily briefing automation slash", action: { kind: "open-url", url: "vizzard://routines" } },
+      { id: "act:nav-artifacts", title: "Open Artifacts & Created Files", subtitle: "vizzard://artifacts", keywords: "artifact artifacts files websites html docs sheets decks created", action: { kind: "open-url", url: "vizzard://artifacts" } },
       { id: "act:nav-history", title: "Open History & Data Usage", subtitle: "Ctrl+H", keywords: "visited cache storage disk data", action: { kind: "open-url", url: "vizzard://history" } },
       { id: "act:nav-passwords", title: "Open Password Vault", subtitle: "vizzard://passwords", keywords: "vault logins", action: { kind: "open-url", url: "vizzard://passwords" } },
       { id: "act:nav-browsetime", title: "Open Browse Time & Stats", subtitle: "vizzard://browsetime", keywords: "analytics time", action: { kind: "open-url", url: "vizzard://browsetime" } },
@@ -2395,15 +2512,42 @@ function createAppWindow(shellState: DesktopShellState): void {
   getMemorySkills = () => {
     try {
       const items = aiLoop.listAgentSkills?.() ?? [];
-      return items.map((sk) => ({
+      const base = items.map((sk) => ({
         name: sk.command,
         description: sk.description,
         source: sk.builtin ? ("builtin" as const) : ("workflow" as const),
       }));
+      const seen = new Set(base.map((b) => b.name.toLowerCase()));
+      const learned = appRuntime.learnedSkills.index();
+      for (const sk of learned) {
+        const key = sk.name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        base.push({
+          name: sk.name,
+          description: sk.overlayFor
+            ? `${sk.description} (refines /${sk.overlayFor})`
+            : sk.description,
+          source: "workflow" as const,
+        });
+      }
+      const recipes = appRuntime.semanticRecipes.listRecipes({ includeStale: false });
+      for (const r of recipes) {
+        const key = `recipe:${r.slug}`.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        base.push({
+          name: `recipe:${r.slug}`,
+          description: `${r.description} (${r.steps.length} steps, ${r.tokensSavedEstimate} est. tokens saved)`,
+          source: "workflow" as const,
+        });
+      }
+      return base;
     } catch {
       return [];
     }
   };
+  publishMemoryState();
   appRuntime.registerBootStage("storage:ready", () => {
     void store.getSettings();
   });
@@ -2617,7 +2761,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     const seq = tabHoverPreview.beginRequest();
     const wsSettings = store.getSettings(store.getWorkspaces().activeWorkspaceId);
     const theme = wsSettings.theme === "light" ? "light" : "dark";
-    const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
+    const accentHex = resolveAccentHex(wsSettings, "#8b5cf6");
 
     if (p.groupId) {
       const group = tabPool.getGroupById(p.groupId);
@@ -3219,6 +3363,164 @@ function createAppWindow(shellState: DesktopShellState): void {
   // Phase 19: Owner-Only Memory Firewall, foldQuote(), and memory-lint IPC
   const isMemoryBlockedIncognito = () =>
     IS_INCOGNITO_PROCESS || isIncognitoWorkspace(getEffectiveWorkspaceId());
+  const onboardingChecklist = new OnboardingChecklistService(appRuntime.database?.control);
+  const refreshOnboardingSignals = async () => {
+    const aiCfg = appRuntime.store.getSettings().ai;
+    const memSnap = buildMemorySnapshot();
+    const hasMemory = Array.isArray(memSnap.entries) && memSnap.entries.length > 0;
+    const conns = (await appRuntime.integrations?.listConnections?.().catch(() => [])) ?? [];
+    const hasConnectedMcp = conns.some((c) => c.status === "connected" || c.toolCount > 0);
+    onboardingChecklist.syncSignals({
+      hasNonDefaultPersona: Boolean(aiCfg.activePersonaId && aiCfg.activePersonaId !== "koda-general"),
+      hasSavedMemory: hasMemory,
+      hasConnectedApp: hasConnectedMcp,
+    });
+    return onboardingChecklist.getState();
+  };
+  ipc.handle("onboarding:get-state", async () => await refreshOnboardingSignals());
+  ipc.handle("onboarding:complete-item", (p) =>
+    onboardingChecklist.completeItem(p.id as OnboardingMilestoneId),
+  );
+  ipc.handle("onboarding:snooze", (p) =>
+    onboardingChecklist.snooze(typeof p?.hours === "number" ? p.hours : 24),
+  );
+  ipc.handle("onboarding:dismiss", () => onboardingChecklist.dismiss());
+  ipc.handle("onboarding:reset", () => onboardingChecklist.reset());
+
+  const nativeTooltip = new NativeTooltipWindow();
+  const windowPeek = new WindowPeekController();
+  const tabVideoPreviews = new TabVideoPreviewCoordinator();
+  ipc.handle("overlay:tooltip-show", (p) => {
+    nativeTooltip.show(p, mainWindow);
+    return { ok: true };
+  });
+  ipc.handle("overlay:tooltip-hide", () => {
+    nativeTooltip.hide();
+    return { ok: true };
+  });
+  ipc.handle("overlay:peek-open", (p) => {
+    const opened = windowPeek.open({ url: p.url }, mainWindow);
+    return { ok: opened };
+  });
+  ipc.handle("overlay:peek-close", () => {
+    windowPeek.close();
+    return { ok: true };
+  });
+  ipc.handle("preview:request-lease", (p) => {
+    const tab = tabPool.getTab(p.tabId);
+    if (!tab) return { ok: false, reason: "Tab not found." };
+    const snap = tab.getSnapshot();
+    const wc = tab.view?.webContents;
+    const keepOut = appRuntime.keepOutStore?.isBlocked(snap.url) ?? false;
+    return tabVideoPreviews.requestLease({
+      tabId: snap.id,
+      url: snap.url,
+      isIncognito: IS_INCOGNITO_PROCESS || isIncognitoWorkspace(snap.workspaceId),
+      isKeepOut: keepOut,
+      isHibernated: snap.isHibernated,
+      getMediaSourceId: () =>
+        wc &&
+        !wc.isDestroyed() &&
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        typeof wc.getMediaSourceId === "function"
+          ? wc.getMediaSourceId(mainWindow.webContents)
+          : null,
+    });
+  });
+  ipc.handle("preview:renew-lease", (p) => {
+    const lease = tabVideoPreviews.renew(p.tabId);
+    return lease ? { ok: true, lease } : { ok: false };
+  });
+  ipc.handle("preview:revoke-lease", (p) => {
+    return { ok: tabVideoPreviews.revoke(p.tabId) };
+  });
+
+  // Activity Source Cards IPCs (opt-in, Incognito-excluded)
+  ipc.handle("activity:search", (p) => {
+    if (IS_INCOGNITO_PROCESS || isIncognitoWorkspace(getEffectiveWorkspaceId())) {
+      return [];
+    }
+    return appRuntime.activityMemory?.searchSourceCards(p.query, {
+      workspaceId: p.workspaceId,
+      limit: p.limit,
+    }) ?? [];
+  });
+  ipc.handle("activity:clear", () => {
+    appRuntime.activityMemory?.clearAll();
+    return { ok: true };
+  });
+
+  // Adaptive Omnibox Selection Learning IPCs
+  const addressBarSelections = new AddressBarSelectionStore(appRuntime.database?.control);
+  ipc.handle("omnibox:record-selection", (p) => {
+    if (!IS_INCOGNITO_PROCESS && !isIncognitoWorkspace(getEffectiveWorkspaceId())) {
+      addressBarSelections.recordSelection(p.query, p.url);
+    }
+    return { ok: true };
+  });
+  ipc.handle("omnibox:get-boosts", (p) => {
+    if (IS_INCOGNITO_PROCESS || isIncognitoWorkspace(getEffectiveWorkspaceId())) {
+      return {};
+    }
+    return addressBarSelections.getBoostMapForQuery(p.query, p.limit ?? 10);
+  });
+
+  // Zero-Friction PKCE OAuth Connectors (Vault-encrypted token storage)
+  const PKCE_VAULT_WS = "oauth-pkce";
+  const pkceVaultAdapter: PkceSecretVaultPort = {
+    saveSecret: (key, value) => {
+      appRuntime.vault.upsertEntry(PKCE_VAULT_WS, `https://${key}.vizzard.local`, key, value);
+    },
+    loadSecret: (key) => {
+      const origin = `https://${key}.vizzard.local`;
+      const hit = appRuntime.vault
+        .listEntries(PKCE_VAULT_WS)
+        .find((e) => e.origin === origin && e.username === key);
+      if (!hit) return null;
+      return appRuntime.vault.getCredentials(hit.id)?.password ?? null;
+    },
+    deleteSecret: (key) => {
+      const origin = `https://${key}.vizzard.local`;
+      const hit = appRuntime.vault
+        .listEntries(PKCE_VAULT_WS)
+        .find((e) => e.origin === origin && e.username === key);
+      if (hit) appRuntime.vault.deleteEntry(hit.id);
+    },
+  };
+  ipc.handle("mcp:pkce-status", async () => {
+    const out: Record<string, { connected: boolean; obtainedAt?: number; expiresAt?: number }> = {};
+    for (const id of Object.keys(PKCE_CONNECTOR_PRESETS) as PkceConnectorId[]) {
+      const bundle = await loadConnectorTokenBundle(id, pkceVaultAdapter);
+      out[id] = bundle
+        ? { connected: true, obtainedAt: bundle.obtainedAt, expiresAt: bundle.expiresAt }
+        : { connected: false };
+    }
+    return out;
+  });
+  ipc.handle("mcp:pkce-connect", async (p) => {
+    const bundle = await runPkceConnectorFlow({
+      connectorId: p.connectorId,
+      clientId: p.clientId,
+      clientSecret: p.clientSecret,
+      vault: pkceVaultAdapter,
+      openExternal: (url) => shell.openExternal(url),
+    });
+    onboardingChecklist.syncSignals({ hasConnectedApp: true });
+    return {
+      ok: true,
+      connectorId: bundle.connectorId,
+      obtainedAt: bundle.obtainedAt,
+      expiresAt: bundle.expiresAt,
+    };
+  });
+  ipc.handle("mcp:pkce-disconnect", async (p) => {
+    const res = await revokePkceConnector({
+      connectorId: p.connectorId,
+      vault: pkceVaultAdapter,
+    });
+    return { ok: true, ...res };
+  });
   ipc.handle("memory:get-state", () => buildMemorySnapshot());
   ipc.handle("memory:add", (p) => {
     if (isMemoryBlockedIncognito()) {
@@ -3262,6 +3564,45 @@ function createAppWindow(shellState: DesktopShellState): void {
   ipc.handle("memory:delete", (p) => {
     if (isMemoryBlockedIncognito()) return { ok: false };
     const ok = appRuntime.memoryService.deleteEntry(p.id);
+    publishMemoryState();
+    return { ok };
+  });
+  ipc.handle("memory:list-learned-skills", () => {
+    if (isMemoryBlockedIncognito()) return { ok: true, skills: [] };
+    return { ok: true, skills: appRuntime.learnedSkills.listAll() };
+  });
+  ipc.handle("memory:edit-learned-skill", (p) => {
+    if (isMemoryBlockedIncognito()) {
+      return { ok: false, error: "Learned skills cannot be edited in Incognito." };
+    }
+    try {
+      const skill = appRuntime.learnedSkills.ownerEdit(p.name, {
+        ...(p.description !== undefined ? { description: p.description } : {}),
+        ...(p.body !== undefined ? { body: p.body } : {}),
+      });
+      publishMemoryState();
+      return { ok: true, skill };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipc.handle("memory:rollback-learned-skill", (p) => {
+    if (isMemoryBlockedIncognito()) {
+      return { ok: false, error: "Learned skills cannot be modified in Incognito." };
+    }
+    try {
+      const skill = appRuntime.learnedSkills.ownerRollback(p.name, p.version);
+      publishMemoryState();
+      return { ok: true, skill };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipc.handle("memory:delete-learned-skill", (p) => {
+    if (isMemoryBlockedIncognito()) {
+      return { ok: false, error: "Learned skills cannot be deleted in Incognito." };
+    }
+    const ok = appRuntime.learnedSkills.remove(p.name);
     publishMemoryState();
     return { ok };
   });
@@ -3524,7 +3865,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     const vp = sourceTab.getViewportBounds();
     const wsSettings = store.getSettings(sourceTab.workspaceId);
     const theme = wsSettings.theme === "light" ? "light" : "dark";
-    const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
+    const accentHex = resolveAccentHex(wsSettings, "#8b5cf6");
     void autofillPopover.show(
       sourceTab.id,
       {
@@ -3828,7 +4169,7 @@ function createAppWindow(shellState: DesktopShellState): void {
         const wsId = active?.workspaceId || store.getWorkspaces().activeWorkspaceId;
         const wsSettings = store.getSettings(wsId);
         const theme = wsSettings.theme === "light" ? "light" : "dark";
-        const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
+        const accentHex = resolveAccentHex(wsSettings, "#8b5cf6");
         let origin = rawUrl;
         let host = "Vizzard Page";
         let protocol: "https" | "http" | "internal" = "internal";
@@ -4296,10 +4637,24 @@ function createAppWindow(shellState: DesktopShellState): void {
   ipcMain.on("vizzard:form-dirty", onFormDirtyFromTab);
   ipcMain.on("vizzard:keystroke-sound", onKeystrokeSoundFromTab);
   ipcMain.on("vizzard:popover-action", onPopoverAction);
+  const onNativeBlockerInterceptedFromTab = (
+    event: Electron.IpcMainEvent,
+    payload: { kind?: string } | undefined,
+  ) => {
+    const tab = tabPool.findTabByWebContents(event.sender);
+    if (tab && typeof payload?.kind === "string") {
+      tab.agentDOM.recordNativeBlockerIntercepted(payload.kind);
+    }
+  };
   ipcMain.on("vizzard:login-detected", onLoginDetectedFromTab);
+  ipcMain.on("vizzard:native-blocker-intercepted", onNativeBlockerInterceptedFromTab);
   ipcMain.on("vizzard:tab-pointerdown", onTabPointerDown);
   ipcMain.on("vizzard:tab-scrolled", onTabScrolled);
   mainWindow.once("closed", () => {
+    nativeTooltip.dispose();
+    windowPeek.close();
+    tabVideoPreviews.revokeAll();
+    ipcMain.removeListener("vizzard:native-blocker-intercepted", onNativeBlockerInterceptedFromTab);
     ipcMain.removeListener("vizzard:get-fingerprint-script", onGetFingerprintScriptFromTab);
     ipcMain.removeListener("vizzard:get-webmcp-script", onGetWebMcpScriptFromTab);
     ipcMain.removeListener("vizzard:peek-open", onPeekOpenFromTab);
@@ -4503,6 +4858,36 @@ function createAppWindow(shellState: DesktopShellState): void {
     await clearWorkspaceSessionData(p.workspaceId, app.getPath("userData"));
     return { ok: true };
   });
+  ipc.handle("workspaces:rename", (p) => {
+    const updated = store.renameWorkspace(p.workspaceId, p.name);
+    if (!updated) return { ok: false };
+    publishActiveWorkspaceData();
+    return { ok: true, workspace: updated };
+  });
+  ipc.handle("workspaces:duplicate", (p) => {
+    const source = store.getWorkspace(p.workspaceId);
+    if (!source) return { ok: false };
+    incognitoSelected = false;
+    const copy = store.createWorkspace(`${source.name} Copy`, source.accentHex);
+    store.syncWorkspaceSettingsAndData(source.id, copy.id);
+    tabPool.switchWorkspace(copy.id);
+    tabPool.createTab({ url: "vizzard://newtab", workspaceId: copy.id, focus: true });
+    publishActiveWorkspaceData();
+    return { ok: true, workspace: copy };
+  });
+  ipc.handle("workspaces:close-tabs", async (p) => {
+    const wsTabIds = tabPool.listTabs()
+      .filter((t) => t.workspaceId === p.workspaceId)
+      .map((t) => t.id);
+    for (const tabId of wsTabIds) {
+      await tabPool.closeTab(tabId);
+    }
+    if (p.workspaceId === getEffectiveWorkspaceId()) {
+      tabPool.createTab({ url: "vizzard://newtab", workspaceId: p.workspaceId, focus: true });
+    }
+    publishTabsAndAdblock();
+    return { ok: true, closed: wsTabIds.length };
+  });
   ipc.handle("workspaces:delete", async (p) => {
     const { ok, newActiveId } = store.deleteWorkspace(p.workspaceId);
     if (!ok) return { ok: false };
@@ -4525,6 +4910,442 @@ function createAppWindow(shellState: DesktopShellState): void {
     }
     publishActiveWorkspaceData();
     return { ok: true };
+  });
+
+  ipc.handle("routines:list", () => {
+    const wsId = getEffectiveWorkspaceId();
+    const routines = store.getSettings(wsId).routines ?? [];
+    return { routines };
+  });
+
+  ipc.handle("routines:save", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    const current = store.getSettings(wsId).routines ?? [];
+    const now = Date.now();
+    const incoming = p.routine;
+    const name = String(incoming.name || "").trim().slice(0, 120);
+    const prompt = String(incoming.prompt || "").trim().slice(0, 12_000);
+    if (!name || !prompt) {
+      return { ok: false, error: "Routine name and instructions are required." };
+    }
+    const existingIdx = incoming.id ? current.findIndex((r) => r.id === incoming.id) : -1;
+    const existing = existingIdx >= 0 ? current[existingIdx] : undefined;
+    const baseCommand = slugifyRoutineCommand(incoming.command || name);
+    let command = baseCommand;
+    let suffix = 2;
+    while (
+      current.some(
+        (r, idx) =>
+          idx !== existingIdx && r.command.toLowerCase() === command.toLowerCase(),
+      )
+    ) {
+      command = `${baseCommand}-${suffix++}`;
+    }
+    const saved: RoutineRecord = {
+      id: existing?.id || incoming.id || `rtn-${crypto.randomUUID().slice(0, 8)}`,
+      name,
+      command,
+      description: String(incoming.description || "").trim().slice(0, 280),
+      prompt,
+      schedule: incoming.schedule ?? existing?.schedule ?? "manual",
+      ...(incoming.timeOfDay?.trim()
+        ? { timeOfDay: incoming.timeOfDay.trim().slice(0, 10) }
+        : existing?.timeOfDay
+          ? { timeOfDay: existing.timeOfDay }
+          : {}),
+      ...(typeof incoming.dayOfWeek === "number"
+        ? { dayOfWeek: Math.max(0, Math.min(6, Math.round(incoming.dayOfWeek))) }
+        : typeof existing?.dayOfWeek === "number"
+          ? { dayOfWeek: existing.dayOfWeek }
+          : {}),
+      enabled: incoming.enabled ?? existing?.enabled ?? true,
+      category: incoming.category ?? existing?.category ?? "custom",
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      ...(existing?.lastRunAt ? { lastRunAt: existing.lastRunAt } : {}),
+      runCount: existing?.runCount ?? 0,
+    };
+    const next = [...current];
+    if (existingIdx >= 0) {
+      next[existingIdx] = saved;
+    } else {
+      next.unshift(saved);
+    }
+    store.updateSettings({ routines: next }, wsId);
+    store.flushSync();
+    publishActiveWorkspaceData();
+    return { ok: true, routine: saved, routines: next };
+  });
+
+  ipc.handle("routines:delete", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    const current = store.getSettings(wsId).routines ?? [];
+    const next = current.filter((r) => r.id !== p.id);
+    store.updateSettings({ routines: next }, wsId);
+    store.flushSync();
+    publishActiveWorkspaceData();
+    return { ok: true, routines: next };
+  });
+
+  ipc.handle("routines:run", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    const current = store.getSettings(wsId).routines ?? [];
+    const idx = current.findIndex((r) => r.id === p.id);
+    if (idx < 0) return { ok: false, error: "Routine not found." };
+    const now = Date.now();
+    const target = current[idx]!;
+    const updatedRoutine: RoutineRecord = {
+      ...target,
+      lastRunAt: now,
+      runCount: (target.runCount || 0) + 1,
+      updatedAt: now,
+    };
+    const next = [...current];
+    next[idx] = updatedRoutine;
+    store.updateSettings({ routines: next }, wsId);
+    publishActiveWorkspaceData();
+
+    const targetTabId = p.tabId || tabPool.getActiveTab()?.id;
+    const admitted = appRuntime.workAdmission.run(
+      () => aiLoop.sendUserMessage(`/routine ${updatedRoutine.command}`, targetTabId),
+      { lane: "interactive" },
+    );
+    return { ok: true, started: Boolean(admitted), routine: updatedRoutine };
+  });
+
+  ipc.handle("profile:complete-welcome-story", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    const raw = p.profile ?? ({} as OwnerCompanionProfile);
+    const cleanField = (val: unknown, max = 320): string =>
+      typeof val === "string" ? val.trim().replace(/\s+/g, " ").slice(0, max) : "";
+
+    const cleanedProfile: OwnerCompanionProfile = {
+      ownerName: cleanField(raw.ownerName, 80),
+      companionName: cleanField(raw.companionName, 40),
+      roleOrWork: cleanField(raw.roleOrWork, 240),
+      primaryGoals: cleanField(raw.primaryGoals, 300),
+      communicationStyle: cleanField(raw.communicationStyle, 200),
+      workingHours: cleanField(raw.workingHours, 160),
+      preferredTools: cleanField(raw.preferredTools, 260),
+      favoriteTopics: cleanField(raw.favoriteTopics, 260),
+      autonomyPreference: cleanField(raw.autonomyPreference, 200),
+      boundaries: cleanField(raw.boundaries, 300),
+      completedAt: Date.now(),
+    };
+
+    const nextSettings = store.updateSettings(
+      {
+        welcomeStoryCompleted: true,
+        ...(cleanedProfile.companionName
+          ? { companionName: cleanedProfile.companionName }
+          : {}),
+        ownerProfile: cleanedProfile,
+      },
+      wsId,
+    );
+
+    const savedMemoryCount = (() => {
+      if (p.skipped || isMemoryBlockedIncognito()) return 0;
+      const notes: Array<{
+        area: "about" | "preferences" | "routines" | "lessons";
+        slug: string;
+        title: string;
+        text: string;
+      }> = [];
+      if (cleanedProfile.ownerName) {
+        notes.push({
+          area: "about",
+          slug: "welcome-owner-name",
+          title: "Owner Name",
+          text: `The user's name is ${cleanedProfile.ownerName}. Address them respectfully as ${cleanedProfile.ownerName}.`,
+        });
+      }
+      if (cleanedProfile.companionName) {
+        notes.push({
+          area: "preferences",
+          slug: "welcome-companion-name",
+          title: "Assigned Companion Name",
+          text: `The user named their browser companion "${cleanedProfile.companionName}" in this workspace. Introduce yourself formally as ${cleanedProfile.companionName}.`,
+        });
+      }
+      if (cleanedProfile.roleOrWork) {
+        notes.push({
+          area: "about",
+          slug: "welcome-role-work",
+          title: "Role & Profession",
+          text: `What the user does: ${cleanedProfile.roleOrWork}.`,
+        });
+      }
+      if (cleanedProfile.primaryGoals) {
+        notes.push({
+          area: "about",
+          slug: "welcome-primary-goals",
+          title: "Workspace Goals",
+          text: `Primary goals in this workspace: ${cleanedProfile.primaryGoals}.`,
+        });
+      }
+      if (cleanedProfile.communicationStyle) {
+        notes.push({
+          area: "preferences",
+          slug: "welcome-communication-style",
+          title: "Communication Style",
+          text: `Preferred communication style: ${cleanedProfile.communicationStyle}.`,
+        });
+      }
+      if (cleanedProfile.workingHours) {
+        notes.push({
+          area: "routines",
+          slug: "welcome-working-hours",
+          title: "Peak Focus Hours",
+          text: `Working rhythm and peak hours: ${cleanedProfile.workingHours}.`,
+        });
+      }
+      if (cleanedProfile.preferredTools) {
+        notes.push({
+          area: "preferences",
+          slug: "welcome-preferred-tools",
+          title: "Daily Tools & Platforms",
+          text: `Tools and platforms used daily: ${cleanedProfile.preferredTools}.`,
+        });
+      }
+      if (cleanedProfile.favoriteTopics) {
+        notes.push({
+          area: "about",
+          slug: "welcome-favorite-topics",
+          title: "Tracked Topics & Interests",
+          text: `Topics and industries the user tracks closely: ${cleanedProfile.favoriteTopics}.`,
+        });
+      }
+      if (cleanedProfile.autonomyPreference) {
+        notes.push({
+          area: "preferences",
+          slug: "welcome-autonomy-preference",
+          title: "Autonomy Preference",
+          text: `Preferred level of autonomy on routine tasks: ${cleanedProfile.autonomyPreference}.`,
+        });
+      }
+      if (cleanedProfile.boundaries) {
+        notes.push({
+          area: "lessons",
+          slug: "welcome-personal-boundaries",
+          title: "Personal Rules & Boundaries",
+          text: `Rules and boundaries to always respect: ${cleanedProfile.boundaries}.`,
+        });
+      }
+      let saved = 0;
+      for (const note of notes) {
+        const res = appRuntime.memoryService.addManual({
+          area: note.area,
+          slug: note.slug,
+          title: note.title,
+          text: note.text,
+          status: "stated",
+        });
+        if (!res.error) saved += 1;
+      }
+      return saved;
+    })();
+
+    store.flushSync();
+    publishActiveWorkspaceData();
+    publishMemoryState();
+    return {
+      ok: true,
+      settings: nextSettings,
+      savedMemoryCount,
+    };
+  });
+
+  const upsertWorkspaceArtifact = (
+    input: {
+      filePath: string;
+      fileName: string;
+      previewUrl: string;
+      sizeBytes?: number;
+      sourceTool?: string;
+      title?: string;
+      description?: string;
+    },
+    workspaceId?: string,
+  ): UserArtifactRecord | null => {
+    const wsId = workspaceId ?? getEffectiveWorkspaceId();
+    if (isIncognitoWorkspace(wsId)) return null;
+    const current = store.getSettings(wsId).artifacts ?? [];
+    const now = Date.now();
+    const normalizedPath = path.resolve(input.filePath);
+    const existingIdx = current.findIndex(
+      (a) => path.resolve(a.filePath).toLowerCase() === normalizedPath.toLowerCase(),
+    );
+    const existing = existingIdx >= 0 ? current[existingIdx] : undefined;
+    const kind = classifyArtifactKind(input.fileName, input.sourceTool);
+    const cleanTitle =
+      input.title?.trim() ||
+      existing?.title ||
+      input.fileName.replace(/\.[^.]+$/, "").replace(/[-_]+/g, " ").trim() ||
+      input.fileName;
+    const record: UserArtifactRecord = {
+      id: existing?.id || `art-${crypto.randomUUID().slice(0, 8)}`,
+      title: cleanTitle.slice(0, 140),
+      fileName: input.fileName,
+      filePath: normalizedPath,
+      previewUrl: input.previewUrl,
+      kind,
+      mimeType: inferArtifactMimeType(input.fileName),
+      ...(typeof input.sizeBytes === "number" ? { sizeBytes: input.sizeBytes } : existing?.sizeBytes !== undefined ? { sizeBytes: existing.sizeBytes } : {}),
+      ...(input.description?.trim()
+        ? { description: input.description.trim().slice(0, 300) }
+        : existing?.description
+          ? { description: existing.description }
+          : {}),
+      sourceTool: input.sourceTool || existing?.sourceTool || "create_file",
+      pinned: existing?.pinned ?? false,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    const next = [...current];
+    if (existingIdx >= 0) next[existingIdx] = record;
+    else next.unshift(record);
+    store.updateSettings({ artifacts: next }, wsId);
+    store.flushSync();
+    publishActiveWorkspaceData();
+    return record;
+  };
+
+  aiLoop.setOnArtifactCreated?.((created) => {
+    upsertWorkspaceArtifact({
+      filePath: created.filePath,
+      fileName: created.fileName,
+      previewUrl: created.previewUrl,
+      sizeBytes: created.sizeBytes,
+      sourceTool: created.sourceTool,
+    });
+  });
+
+  ipc.handle("artifacts:list", () => {
+    const wsId = getEffectiveWorkspaceId();
+    const list = store.getSettings(wsId).artifacts ?? [];
+    return {
+      artifacts: list.map((a) => ({
+        ...a,
+        exists: fs.existsSync(a.filePath),
+      })),
+    };
+  });
+
+  ipc.handle("artifacts:create", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    if (isIncognitoWorkspace(wsId)) {
+      return { ok: false, error: "Artifacts cannot be saved in Incognito." };
+    }
+    const rawName = String(p.fileName || "artifact.html").trim();
+    const ext = path.extname(rawName).toLowerCase() || ".html";
+    const targetPath = resolveSafeOutputFilePath({
+      fileName: rawName,
+      defaultExt: ext,
+    });
+    const content = String(p.content ?? "");
+    fs.writeFileSync(targetPath, content, "utf8");
+    const stat = fs.statSync(targetPath);
+    const previewUrl = buildReaderUrl(targetPath);
+    const saved = upsertWorkspaceArtifact(
+      {
+        title: String(p.title || "").trim() || path.basename(targetPath),
+        fileName: path.basename(targetPath),
+        filePath: targetPath,
+        previewUrl,
+        sizeBytes: stat.size,
+        description: p.description,
+        sourceTool: "user-studio",
+      },
+      wsId,
+    );
+    if (p.openPreview && saved) {
+      const targetUrl =
+        saved.kind === "website" ? pathToFileURL(saved.filePath).href : saved.previewUrl;
+      tabPool.createTab({ url: targetUrl, workspaceId: wsId, focus: true });
+    }
+    return {
+      ok: true,
+      artifact: saved,
+      artifacts: store.getSettings(wsId).artifacts ?? [],
+    };
+  });
+
+  ipc.handle("artifacts:read", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    const list = store.getSettings(wsId).artifacts ?? [];
+    const found = list.find((a) => a.id === p.id);
+    if (!found) return { ok: false, error: "Artifact not found." };
+    if (!fs.existsSync(found.filePath)) {
+      return { ok: false, error: "File no longer exists on disk." };
+    }
+    const textKinds = new Set(["website", "markdown", "code", "file"]);
+    if (!textKinds.has(found.kind) && !found.fileName.toLowerCase().endsWith(".csv")) {
+      return { ok: true, artifact: found, isBinary: true, content: "" };
+    }
+    const raw = fs.readFileSync(found.filePath, "utf8");
+    return {
+      ok: true,
+      artifact: found,
+      isBinary: false,
+      content: raw.slice(0, 262_144),
+      truncated: raw.length > 262_144,
+    };
+  });
+
+  ipc.handle("artifacts:open", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    const list = store.getSettings(wsId).artifacts ?? [];
+    const found = list.find((a) => a.id === p.id);
+    if (!found) return { ok: false, error: "Artifact not found." };
+    if (p.mode === "folder") {
+      if (fs.existsSync(found.filePath)) {
+        shell.showItemInFolder(found.filePath);
+      }
+      return { ok: true };
+    }
+    const targetUrl =
+      p.mode === "reader"
+        ? found.previewUrl
+        : found.kind === "website"
+          ? pathToFileURL(found.filePath).href
+          : found.previewUrl;
+    tabPool.createTab({ url: targetUrl, workspaceId: wsId, focus: true });
+    return { ok: true, url: targetUrl };
+  });
+
+  ipc.handle("artifacts:toggle-pin", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    const list = store.getSettings(wsId).artifacts ?? [];
+    const next = list.map((a) =>
+      a.id === p.id ? { ...a, pinned: !a.pinned, updatedAt: Date.now() } : a,
+    );
+    store.updateSettings({ artifacts: next }, wsId);
+    store.flushSync();
+    publishActiveWorkspaceData();
+    return { ok: true, artifacts: next };
+  });
+
+  ipc.handle("artifacts:delete", (p) => {
+    const wsId = getEffectiveWorkspaceId();
+    const list = store.getSettings(wsId).artifacts ?? [];
+    const found = list.find((a) => a.id === p.id);
+    if (p.deleteFile && found && fs.existsSync(found.filePath)) {
+      try {
+        const downloadsRoot = path.resolve(app.getPath("downloads"));
+        const resolved = path.resolve(found.filePath);
+        if (resolved.toLowerCase().startsWith(downloadsRoot.toLowerCase())) {
+          fs.unlinkSync(resolved);
+        }
+      } catch {
+        // Ignore file delete errors
+      }
+    }
+    const next = list.filter((a) => a.id !== p.id);
+    store.updateSettings({ artifacts: next }, wsId);
+    store.flushSync();
+    publishActiveWorkspaceData();
+    return { ok: true, artifacts: next };
   });
 
   ipc.handle("search:suggest", (p) => fetchSearchSuggestions(p.query, p.engine));
@@ -4550,18 +5371,47 @@ function createAppWindow(shellState: DesktopShellState): void {
     return { bookmarks };
   });
   ipc.handle("import:detect-browsers", () => detectInstalledBrowsers());
-  ipc.handle("import:from-browser", (p) => {
+  ipc.handle("import:from-browser", async (p) => {
     const sources = detectInstalledBrowsers();
     const match = sources.find((s) => s.id === p.sourceId);
     if (!match) {
       return { bookmarksAdded: 0, passwordsAdded: 0, sourceName: p.sourceId, error: "Browser profile not found." };
     }
     try {
-      const raw = fs.readFileSync(match.path, "utf8");
-      const items = parseChromiumBookmarksJson(raw);
-      const { added, bookmarks } = store.importBookmarks(items);
+      const bundle = await runBrowserImportInWorker({
+        sourceId: match.id,
+        sourceName: match.name,
+        engine: match.engine ?? "chromium",
+        profileDir: match.profileDir ?? path.dirname(match.path),
+        bookmarksPath: match.engine === "firefox" ? undefined : match.path,
+        includeBookmarks: true,
+        includeHistory: true,
+        includeOpenTabs: true,
+        includeZoom: true,
+        historyLimit: 5_000,
+      });
+      const { added, bookmarks } = store.importBookmarks(bundle.bookmarks);
+      let historyAdded = 0;
+      for (const h of bundle.history.slice(0, 2_000)) {
+        try {
+          store.recordHistory(h.url, h.title);
+          historyAdded += 1;
+        } catch {
+          // Skip invalid or duplicate entries
+        }
+      }
+      if (added > 0 || historyAdded > 0) {
+        onboardingChecklist.syncSignals({ importedBrowserData: true });
+      }
       ipc.publishState("bookmarks.state", { bookmarks });
-      return { bookmarksAdded: added, passwordsAdded: 0, sourceName: match.name };
+      return {
+        bookmarksAdded: added,
+        historyAdded,
+        openTabsFound: bundle.openTabs.length,
+        siteZoomCount: Object.keys(bundle.siteZoom).length,
+        passwordsAdded: 0,
+        sourceName: match.name,
+      };
     } catch (err) {
       return {
         bookmarksAdded: 0,
@@ -4684,7 +5534,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     const wsId = active?.workspaceId || store.getWorkspaces().activeWorkspaceId;
     const wsSettings = store.getSettings(wsId);
     const theme = wsSettings.theme === "light" ? "light" : "dark";
-    const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
+    const accentHex = resolveAccentHex(wsSettings, "#8b5cf6");
 
     let origin = rawUrl;
     let host = "Vizzard Page";
@@ -4736,7 +5586,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     const wsId = tabPool.getActiveTab()?.workspaceId || getEffectiveWorkspaceId();
     const wsSettings = store.getSettings(wsId);
     const theme = wsSettings.theme === "light" ? "light" : "dark";
-    const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
+    const accentHex = resolveAccentHex(wsSettings, "#8b5cf6");
     const isIncog = IS_INCOGNITO_PROCESS || isIncognitoWorkspace(wsId) || Boolean(p.isIncognito);
 
     const enrichCached = (items: typeof p.items) =>
@@ -4836,8 +5686,8 @@ function createAppWindow(shellState: DesktopShellState): void {
     const wsId = snap?.workspaceId || getEffectiveWorkspaceId();
     const wsSettings = store.getSettings(wsId);
     const theme = wsSettings.theme === "light" ? "light" : "dark";
-    const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
-    const accentSecondaryHex = ACCENT_SECONDARY_HEX_MAP[wsSettings.accentPreset] || "#c084fc";
+    const accentHex = resolveAccentHex(wsSettings, "#8b5cf6");
+    const accentSecondaryHex = resolveAccentSecondaryHex(wsSettings, "#c084fc");
     const url = snap?.url || "vizzard://newtab";
     const isInternal = active ? active.isInternalPage() : true;
     const isSecure = url.startsWith("https://");
@@ -4888,7 +5738,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     const wsId = snap?.workspaceId || getEffectiveWorkspaceId();
     const wsSettings = store.getSettings(wsId);
     const theme = wsSettings.theme === "light" ? "light" : "dark";
-    const accentHex = ACCENT_HEX_MAP[wsSettings.accentPreset] || "#8b5cf6";
+    const accentHex = resolveAccentHex(wsSettings, "#8b5cf6");
     const vpnWs = vpnManager.getWorkspaceStatus(wsId);
     const vpnUiStatus: ToolsNotchState["vpnStatus"] =
       vpnWs.phase === "connected"
@@ -5001,8 +5851,11 @@ function createAppWindow(shellState: DesktopShellState): void {
     return { ok: true };
   });
   ipc.handle("history:clear", (p) => {
-    const history = store.clearHistory(undefined, p);
-    ipc.publishState("history.state", { history });
+    const { workspaceId, ...opts } = p;
+    const history = store.clearHistory(workspaceId, opts);
+    if (!workspaceId || workspaceId === getEffectiveWorkspaceId()) {
+      ipc.publishState("history.state", { history });
+    }
     return { history };
   });
   ipc.handle("storage:inspect", () => {
@@ -6055,6 +6908,28 @@ function createAppWindow(shellState: DesktopShellState): void {
     if (typeof safePatch.adblockEnabled === "boolean") {
       adblock.setEnabled(safePatch.adblockEnabled);
     }
+    if (typeof safePatch.activityMemoryEnabled === "boolean") {
+      appRuntime.activityMemory?.setEnabled(safePatch.activityMemoryEnabled);
+    }
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      (safePatch.theme !== undefined ||
+        safePatch.accentPreset !== undefined ||
+        safePatch.customAccentHex !== undefined)
+    ) {
+      const nextTokens = computeVizzardThemeTokens({
+        theme: updated.theme,
+        accentPreset: updated.accentPreset,
+        customAccentHex: updated.customAccentHex,
+        isIncognito: IS_INCOGNITO_PROCESS,
+      });
+      try {
+        mainWindow.setBackgroundColor(nextTokens.chromeHex);
+      } catch {
+        // Ignore if native window is tearing down
+      }
+    }
     if (safePatch.mobileEmulation !== undefined) {
       tabPool.applyMobileEmulationToWorkspace(activeWsId);
       // Reload the active tab so new viewport/touch settings take effect immediately
@@ -6093,6 +6968,15 @@ function createAppWindow(shellState: DesktopShellState): void {
   });
 
   ipc.handle("chat:send", (p) => {
+    const slash = parseLeadingSlashCommand(p.prompt || "");
+    if (slash) {
+      onboardingChecklist.syncSignals({
+        hasRunSkill: true,
+        ...(slash.command === "compare" || slash.command === "subagents"
+          ? { hasUsedParallelResearch: true }
+          : {}),
+      });
+    }
     const admitted = appRuntime.workAdmission.run(
       () => aiLoop.sendUserMessage(p.prompt, p.tabId, { attachments: p.attachments }),
       { lane: "interactive" },
@@ -6125,7 +7009,7 @@ function createAppWindow(shellState: DesktopShellState): void {
       return [];
     }
     for (const fp of result.filePaths) approveReadPath(fp);
-    return ingestAttachmentPaths(result.filePaths);
+    return await ingestAttachmentPathsAsync(result.filePaths);
   });
   ipc.handle("chat:ingest-paths", async (p) => {
     const rawPaths = Array.isArray(p.paths) ? p.paths.slice(0, 12) : [];
@@ -6160,7 +7044,7 @@ function createAppWindow(shellState: DesktopShellState): void {
         approved.push(canonical);
       }
     }
-    return ingestAttachmentPaths(approved);
+    return await ingestAttachmentPathsAsync(approved);
   });
   ipc.handle("chat:steer", (p) => {
     aiLoop.steer(p.instruction);
@@ -6709,11 +7593,23 @@ function createAppWindow(shellState: DesktopShellState): void {
   ipc.publishState("ytmusic.state", { isOpen: false });
   publishMemoryState();
 
+  let lastBrowseCalendarDay = new Date().toDateString();
   const browseTimeInterval = setInterval(() => {
+    const currentDay = new Date().toDateString();
+    if (currentDay !== lastBrowseCalendarDay) {
+      lastBrowseCalendarDay = currentDay;
+      publishBrowseTime();
+    }
     if (tabPool) tabPool.tickBrowseTime();
   }, 5000);
 
+  mainWindow.on("focus", () => {
+    tabPool?.resumeBrowseTime();
+    publishBrowseTime();
+  });
+
   mainWindow.on("blur", () => {
+    tabPool?.pauseBrowseTime();
     tabHoverPreview.hide();
     hideTopNotches(false);
     autofillPopover.hide();
@@ -6721,6 +7617,7 @@ function createAppWindow(shellState: DesktopShellState): void {
     extensionPopup.hide();
   });
   mainWindow.on("minimize", () => {
+    tabPool?.pauseBrowseTime();
     if (isHtmlFullscreen || (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen())) {
       wasFullscreenBeforeMinimize = true;
     }
@@ -6754,6 +7651,45 @@ function createAppWindow(shellState: DesktopShellState): void {
         appUpdater.startAutoChecks();
         if (process.platform === "win32" && app.isPackaged) {
           void registerWindowsBrowserCapabilities(process.execPath);
+        }
+        const benchPrompt = (process.env.VIZZARD_BENCHMARK_PROMPT || "").trim();
+        if (benchPrompt) {
+          setTimeout(() => {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            const benchProvider = (process.env.VIZZARD_BENCHMARK_PROVIDER || "").trim();
+            const benchModel = (process.env.VIZZARD_BENCHMARK_MODEL || "").trim();
+            if (benchProvider || benchModel) {
+              const curSettings = store.getSettings();
+              store.updateSettings({
+                ai: {
+                  ...curSettings.ai,
+                  ...(benchProvider ? { provider: benchProvider as typeof curSettings.ai.provider } : {}),
+                  ...(benchModel ? { model: benchModel } : {}),
+                },
+              });
+            }
+            const tabs = tabPool.listTabs();
+            const activeTab =
+              tabs.find((t) => t.id === tabPool.getActiveTabId() && !t.isInternalPage()) ??
+              tabs.find((t) => !t.isInternalPage()) ??
+              tabs[0];
+            if (activeTab) {
+              tabPool.focusTab(activeTab.id);
+            }
+            const benchState = aiLoop.newChat ? aiLoop.newChat() : (aiLoop.clearSession(), aiLoop.getState());
+            recordLiveTraceEvent({
+              type: "run_start",
+              ts: new Date().toISOString(),
+              sessionId: benchState.sessionId,
+              prompt: benchPrompt,
+              provider: store.getSettings().ai.provider,
+              model: store.getSettings().ai.model,
+              permissionMode: store.getSettings().ai.permissionMode,
+              activeTabId: activeTab?.id,
+              activeTabUrl: activeTab?.currentUrl,
+            });
+            void aiLoop.sendUserMessage(benchPrompt, activeTab?.id);
+          }, 4_500);
         }
       }
     }, 120);

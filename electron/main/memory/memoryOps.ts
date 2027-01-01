@@ -65,7 +65,8 @@ export interface ApplyMemoryOpsResult {
 export function foldQuote(input: string): string {
   return (input || "")
     .normalize("NFD")
-    .replace(/\p{M}+/gu, "")
+    .replace(/[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]+/g, "")
+    .normalize("NFC")
     .replace(/[\u2018\u2019\u201A\u201B\u2032\u0060]/g, "'")
     .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
     .replace(/[\u2010-\u2015\u2212]/g, "-")
@@ -74,16 +75,30 @@ export function foldQuote(input: string): string {
     .trim();
 }
 
+const QUOTE_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "have", "what", "when", "where",
+  "which", "who", "how", "why", "are", "was", "were", "can", "will", "just", "about",
+  "into", "your", "you", "our", "out", "not", "but", "all", "any", "has", "had",
+  "work", "name", "home", "page", "site", "link", "open", "show", "tell", "give", "find",
+]);
+
 /**
  * Proves that `quote` appears verbatim (modulo NFD/diacritic/curly-quote/case/space folding)
- * inside the cited eligible owner message.
+ * inside the cited eligible owner message, rejecting single trivial/stopword 4-char tokens
+ * that could be abused by indirect webpage prompt injection.
  */
 export function verifyVerbatimQuote(quote: string | undefined, sourceMessageText: string | undefined): boolean {
   if (!quote || !sourceMessageText) return false;
   const fq = foldQuote(quote);
   const fm = foldQuote(sourceMessageText);
-  if (fq.length < 4 || !fm) return false;
-  return fm.includes(fq);
+  if (fq.length < 4 || !fm || !fm.includes(fq)) return false;
+  // Require either >= 8 folded characters OR >= 2 meaningful tokens OR non-ASCII (e.g. Hindi/CJK)
+  const hasNonAscii = /[^\x00-\x7f]/.test(fq);
+  if (!hasNonAscii && fq.length < 8) {
+    const tokens = (fq.match(/[a-z0-9]+/g) ?? []).filter((t) => !QUOTE_STOPWORDS.has(t));
+    if (tokens.length < 2) return false;
+  }
+  return true;
 }
 
 function findLiveByPath(tree: MemoryTree, targetPath: string): MemoryTreeEntry | undefined {

@@ -195,6 +195,7 @@ export const AgentRichText: React.FC<{ text: string }> = React.memo(({ text }) =
 
 export type ActionCategory =
   | "search"
+  | "memory"
   | "open"
   | "website"
   | "use_tab"
@@ -209,8 +210,17 @@ export type ActionCategory =
 
 export function classifyStepCategory(name: string): ActionCategory | null {
   const n = name.toLowerCase();
-  if (n === "send_message") return null;
-  if (n === "web_search" || n === "memory_search" || n === "history_search" || n === "public_search") {
+  if (n === "send_message" || n === "task_journal" || n === "load_tools") return null;
+  if (
+    n === "memory_search" ||
+    n === "memory_save" ||
+    n === "memory_forget" ||
+    n === "history_search" ||
+    n === "session_rag_search"
+  ) {
+    return "memory";
+  }
+  if (n === "web_search" || n === "public_search") {
     return "search";
   }
   if (n === "tab_open" || n === "tab_navigate") return "open";
@@ -225,7 +235,16 @@ export function classifyStepCategory(name: string): ActionCategory | null {
   ) {
     return "create";
   }
-  if (n === "save_workflow_script" || n === "run_workflow_script" || n === "list_workflow_scripts") {
+  if (
+    n === "save_workflow_script" ||
+    n === "run_workflow_script" ||
+    n === "list_workflow_scripts" ||
+    n === "mark_workflow_script" ||
+    n === "compile_semantic_recipe" ||
+    n === "list_semantic_recipes" ||
+    n === "run_semantic_recipe" ||
+    n === "patch_semantic_recipe_step"
+  ) {
     return "script";
   }
   if (
@@ -244,7 +263,9 @@ export function classifyStepCategory(name: string): ActionCategory | null {
   }
   if (n === "task") return "task";
   if (n === "ask_user" || n.startsWith("tab_request_")) return "handoff";
-  if (n === "save_agent_skill") return "skill";
+  if (n === "save_agent_skill" || n === "learn_procedure_skill" || n === "read_learned_skill") {
+    return "skill";
+  }
   if (n.startsWith("tab_")) return "use_tab";
   if (n.includes("search") || n.includes("find") || n.includes("query")) return "search";
   if (n.startsWith("create_")) return "create";
@@ -363,14 +384,23 @@ export function mergeConsecutiveAssistantMessages(
   const out: ChatMessageView[] = [];
   for (const msg of messages) {
     const prev = out[out.length - 1];
+    const sameJournalStep =
+      Boolean(prev?.journalStep?.stepId) &&
+      Boolean(msg.journalStep?.stepId) &&
+      prev.journalStep!.stepId === msg.journalStep!.stepId;
+    const journalBoundary =
+      Boolean(prev?.journalStep?.stepId) !== Boolean(msg.journalStep?.stepId) ||
+      (Boolean(prev?.journalStep?.stepId) &&
+        Boolean(msg.journalStep?.stepId) &&
+        prev.journalStep!.stepId !== msg.journalStep!.stepId);
     const prevIsMergeableStep =
       prev &&
       prev.role === "assistant" &&
       msg.role === "assistant" &&
       !prev.isAck &&
       !msg.isAck &&
-      !prev.text.trim() &&
-      !prev.presentation;
+      !prev.presentation &&
+      (sameJournalStep || (!journalBoundary && !prev.text.trim()));
     if (prevIsMergeableStep) {
       const combinedTools = [...(prev.toolCalls ?? []), ...(msg.toolCalls ?? [])];
       const combinedSubagents =
@@ -415,6 +445,12 @@ export function mergeConsecutiveAssistantMessages(
         ...msg,
         id: prev.id,
         timestamp: prev.timestamp,
+        ...(sameJournalStep
+          ? {
+              text: prev.text.trim() || msg.text,
+              journalStep: msg.journalStep ?? prev.journalStep,
+            }
+          : {}),
         ...(combinedThinking ? { thinkingText: combinedThinking } : {}),
         ...(combinedTools.length > 0 ? { toolCalls: combinedTools } : {}),
         ...(combinedSubagents ? { subagents: combinedSubagents } : {}),
@@ -549,7 +585,9 @@ function extractElementTargetName(tc: ToolCallLog): string | undefined {
     }
   }
   if (typeof tc.output === "string") {
-    const quoted = tc.output.match(/"([^"\r\n]{1,48})"/);
+    // Only inspect the action's own first status line — never scan into appended <untrusted_page_diff> blocks.
+    const firstLine = tc.output.split(/\r?\n/, 1)[0] ?? "";
+    const quoted = firstLine.match(/"([^"\r\n]{1,48})"/);
     if (quoted?.[1]) return quoted[1].trim();
   }
   if (typeof tc.input?.elementId === "string" && tc.input.elementId.trim()) {
@@ -872,6 +910,52 @@ export function formatToolActionDisplay(
   if (n === "external_mcp_servers") {
     return { label: "Checked connected apps" };
   }
+  if (n === "memory_search") {
+    const q = typeof tc.input?.query === "string" ? tc.input.query.trim() : "";
+    return { label: running ? "Searching memory" : "Searched memory", ...(q ? { targetPill: q.slice(0, 48) } : {}) };
+  }
+  if (n === "memory_save") {
+    const title = typeof tc.input?.title === "string" ? tc.input.title.trim() : "";
+    return { label: running ? "Saving memory" : "Saved memory", ...(title ? { targetPill: title.slice(0, 48) } : {}) };
+  }
+  if (n === "memory_forget") {
+    return { label: running ? "Archiving memory" : "Archived memory" };
+  }
+  if (n === "history_search") {
+    const q = typeof tc.input?.query === "string" ? tc.input.query.trim() : "";
+    return { label: running ? "Searching chat history" : "Searched chat history", ...(q ? { targetPill: q.slice(0, 48) } : {}) };
+  }
+  if (n === "session_rag_search") {
+    const q = typeof tc.input?.query === "string" ? tc.input.query.trim() : "";
+    return { label: running ? "Searching page index" : "Searched page index", ...(q ? { targetPill: q.slice(0, 48) } : {}) };
+  }
+  if (n === "learn_procedure_skill") {
+    const sn = typeof tc.input?.name === "string" ? tc.input.name.trim() : "";
+    return { label: running ? "Saving procedure" : "Saved procedure", ...(sn ? { targetPill: `/${sn}` } : {}) };
+  }
+  if (n === "read_learned_skill") {
+    const sn = typeof tc.input?.name === "string" ? tc.input.name.trim() : "";
+    return { label: running ? "Reading procedure" : "Read procedure", ...(sn ? { targetPill: `/${sn}` } : {}) };
+  }
+  if (n === "compile_semantic_recipe") {
+    const rn = typeof tc.input?.name === "string" ? tc.input.name.trim() : "";
+    return { label: running ? "Compiling recipe" : "Compiled recipe", ...(rn ? { targetPill: rn } : {}) };
+  }
+  if (n === "run_semantic_recipe") {
+    const rn = typeof tc.input?.name === "string" ? tc.input.name.trim() : "";
+    return { label: running ? "Replaying recipe" : "Replayed recipe", ...(rn ? { targetPill: rn } : {}) };
+  }
+  if (n === "patch_semantic_recipe_step") {
+    const rn = typeof tc.input?.name === "string" ? tc.input.name.trim() : "";
+    return { label: running ? "Self-healing recipe" : "Self-healed recipe", ...(rn ? { targetPill: rn } : {}) };
+  }
+  if (n === "list_semantic_recipes") {
+    return { label: "Checked saved recipes" };
+  }
+  if (n === "mark_workflow_script") {
+    const sn = typeof tc.input?.name === "string" ? tc.input.name.trim() : "";
+    return { label: "Updated workflow script", ...(sn ? { targetPill: sn } : {}) };
+  }
   if (n === "task") {
     return { label: "Updated background task" };
   }
@@ -891,6 +975,8 @@ export function formatGroupTitle(run: ActionGroupRun, tabs?: TabSnapshot[]): str
   switch (run.category) {
     case "search":
       return run.running ? "Searching the web" : "Searched the web";
+    case "memory":
+      return run.running ? "Checking memory" : count > 1 ? "Used memory" : formatToolActionDisplay(first, tabs).label;
     case "open":
       return run.running
         ? count > 1
@@ -940,7 +1026,7 @@ export function formatGroupTitle(run: ActionGroupRun, tabs?: TabSnapshot[]): str
     case "handoff":
       return "Requested user input";
     case "skill":
-      return "Saved agent skill";
+      return count > 1 ? `Used skills (${count})` : formatToolActionDisplay(first, tabs).label;
     case "subagents":
       return run.running ? "Running subagents" : "Ran subagents";
     default: {
@@ -1934,6 +2020,7 @@ export const AgentMessageCard: React.FC<{
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
   const [expandedRunKeys, setExpandedRunKeys] = useState<Record<string, boolean>>({});
   const [copiedReply, setCopiedReply] = useState(false);
+  const [journalTreeOverride, setJournalTreeOverride] = useState<boolean | null>(null);
 
   useEffect(() => {
     if (!message.streaming) return;
@@ -2032,6 +2119,112 @@ export const AgentMessageCard: React.FC<{
   const showConversationTabPreview =
     effectiveTabPreviews.length > 0 &&
     (isActiveWork || effectiveTabPreviews.some((p) => Boolean(p.screenshotDataUrl)));
+
+  if (message.journalStep) {
+    const jStep = message.journalStep;
+    const isStepRunning = jStep.status === "running" || hasRunningTool || hasRunningSubagent || Boolean(message.streaming);
+    const isTreeOpen = journalTreeOverride !== null ? journalTreeOverride : isStepRunning;
+    const actionCount = filteredToolCalls.length + (message.subagents?.length ?? 0);
+    const stepHeading = trimmedText || jStep.title;
+    const hasExpandableContent = actionCount > 0 || Boolean(jStep.lastError && jStep.status !== "done");
+    const statusClass =
+      jStep.status === "done"
+        ? "is-done"
+        : jStep.status === "unfinished" || jStep.status === "failed"
+          ? "is-unfinished"
+          : "is-running";
+
+    return (
+      <div className="agent-msg-row assistant">
+        <div className="agent-journal-step-wrap">
+          <div
+            className={`agent-reply-cloud agent-journal-step-cloud ${statusClass} ${hasExpandableContent ? "is-clickable" : ""}`}
+            onClick={() => {
+              if (!hasExpandableContent) return;
+              setJournalTreeOverride((prev) => (prev === null ? !isTreeOpen : !prev));
+            }}
+          >
+            <span className={`agent-journal-status-dot ${statusClass}`} aria-hidden="true">
+              {jStep.status === "done" ? <IconCheck size={9} /> : null}
+            </span>
+            <span className="agent-journal-step-heading">{stepHeading}</span>
+            {hasExpandableContent && (
+              <button
+                type="button"
+                className={`agent-journal-chevron-btn ${isTreeOpen ? "is-open" : ""}`}
+                aria-expanded={isTreeOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setJournalTreeOverride((prev) => (prev === null ? !isTreeOpen : !prev));
+                }}
+                title={isTreeOpen ? "Hide actions" : "Show actions"}
+              >
+                {actionCount > 0 && <span className="agent-journal-action-count">{actionCount}</span>}
+                <IconChevronDown size={12} />
+              </button>
+            )}
+          </div>
+
+          {isTreeOpen && hasExpandableContent && (
+            <div className="agent-journal-step-tree">
+              {jStep.lastError && jStep.status !== "done" && (
+                <div className="agent-journal-step-note is-error">
+                  {jStep.lastError}
+                </div>
+              )}
+              {message.subagents && message.subagents.length > 0 && (
+                <SubagentBranchTree
+                  subagents={message.subagents}
+                  compact={compact}
+                  tabs={tabs}
+                  onFocusTab={onFocusTab}
+                  onCloseTab={onCloseTab}
+                  onStopSubagent={onStopSubagent}
+                />
+              )}
+              {showTraceSection && (
+                <div className="trace-live-wrap">
+                  <ExecutionTraceMatrix
+                    toolCalls={filteredToolCalls}
+                    compact={compact}
+                    tabs={tabs}
+                    onFocusTab={onFocusTab}
+                    expandedKeys={expandedRunKeys}
+                    onToggleExpand={(runKey) =>
+                      setExpandedRunKeys((prev) => ({
+                        ...prev,
+                        [runKey]: !prev[runKey],
+                      }))
+                    }
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {message.presentation && (
+            <GenerativeCardView card={message.presentation} onFocusTab={onFocusTab} />
+          )}
+
+          {message.createdFiles && message.createdFiles.length > 0 && (
+            <CreatedFilesAttachmentList
+              files={message.createdFiles}
+              onFocusTab={onFocusTab}
+            />
+          )}
+
+          {showConversationTabPreview && (
+            <ConversationTabPreviewCard
+              previews={effectiveTabPreviews}
+              live={isActiveWork}
+              tabs={tabs}
+              onFocusTab={onFocusTab}
+            />
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="agent-msg-row assistant">
@@ -2212,8 +2405,76 @@ export const LiveTabPreviewDock: React.FC<{
   onFocusTab?: (tabId?: string, url?: string) => void;
 }> = ({ preview, running = false, onFocusTab }) => {
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [liveStreamActive, setLiveStreamActive] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const tabId = preview?.tabId;
 
-  if (!preview?.screenshotDataUrl) return null;
+  useEffect(() => {
+    if (!running || !tabId) {
+      setLiveStreamActive(false);
+      return;
+    }
+    const api = (window as unknown as {
+      vizzardAPI?: {
+        invoke: (ch: string, p: unknown) => Promise<{ ok?: boolean; lease?: { mediaSourceId?: string } }>;
+      };
+    }).vizzardAPI;
+    if (!api?.invoke || !navigator.mediaDevices?.getUserMedia) return;
+
+    let cancelled = false;
+    let activeStream: MediaStream | null = null;
+    let renewTimer: ReturnType<typeof setInterval> | null = null;
+
+    void api
+      .invoke("preview:request-lease", { tabId })
+      .then(async (res) => {
+        const sourceId = res?.ok ? res.lease?.mediaSourceId : undefined;
+        if (cancelled || !sourceId) return;
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            mandatory: {
+              chromeMediaSource: "tab",
+              chromeMediaSourceId: sourceId,
+              maxWidth: 1280,
+              maxHeight: 720,
+              maxFrameRate: 15,
+            },
+          } as unknown as MediaTrackConstraints,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        activeStream = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          void videoRef.current.play().catch(() => {});
+        }
+        setLiveStreamActive(true);
+        renewTimer = setInterval(() => {
+          void api.invoke("preview:renew-lease", { tabId }).catch(() => {});
+        }, 12_000);
+      })
+      .catch(() => {
+        if (!cancelled) setLiveStreamActive(false);
+      });
+
+    return () => {
+      cancelled = true;
+      if (renewTimer) clearInterval(renewTimer);
+      if (activeStream) {
+        activeStream.getTracks().forEach((t) => t.stop());
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+      setLiveStreamActive(false);
+      void api.invoke("preview:revoke-lease", { tabId }).catch(() => {});
+    };
+  }, [running, tabId]);
+
+  if (!preview || (!preview.screenshotDataUrl && !liveStreamActive)) return null;
 
   let displayHost = "Live tab";
   if (preview.url) {
@@ -2259,11 +2520,21 @@ export const LiveTabPreviewDock: React.FC<{
             onClick={() => setLightboxOpen(true)}
             title="Expand live tab snapshot"
           >
-            <img
-              src={preview.screenshotDataUrl}
-              alt={preview.title || displayHost}
+            <video
+              ref={videoRef}
+              autoPlay
+              muted
+              playsInline
               className="live-tab-preview-img"
+              style={{ display: liveStreamActive ? "block" : "none" }}
             />
+            {!liveStreamActive && preview.screenshotDataUrl && (
+              <img
+                src={preview.screenshotDataUrl}
+                alt={preview.title || displayHost}
+                className="live-tab-preview-img"
+              />
+            )}
           </button>
         </div>
       </div>

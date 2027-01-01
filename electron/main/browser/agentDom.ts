@@ -115,6 +115,7 @@ export type AutoScreenshotReason =
   | "sparse_ax"
   | "canvas_dominant"
   | "iframe_dominant"
+  | "visual_content_image"
   | "visual_prompt";
 
 export interface AutoScreenshotDecisionInput {
@@ -127,6 +128,10 @@ export interface AutoScreenshotDecisionInput {
   prompt?: string;
   /** When true (selector-scoped reads), skip sparse_ax auto-screenshots unless visual/canvas triggers. */
   isScoped?: boolean;
+  /** Largest viewport-area ratio of any visible unlabeled content <img> (width>=140, height>=100). */
+  unlabeledImageRatio?: number;
+  /** Visible body text length for distinguishing visual-centric pages (quizzes, photos, charts) from long articles. */
+  textLength?: number;
 }
 
 export function promptRequestsVisualInspection(prompt: string | undefined): boolean {
@@ -185,6 +190,13 @@ export function shouldAutoCaptureScreenshot(
   if (maxIframeRatio >= 0.35) {
     return { capture: true, reason: "iframe_dominant" };
   }
+  if (
+    !input.isScoped &&
+    (input.unlabeledImageRatio ?? 0) >= 0.06 &&
+    (input.textLength ?? 0) < 600
+  ) {
+    return { capture: true, reason: "visual_content_image" };
+  }
   if (!input.isScoped && controlCount < 5) {
     return { capture: true, reason: "sparse_ax" };
   }
@@ -195,6 +207,8 @@ export interface ScreenshotCaptureOptions {
   selector?: string;
   rect?: { x: number; y: number; width: number; height: number };
   annotate?: boolean;
+  /** Refresh live DOM interactive elements before annotating so Set-of-Mark badges never use stale refs. Defaults to true. */
+  refreshRefs?: boolean;
 }
 
 export interface ScreenshotMarkEntry {
@@ -496,7 +510,33 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
     store.set(fallbackKey, el);
     const sensitive = isSensitiveInput(el);
     const role = opts.forceRole || el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? 'textbox' : tag);
-    const rawName = el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('placeholder') || el.innerText || el.textContent || '';
+    const inferFallbackName = (node) => {
+      const attrs = ['data-tooltip', 'data-tip', 'data-label', 'data-title', 'data-action', 'data-testid'];
+      for (const a of attrs) {
+        const v = (node.getAttribute(a) || '').trim();
+        if (v) return v.replace(/[-_]+/g, ' ');
+      }
+      const descId = (node.getAttribute('aria-describedby') || '').trim().split(/\\s+/)[0];
+      if (descId) {
+        const descEl = document.getElementById(descId);
+        const dt = (descEl && (descEl.innerText || descEl.textContent) || '').trim();
+        if (dt) return dt;
+      }
+      const img = node.querySelector && node.querySelector('img[alt]');
+      if (img && (img.getAttribute('alt') || '').trim()) return img.getAttribute('alt').trim();
+      const svgTitle = node.querySelector && node.querySelector('svg title');
+      if (svgTitle && (svgTitle.textContent || '').trim()) return svgTitle.textContent.trim();
+      const iconEl = node.querySelector && node.querySelector('svg, i, [class*="icon"]');
+      if (iconEl) {
+        const cls = typeof iconEl.className === 'string' ? iconEl.className : (iconEl.getAttribute && iconEl.getAttribute('class')) || '';
+        const m = cls.match(/(?:lucide|fa|bi|ri|ti|icon|heroicon|tabler)-([a-z0-9-]{2,28})/i);
+        if (m && m[1]) return m[1].replace(/-/g, ' ');
+        const iconTestId = (iconEl.getAttribute && (iconEl.getAttribute('data-icon') || iconEl.getAttribute('data-testid'))) || '';
+        if (iconTestId.trim()) return iconTestId.trim().replace(/[-_]+/g, ' ');
+      }
+      return '';
+    };
+    const rawName = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('placeholder') || el.innerText || el.textContent || '').trim() || inferFallbackName(el);
     const val = (tag === 'input' || tag === 'textarea' || tag === 'select') && !sensitive ? (el.value ?? '') : '';
     const selectOptions = tag === 'select' && el.options
       ? Array.from(el.options).slice(0, 12).map((o) => {
@@ -560,7 +600,20 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
       const style = getComputedStyle(el);
       const textVal = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
       const childCount = el.children ? el.children.length : 0;
-      const isCursorClick = style.cursor === 'pointer' && childCount <= 18 && textVal.length > 0 && rectValid(el);
+      const elRect = el.getBoundingClientRect();
+      const isIconOnlyClick =
+        style.cursor === 'pointer' &&
+        childCount <= 6 &&
+        !textVal &&
+        elRect.width >= 16 &&
+        elRect.width <= 96 &&
+        elRect.height >= 16 &&
+        elRect.height <= 96 &&
+        Boolean(el.querySelector('svg, img, i')) &&
+        !(el.closest && el.closest('button, a[href], [role="button"]'));
+      const isCursorClick =
+        (style.cursor === 'pointer' && childCount <= 18 && textVal.length > 0 && rectValid(el)) ||
+        isIconOnlyClick;
       const isOverflowScroller = (canScrollX && (style.overflowX === 'auto' || style.overflowX === 'scroll' || style.overflowX === 'overlay')) || (canScrollY && (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay'));
       if (!isCursorClick && !isOverflowScroller) continue;
       const parts = [];
@@ -641,11 +694,28 @@ function buildReadonlyDomSnapshotScript(scopeSelector?: string): string {
   }
   const bodyText = clip(rawBodyText, 12000);
   const visibleFoldedText = (visibleNameChunks.length ? visibleNameChunks.join(' ') : rawBodyText.toLowerCase()).replace(/\\s+/g, ' ');
+  let unlabeledImageRatio = 0;
+  try {
+    const vpArea = Math.max(1, window.innerWidth * window.innerHeight);
+    for (const img of document.querySelectorAll('img')) {
+      if (!isElementVisible(img)) continue;
+      const r = img.getBoundingClientRect();
+      if (r.width < 140 || r.height < 100 || r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) continue;
+      const alt = (img.getAttribute('alt') || '').trim().toLowerCase();
+      const genericAlt = !alt || /^(image|photo|picture|img|thumbnail|avatar|banner|icon|slide|question)$/.test(alt);
+      if (!genericAlt) continue;
+      const visW = Math.max(0, Math.min(window.innerWidth, r.right) - Math.max(0, r.left));
+      const visH = Math.max(0, Math.min(window.innerHeight, r.bottom) - Math.max(0, r.top));
+      const ratio = (visW * visH) / vpArea;
+      if (ratio > unlabeledImageRatio) unlabeledImageRatio = ratio;
+    }
+  } catch {}
   return {
     elements,
     hiddenControlNames,
     visibleFoldedText: visibleFoldedText.slice(0, 24000),
     domElementsTruncated: elements.length >= 360,
+    unlabeledImageRatio,
     focused,
     bodyText,
     bodyTextLength: rawBodyText.length,
@@ -750,6 +820,37 @@ export class AgentDomService {
   private lastScreenshotCrop: { x: number; y: number; width: number; height: number } | null = null;
   private lastScreenshotMarks = new Map<number, ScreenshotMarkEntry>();
   private fileChooserInterceptEnabled = false;
+  private responseCaptureActive = false;
+  private responseCaptureOrigin = "";
+  private responseCapturePathPrefix = "";
+  private responseCaptureUnsub: (() => void) | null = null;
+  private responseCaptureTtlTimer: ReturnType<typeof setTimeout> | null = null;
+  private nativeBlockerNotices: Array<{ kind: string; at: number }> = [];
+  private capturedResponses: Array<{
+    requestId: string;
+    url: string;
+    method: string;
+    status: number;
+    mimeType: string;
+    capturedAt: number;
+    operationName?: string;
+    jsonKeys?: string[];
+    bodyPreview?: string;
+    truncated?: boolean;
+    authOrRateLimit?: boolean;
+    failedReason?: string;
+  }> = [];
+  private readonly pendingResponseMeta = new Map<
+    string,
+    {
+      url: string;
+      method: string;
+      status: number;
+      mimeType: string;
+      authOrRateLimit: boolean;
+      operationName?: string;
+    }
+  >();
 
   getLastScreenshotViewport(): { width: number; height: number } | null {
     return this.lastScreenshotViewport ? { ...this.lastScreenshotViewport } : null;
@@ -1581,7 +1682,7 @@ export class AgentDomService {
     }
     const located = (await withTimeout(
       this.host.webContents.executeJavaScript(
-        `(() => {
+        `(async () => {
           const textQ = ${JSON.stringify((query.text ?? "").replace(/\s+/g, " ").trim().toLowerCase())};
           const selQ = ${JSON.stringify((query.selector ?? "").trim())};
           const roleQ = ${JSON.stringify((query.role ?? "").trim().toLowerCase())};
@@ -1622,7 +1723,16 @@ export class AgentDomService {
               if (!root.querySelectorAll) continue;
               try {
                 for (const el of root.querySelectorAll(selQ)) {
-                  if (isVisible(el)) candidates.push({ el, score: 100 });
+                  if (!isVisible(el)) continue;
+                  if (textQ) {
+                    const aria = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    const ownText = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    if (!aria.includes(textQ) && !ownText.includes(textQ)) continue;
+                    const exact = aria === textQ || ownText === textQ;
+                    candidates.push({ el, score: exact ? 140 : 115 });
+                  } else {
+                    candidates.push({ el, score: 100 });
+                  }
                 }
               } catch {}
             }
@@ -1707,7 +1817,11 @@ export class AgentDomService {
 
           if (candidates.length === 0) return { found: false, matchCount: 0, x: 0, y: 0, width: 0, height: 0, label: '' };
           const picked = candidates[Math.min(wantedIndex, candidates.length - 1)].el;
-          picked.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          const r0 = picked.getBoundingClientRect();
+          if (r0.top < 48 || r0.bottom > window.innerHeight - 24 || r0.left < 0 || r0.right > window.innerWidth) {
+            picked.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+          }
           const r = picked.getBoundingClientRect();
           let hitX = Math.round(r.left + r.width / 2);
           let hitY = Math.round(r.top + r.height / 2);
@@ -1780,6 +1894,7 @@ export class AgentDomService {
   }
 
   dispose(): void {
+    this.stopResponseCapture();
     this.refs.clear();
     this.refVersions.clear();
     this.differ.reset();
@@ -1988,10 +2103,20 @@ export class AgentDomService {
       const regionY = cropRect ? cropRect.y : 0;
       const regionW = cropRect ? cropRect.width : vpW;
       const regionH = cropRect ? cropRect.height : vpH;
-      let candidates = [...this.refs.values()].filter(
-        (e) => e.controlBox && e.controlBox.width >= 4 && e.controlBox.height >= 4,
+      let candidates: SemanticRefEntry[] = [];
+      let totalVisibleCandidates = 0;
+      // Preserve live cross-origin iframe refs (from CDP AXTree) so embedded widgets/forms/Stripe iframes
+      // keep their clickable Set-of-Mark badges even after main-frame DOM rescan.
+      const prevSubframeRefs = [...this.refs.values()].filter(
+        (e) =>
+          (Boolean(e.sessionId) || (Boolean(e.frameId) && e.frameId !== "main")) &&
+          e.controlBox &&
+          e.controlBox.width >= 4 &&
+          e.controlBox.height >= 4,
       );
-      if (candidates.length === 0) {
+      // Always rescan live DOM elements unless caller (e.g. readPage) JUST populated this.refs
+      // in this exact call — guarantees Set-of-Mark badges reflect 100% of elements currently on screen.
+      if (opts.refreshRefs !== false && typeof wc.executeJavaScript === "function") {
         const snap = (await withTimeout(
           wc.executeJavaScript(buildReadonlyDomSnapshotScript(), true),
           2500,
@@ -2002,33 +2127,122 @@ export class AgentDomService {
             tag: string;
             role?: string;
             name?: string;
+            disabled?: boolean;
+            isPortalOption?: boolean;
+            inViewport?: boolean;
             bounds: { x: number; y: number; width: number; height: number };
           }>;
         } | null;
-        if (Array.isArray(snap?.elements)) {
-          candidates = snap.elements.slice(0, 80).map((el, i) => ({
-            ref: el.fallbackKey || `@m${i + 1}`,
-            version: i + 1,
-            frameId: "main",
-            loaderId: "",
-            role: el.role || el.tag,
-            name: el.name ?? "",
-            controlBox: el.bounds,
-            fallbackKey: el.fallbackKey,
-          }));
+        if (Array.isArray(snap?.elements) && snap.elements.length > 0) {
+          const hasVisibleIframe = snap.elements.some((el) => el.tag === "iframe");
+          this.refs.clear();
+          this.refVersions.clear();
+          this.refSequence += 1;
+          const nextVer = this.refSequence;
+          const mainFrameCandidates = snap.elements
+            .filter((el) => el.bounds && el.bounds.width >= 4 && el.bounds.height >= 4)
+            .slice(0, 140)
+            .map((el, i) => {
+              const ref = `@e${i + 1}`;
+              const entry: SemanticRefEntry = {
+                ref,
+                version: nextVer,
+                frameId: "main",
+                loaderId: "",
+                role: el.role || el.tag,
+                name: el.name ?? "",
+                ...(el.disabled ? { disabled: true } : {}),
+                controlBox: el.bounds,
+                fallbackKey: el.fallbackKey,
+              };
+              this.refs.set(ref, entry);
+              this.refVersions.set(ref, nextVer);
+              return entry;
+            });
+          candidates = [...mainFrameCandidates];
+          if (hasVisibleIframe && prevSubframeRefs.length > 0) {
+            let subIdx = mainFrameCandidates.length;
+            for (const sub of prevSubframeRefs.slice(0, 30)) {
+              subIdx += 1;
+              const ref = `@e${subIdx}`;
+              const entry: SemanticRefEntry = { ...sub, ref, version: nextVer };
+              this.refs.set(ref, entry);
+              this.refVersions.set(ref, nextVer);
+              candidates.push(entry);
+            }
+          }
         }
+      }
+      if (candidates.length === 0) {
+        candidates = [...this.refs.values()].filter(
+          (e) => e.controlBox && e.controlBox.width >= 4 && e.controlBox.height >= 4,
+        );
       }
 
       const collected: ScreenshotMarkEntry[] = [];
-      for (const entry of candidates) {
-        if (collected.length >= 60) break;
+      // Dynamic viewport-balanced prioritization:
+      // 1) Main-body actionable controls (buttons/inputs/selects/tabs, y >= 64) never get starved by dense top navbars,
+      // 2) Real semantic controls take precedence over generic inner spans/divs,
+      // 3) Up to 80 crisp deduplicated in-viewport marks.
+      const isPrimaryControlRole = (role: string) =>
+        /^(button|textbox|searchbox|combobox|checkbox|radio|switch|tab|menuitem|option|select|input|textarea|slider)$/i.test(
+          role,
+        );
+      const isLinkRole = (role: string) => /^(link|a)$/i.test(role);
+      const scoreCandidate = (e: SemanticRefEntry): number => {
+        const b = e.controlBox;
+        if (!b) return -1;
+        const inMainBody = b.y >= 64;
+        if (isPrimaryControlRole(e.role)) return inMainBody ? 40 : 30;
+        if (isLinkRole(e.role)) return inMainBody ? 24 : 14;
+        if (e.role === "clickable") return inMainBody ? 20 : 12;
+        return inMainBody ? 8 : 4;
+      };
+      const inRegionCandidates = candidates.filter((entry) => {
         const b = entry.controlBox;
-        if (!b || b.width <= 0 || b.height <= 0) continue;
+        if (!b || b.width <= 0 || b.height <= 0) return false;
         const visL = Math.max(regionX, b.x);
         const visT = Math.max(regionY, b.y);
         const visR = Math.min(regionX + regionW, b.x + b.width);
         const visB = Math.min(regionY + regionH, b.y + b.height);
-        if (visR <= visL + 2 || visB <= visT + 2) continue;
+        return visR > visL + 2 && visB > visT + 2;
+      });
+      totalVisibleCandidates = inRegionCandidates.length;
+      // On dense pages (>80 controls), prioritize main-body primary controls so top navbars never starve content;
+      // on normal/cropped pages (<=80), preserve natural DOM order (only prioritizing semantic controls over generic wrappers).
+      const orderedCandidates =
+        inRegionCandidates.length > 80
+          ? [...inRegionCandidates].sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
+          : [...inRegionCandidates].sort(
+              (a, b) =>
+                Number(isPrimaryControlRole(b.role) || isLinkRole(b.role)) -
+                Number(isPrimaryControlRole(a.role) || isLinkRole(a.role)),
+            );
+      for (const entry of orderedCandidates) {
+        if (collected.length >= 80) break;
+        const b = entry.controlBox!;
+        const visL = Math.max(regionX, b.x);
+        const visT = Math.max(regionY, b.y);
+        const visR = Math.min(regionX + regionW, b.x + b.width);
+        const visB = Math.min(regionY + regionH, b.y + b.height);
+        const rx = Math.round(b.x);
+        const ry = Math.round(b.y);
+        const rw = Math.round(b.width);
+        const rh = Math.round(b.height);
+        // Deduplicate inner nested boxes (e.g. <span>/<div> inside an already-marked <button>)
+        const isNestedDuplicate = collected.some((prev) => {
+          const pb = prev.box;
+          const insidePrev =
+            rx >= pb.x - 4 &&
+            ry >= pb.y - 4 &&
+            rx + rw <= pb.x + pb.width + 4 &&
+            ry + rh <= pb.y + pb.height + 4;
+          if (!insidePrev) return false;
+          // Keep genuinely smaller independent controls inside a large container (>3x larger)
+          const areaRatio = (rw * rh) / Math.max(1, pb.width * pb.height);
+          return areaRatio >= 0.25 || !(isPrimaryControlRole(entry.role) || isLinkRole(entry.role));
+        });
+        if (isNestedDuplicate) continue;
         collected.push({
           mark: collected.length + 1,
           elementId: entry.ref,
@@ -2037,13 +2251,14 @@ export class AgentDomService {
           centerX: Math.round((visL + visR) / 2),
           centerY: Math.round((visT + visB) / 2),
           box: {
-            x: Math.round(b.x),
-            y: Math.round(b.y),
-            width: Math.round(b.width),
-            height: Math.round(b.height),
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
           },
         });
       }
+      void totalVisibleCandidates;
 
       if (collected.length > 0) {
         marks = collected;
@@ -2062,11 +2277,12 @@ export class AgentDomService {
             box.style.cssText = 'position:fixed;left:' + it.b.x + 'px;top:' + it.b.y + 'px;width:' + it.b.width + 'px;height:' + it.b.height + 'px;border:2px solid ' + c + ';box-sizing:border-box;border-radius:3px;';
             const tag = document.createElement('span');
             tag.textContent = String(it.n);
-            tag.style.cssText = 'position:absolute;left:-2px;top:' + (it.b.y >= 16 ? '-16px' : '0px') + ';background:' + c + ';color:#fff;font:700 11px/14px ui-monospace,monospace;padding:0 4px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,0.45);';
+            const tagTop = it.b.y >= 18 ? '-16px' : (it.b.height + 2) + 'px';
+            tag.style.cssText = 'position:absolute;left:-2px;top:' + tagTop + ';background:' + c + ';color:#fff;font:700 11px/14px ui-monospace,monospace;padding:0 4px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,0.45);';
             box.appendChild(tag);
             root.appendChild(box);
           }
-          (document.body || document.documentElement).appendChild(root);
+          (document.documentElement || document.body).appendChild(root);
         })()`;
         if (this.cdp.isAttached()) {
           const ctx = await this.cdp.evalInOverlayWorld(overlayExpr).catch(() => null);
@@ -2346,6 +2562,7 @@ export class AgentDomService {
           hiddenControlNames?: string[];
           visibleFoldedText?: string;
           domElementsTruncated?: boolean;
+          unlabeledImageRatio?: number;
           scroll?: { x: number; y: number; maxX: number; maxY: number };
           viewport?: { width: number; height: number; deviceScaleFactor: number };
         } | null;
@@ -2597,20 +2814,34 @@ export class AgentDomService {
             viewport,
             prompt: opts.promptHint,
             isScoped: Boolean(scopeSelector),
+            unlabeledImageRatio: domSnippet?.unlabeledImageRatio,
+            textLength: textWithNotice.length,
           });
           shouldShot = decision.capture;
           autoScreenshotReason = decision.reason;
         }
+        const hasUnlabeledIconButtons =
+          elements.filter((e) => !e.name && (e.tag === "button" || e.role === "button")).length >= 2;
         const shot = shouldShot
-          ? await this.captureScreenshotWithHiddenFallback(signal)
+          ? await this.captureScreenshotWithHiddenFallback(
+              signal,
+              hasUnlabeledIconButtons ? { annotate: true, refreshRefs: false } : undefined,
+            )
           : null;
+        const marksNote =
+          shot?.marks && shot.marks.length > 0
+            ? `\n[Annotated screenshot marks (#N matches @eN): ${shot.marks
+                .slice(0, 16)
+                .map((m) => `#${m.mark}=${m.elementId}${m.name ? `("${m.name.slice(0, 24)}")` : ""}`)
+                .join(", ")}]`
+            : "";
 
         return {
           url: safeUrl,
           title: safeTitle,
           loaderId,
           summaryLines: summaryWithNotice ? summaryWithNotice.split("\n") : [],
-          formattedSnapshot: summaryWithNotice,
+          formattedSnapshot: `${summaryWithNotice}${marksNote}`,
           ...(opts.diff ? { diffResult } : {}),
           truncated: clipped.truncated || elementsCapped,
           elements,
@@ -2848,10 +3079,10 @@ export class AgentDomService {
     this.assertActive(signal);
     const dist = Math.hypot(targetX - start.x, targetY - start.y);
     const steps =
-      dist < 8
+      dist < 16
         ? 1
-        : Math.min(8, Math.max(3, opts.steps ?? Math.ceil(dist / 130)));
-    const stepDelayMs = dist < 8 ? 8 : Math.min(14, Math.max(6, Math.round(45 / steps)));
+        : Math.min(4, Math.max(2, opts.steps ?? Math.ceil(dist / 260)));
+    const stepDelayMs = dist < 16 ? 4 : Math.min(8, Math.max(4, Math.round(24 / steps)));
 
     for (let i = 1; i <= steps; i += 1) {
       this.assertActive(signal);
@@ -2929,15 +3160,15 @@ export class AgentDomService {
   async waitForClickSettle(
     urlBefore: string,
     opts: { maxWaitMs?: number; navMaxWaitMs?: number; quietMs?: number; signal?: AbortSignal } = {},
-  ): Promise<{ navigated: boolean; domMutated: boolean }> {
+  ): Promise<{ navigated: boolean; domMutated: boolean; stillUpdating?: boolean }> {
     this.assertActive(opts.signal);
     const wc = this.host.webContents;
     if (wc.isDestroyed() || typeof wc.executeJavaScript !== "function") {
       return { navigated: false, domMutated: false };
     }
-    const maxWaitMs = Math.max(80, Math.min(1_200, Math.round(opts.maxWaitMs ?? 420)));
-    const navMaxWaitMs = Math.max(maxWaitMs, Math.min(2_000, Math.round(opts.navMaxWaitMs ?? 950)));
-    const quietMs = Math.max(40, Math.min(250, Math.round(opts.quietMs ?? 100)));
+    const maxWaitMs = Math.max(60, Math.min(2_000, Math.round(opts.maxWaitMs ?? 900)));
+    const navMaxWaitMs = Math.max(maxWaitMs, Math.min(2_200, Math.round(opts.navMaxWaitMs ?? 1_500)));
+    const quietMs = Math.max(35, Math.min(250, Math.round(opts.quietMs ?? 65)));
     const settleStartedAt = Date.now();
     const inflightDataIds = new Set<string>();
     const unsubscribeNet = this.cdp.isAttached()
@@ -2969,10 +3200,44 @@ export class AgentDomService {
             let done = false;
             let domMutated = false;
             let navExtended = false;
+            let shellExtended = false;
+            let lastStructuralAddAt = 0;
             let quietTimer;
             let hardTimer;
             let obs;
             const lastStylePulse = new WeakMap();
+            const countMainBodyNamedControls = () => {
+              let cnt = 0;
+              try {
+                const nodes = document.querySelectorAll('button:not([disabled]), a[href], input:not([type="hidden"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), [role="button"]:not([aria-disabled="true"])');
+                for (let i = 0; i < nodes.length && i < 160; i++) {
+                  const el = nodes[i];
+                  const r = el.getBoundingClientRect();
+                  if (r.width < 12 || r.height < 12 || r.bottom <= 64 || r.top >= window.innerHeight) continue;
+                  const lbl = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '').trim();
+                  if (lbl.length > 0) cnt += 1;
+                }
+              } catch {}
+              return cnt;
+            };
+            const hasMainBodyNamedControl = () => countMainBodyNamedControls() > 0;
+            const hasRunningEntranceAnim = () => {
+              try {
+                if (typeof document.getAnimations !== 'function') return false;
+                const anims = document.getAnimations();
+                for (let i = 0; i < anims.length; i++) {
+                  const a = anims[i];
+                  if (!a || a.playState !== 'running') continue;
+                  const timing = a.effect && typeof a.effect.getTiming === 'function' ? a.effect.getTiming() : null;
+                  if (timing && timing.iterations === Infinity) continue;
+                  // Ignore tiny overlay animations
+                  const tgt = a.effect && a.effect.target;
+                  if (tgt && isOverlay(tgt)) continue;
+                  return true;
+                }
+              } catch {}
+              return false;
+            };
             const isOverlay = (node) => {
               const el = node && node.nodeType === 1 ? node : node && node.parentElement;
               if (!el || !el.closest) return false;
@@ -2997,34 +3262,124 @@ export class AgentDomService {
               }
               return true;
             };
-            const finish = () => {
+            const isPageInActiveTransition = () => {
+              try {
+                if (typeof document.getAnimations === 'function') {
+                  const anims = document.getAnimations();
+                  for (let i = 0; i < anims.length; i++) {
+                    const a = anims[i];
+                    if (a && a.playState === 'running') {
+                      const timing = a.effect && typeof a.effect.getTiming === 'function' ? a.effect.getTiming() : null;
+                      if (!timing || timing.iterations !== Infinity) return true;
+                    }
+                  }
+                }
+                if (document.querySelector('[aria-busy="true"], [role="progressbar"], progress, button[disabled]')) {
+                  return true;
+                }
+              } catch {}
+              return false;
+            };
+            let pollTimer;
+            const cleanupTimers = () => {
+              if (quietTimer) clearTimeout(quietTimer);
+              if (hardTimer) clearTimeout(hardTimer);
+              if (pollTimer) clearInterval(pollTimer);
+            };
+            const finish = (hitDeadline = false) => {
               if (done) return;
               const navigatedNow = location.href !== startUrl;
               const bodyLen = document.body && document.body.innerText ? document.body.innerText.trim().length : 0;
               if (!navExtended && navigatedNow && (document.readyState !== 'complete' || bodyLen < 40)) {
                 navExtended = true;
                 if (hardTimer) clearTimeout(hardTimer);
-                hardTimer = setTimeout(() => { done = true; try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true }); }, Math.max(120, navMaxMs - maxMs));
+                hardTimer = setTimeout(() => { done = true; cleanupTimers(); try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true, stillUpdating: true }); }, Math.max(120, navMaxMs - maxMs));
                 if (quietTimer) clearTimeout(quietTimer);
-                quietTimer = setTimeout(() => { done = true; try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true }); }, Math.max(quietMs, 140));
+                quietTimer = setTimeout(() => { done = true; cleanupTimers(); try { obs?.disconnect(); } catch {} resolve({ navigated: true, domMutated: true, stillUpdating: false }); }, Math.max(quietMs, 140));
+                return;
+              }
+              // Dynamic content-aware micro-stability gate:
+              // 1) If click mutated DOM into a loading/countdown shell with zero enabled main-body controls yet, OR
+              // 2) If new elements / finite entrance animations (staggered buttons, cards, dropdowns) are STILL actively entering:
+              // wait dynamically until element count & entrance animations stabilize for ~280ms (capped at 5.2s)
+              // so the LLM never receives a half-rendered frame with missing buttons.
+              const needsStaggerSettle =
+                domMutated &&
+                !hitDeadline &&
+                (hasRunningEntranceAnim() || (lastStructuralAddAt > 0 && Date.now() - lastStructuralAddAt < 280));
+              if (!shellExtended && (domMutated || navigatedNow) && (!hasMainBodyNamedControl() || needsStaggerSettle)) {
+                shellExtended = true;
+                let idleTicksWithoutTransition = 0;
+                let stableControlsTicks = 0;
+                let prevCtrlCount = countMainBodyNamedControls();
+                if (hardTimer) clearTimeout(hardTimer);
+                hardTimer = setTimeout(() => {
+                  done = true;
+                  cleanupTimers();
+                  try { obs?.disconnect(); } catch {}
+                  resolve({ navigated: location.href !== startUrl, domMutated: true, stillUpdating: true });
+                }, 5200);
+                if (quietTimer) clearTimeout(quietTimer);
+                pollTimer = setInterval(() => {
+                  if (done) return;
+                  const curCount = countMainBodyNamedControls();
+                  const animActive = hasRunningEntranceAnim();
+                  const recentlyAdded = lastStructuralAddAt > 0 && Date.now() - lastStructuralAddAt < 260;
+                  if (curCount > 0) {
+                    if (curCount === prevCtrlCount && !animActive && !recentlyAdded) {
+                      stableControlsTicks += 1;
+                      // Controls present AND count unchanged AND entrance animations finished for ~300ms -> settled!
+                      if (stableControlsTicks >= 2) {
+                        done = true;
+                        cleanupTimers();
+                        try { obs?.disconnect(); } catch {}
+                        resolve({ navigated: location.href !== startUrl, domMutated: true, stillUpdating: false });
+                        return;
+                      }
+                    } else {
+                      prevCtrlCount = curCount;
+                      stableControlsTicks = 0;
+                    }
+                    return;
+                  }
+                  prevCtrlCount = 0;
+                  stableControlsTicks = 0;
+                  if (isPageInActiveTransition()) {
+                    idleTicksWithoutTransition = 0;
+                  } else {
+                    idleTicksWithoutTransition += 1;
+                    // Truly static page (e.g. canvas game) with no animations/busy indicators: exit cleanly after ~600ms
+                    if (idleTicksWithoutTransition >= 4) {
+                      done = true;
+                      cleanupTimers();
+                      try { obs?.disconnect(); } catch {}
+                      resolve({ navigated: location.href !== startUrl, domMutated: true, stillUpdating: false });
+                    }
+                  }
+                }, 150);
                 return;
               }
               done = true;
-              if (quietTimer) clearTimeout(quietTimer);
-              if (hardTimer) clearTimeout(hardTimer);
+              cleanupTimers();
               try { obs?.disconnect(); } catch {}
-              resolve({ navigated: navigatedNow, domMutated: domMutated || navigatedNow });
+              resolve({ navigated: navigatedNow, domMutated: domMutated || navigatedNow, stillUpdating: Boolean(hitDeadline && domMutated) });
             };
             const bump = () => {
+              if (shellExtended) {
+                return;
+              }
               if (quietTimer) clearTimeout(quietTimer);
-              quietTimer = setTimeout(finish, quietMs);
+              quietTimer = setTimeout(() => finish(false), quietMs);
             };
-            hardTimer = setTimeout(finish, maxMs);
+            hardTimer = setTimeout(() => finish(true), maxMs);
             try {
               obs = new MutationObserver((mutations) => {
                 for (const m of mutations) {
                   if (isMeaningfulMutation(m)) {
                     domMutated = true;
+                    if (m.type === 'childList' && m.addedNodes && m.addedNodes.length > 0) {
+                      lastStructuralAddAt = Date.now();
+                    }
                     bump();
                     break;
                   }
@@ -3052,25 +3407,26 @@ export class AgentDomService {
           })`,
           true,
         ),
-        navMaxWaitMs + 350,
+        Math.max(navMaxWaitMs, 5_600) + 400,
         "clickSettle",
       ).catch(() => null);
 
       const base = settled && typeof settled === "object"
-        ? (settled as { navigated?: boolean; domMutated?: boolean })
-        : { navigated: false, domMutated: false };
+        ? (settled as { navigated?: boolean; domMutated?: boolean; stillUpdating?: boolean })
+        : { navigated: false, domMutated: false, stillUpdating: false };
       if ((base.navigated || base.domMutated) && inflightDataIds.size > 0) {
-        const deadline = settleStartedAt + Math.max(navMaxWaitMs, 1_100);
+        const deadline = settleStartedAt + Math.min(navMaxWaitMs, 480);
         while (inflightDataIds.size > 0 && Date.now() < deadline && !opts.signal?.aborted) {
-          await new Promise((r) => setTimeout(r, 35));
+          await new Promise((r) => setTimeout(r, 25));
         }
         // Let the DOM paint any synchronous render after the XHR settles
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 25));
       }
       if (settled && typeof settled === "object") {
         return {
           navigated: Boolean(base.navigated),
           domMutated: Boolean(base.domMutated),
+          ...(base.stillUpdating ? { stillUpdating: true } : {}),
         };
       }
       return { navigated: false, domMutated: false };
@@ -3116,79 +3472,241 @@ export class AgentDomService {
                 : "Click";
 
       if (target.backendNodeId && this.cdp.isAttached()) {
-        const box = await this.cdp.scrollIntoViewAndGetBox(target.backendNodeId, {
-          sessionId: target.sessionId,
-          frameId: target.frameId,
-          signal: opts.signal,
-        });
-        if (!box) {
-          throw new BrowserTargetChangedError(
-            `Target ${target.ref} has no visible layout box.`,
-          );
-        }
-        target.controlBox = { x: box.x, y: box.y, width: box.width, height: box.height };
         const hasOffset = opts.offsetX !== undefined || opts.offsetY !== undefined;
-        const basePt = hasOffset
-          ? { x: box.centerX, y: box.centerY }
-          : this.computeVisibleBoxCenter(box, await this.getCssViewportSize(opts.signal));
-        const hitX = Math.round(basePt.x + (opts.offsetX ?? 0));
-        const hitY = Math.round(basePt.y + (opts.offsetY ?? 0));
-        if (!hasOffset && typeof this.cdp.verifyClickReceiver === "function") {
-          const check = await this.cdp.verifyClickReceiver(target.backendNodeId, hitX, hitY, {
-            sessionId: target.sessionId,
-            frameId: target.frameId,
-            signal: opts.signal,
-          });
-          if (check.blocked) {
-            return {
-              success: false,
-              message: check.reason || `Target ${target.ref} is blocked or disabled.`,
-            };
-          }
-        }
-        await this.animateCursorTo(hitX, hitY, clickLabel, opts.signal);
-        this.host.setAgentCursor({
-          x: hitX,
-          y: hitY,
-          label: clickLabel,
-          clicking: true,
-          visible: true,
-        });
-        let dialogNote = "";
-        try {
-          const outcome = await this.withControlPopupPassThrough(hitX, hitY, () =>
-            this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
-              button,
-              clickCount,
-              modifiers,
+        const supportsRichProbe =
+          !hasOffset && typeof this.cdp.findClickablePointForBackendNode === "function";
+
+        // Multi-attempt click pipeline:
+        // 1. Multi-alignment reveal (if-needed -> center -> start -> end) to clear sticky headers/footers.
+        // 2. 9-point hit probe + <label> proxy for hidden checkbox/radio + brief wait on pointer-events:none animations.
+        // 3. Animate live cursor to verified target, then run pre-dispatch anti-shift guard right before clicking.
+        // 4. Retry once if element shifted during cursor animation; use guarded DOM click+focus fallback for
+        //    contenteditable or non-interactive decorative overlays; never misfire onto an unrelated interactive control.
+        const maxClickAttempts = supportsRichProbe ? 2 : 1;
+        for (let attempt = 1; attempt <= maxClickAttempts; attempt += 1) {
+          this.assertActive(opts.signal);
+          let box: { x: number; y: number; width: number; height: number; centerX: number; centerY: number } | null = null;
+          let hitX = 0;
+          let hitY = 0;
+          let useDomFallback = false;
+          let probedLabel = "";
+
+          if (supportsRichProbe) {
+            const alignments: Array<undefined | "center" | "start" | "end"> = [
+              undefined,
+              "center",
+              "start",
+              "end",
+            ];
+            let lastProbe: Awaited<ReturnType<typeof this.cdp.findClickablePointForBackendNode>> | null = null;
+            let resolvedPoint: { x: number; y: number } | null = null;
+
+            for (const align of alignments) {
+              box = await this.cdp.scrollIntoViewAndGetBox(target.backendNodeId, {
+                sessionId: target.sessionId,
+                frameId: target.frameId,
+                ...(align ? { align } : {}),
+                signal: opts.signal,
+              });
+              // Brief retry loop when an element is mid-fade-in (pointer-events: none)
+              const pointerWaitDeadline = Date.now() + 450;
+              for (;;) {
+                const probe = await this.cdp.findClickablePointForBackendNode!(target.backendNodeId, {
+                  sessionId: target.sessionId,
+                  frameId: target.frameId,
+                  signal: opts.signal,
+                });
+                lastProbe = probe;
+                if (probe.label) probedLabel = probe.label;
+                if (probe.disabled || probe.fileInput) {
+                  return {
+                    success: false,
+                    message: probe.blocker || `Target ${target.ref} is disabled or cannot be clicked.`,
+                  };
+                }
+                if (probe.blocker === "unavailable") {
+                  // Transport/mock does not support Runtime.callFunctionOn on this node; fall back to box center.
+                  break;
+                }
+                if (probe.isClickable && probe.x !== null && probe.y !== null) {
+                  resolvedPoint = { x: probe.x, y: probe.y };
+                  if (probe.isContentEditable && button === "left" && clickCount === 1) {
+                    useDomFallback = true;
+                  }
+                  break;
+                }
+                if (probe.ignoresPointer && Date.now() < pointerWaitDeadline) {
+                  await new Promise((r) => setTimeout(r, 90));
+                  this.assertActive(opts.signal);
+                  continue;
+                }
+                break;
+              }
+              if (resolvedPoint) break;
+              if (lastProbe?.blocker === "detached" || lastProbe?.blocker === "unavailable") break;
+            }
+
+            if (!resolvedPoint) {
+              if (box && lastProbe?.blocker === "unavailable") {
+                const basePt = this.computeVisibleBoxCenter(
+                  box,
+                  await this.getCssViewportSize(opts.signal),
+                );
+                hitX = Math.round(basePt.x);
+                hitY = Math.round(basePt.y);
+              } else if (
+                box &&
+                button === "left" &&
+                clickCount === 1 &&
+                lastProbe &&
+                !lastProbe.disabled &&
+                !lastProbe.fileInput &&
+                !lastProbe.ignoresPointer &&
+                lastProbe.blocker !== "detached" &&
+                lastProbe.blockerInteractive === false &&
+                typeof this.cdp.clickAndFocusBackendNodeFallback === "function"
+              ) {
+                hitX = Math.round(box.centerX);
+                hitY = Math.round(box.centerY);
+                useDomFallback = true;
+              } else {
+                const blockerDesc = lastProbe?.ignoresPointer
+                  ? `Target ${target.ref} currently ignores pointer events (still animating/transitioning). Wait briefly and try again.`
+                  : lastProbe?.blocker === "detached"
+                    ? `Target ${target.ref} is no longer attached to the page. Re-read the page first.`
+                    : `Target ${target.ref} is covered by ${lastProbe?.blocker || "another element"} and could not be clicked safely. Close any overlapping overlay/drawer or inspect the page.`;
+                return { success: false, message: blockerDesc };
+              }
+            } else {
+              hitX = Math.round(resolvedPoint.x);
+              hitY = Math.round(resolvedPoint.y);
+            }
+          } else {
+            box = await this.cdp.scrollIntoViewAndGetBox(target.backendNodeId, {
+              sessionId: target.sessionId,
+              frameId: target.frameId,
               signal: opts.signal,
-            }),
-          );
-          if (outcome?.dialogOpened) {
-            dialogNote = ` [Dialog opened: ${outcome.dialogOpened.type} ${JSON.stringify(outcome.dialogOpened.message)} — call tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.]`;
+            });
+            if (!box) {
+              throw new BrowserTargetChangedError(
+                `Target ${target.ref} has no visible layout box.`,
+              );
+            }
+            const basePt = hasOffset
+              ? { x: box.centerX, y: box.centerY }
+              : this.computeVisibleBoxCenter(box, await this.getCssViewportSize(opts.signal));
+            hitX = Math.round(basePt.x + (opts.offsetX ?? 0));
+            hitY = Math.round(basePt.y + (opts.offsetY ?? 0));
+            if (!hasOffset && typeof this.cdp.verifyClickReceiver === "function") {
+              const check = await this.cdp.verifyClickReceiver(target.backendNodeId, hitX, hitY, {
+                sessionId: target.sessionId,
+                frameId: target.frameId,
+                signal: opts.signal,
+              });
+              if (check.blocked) {
+                return {
+                  success: false,
+                  message: check.reason || `Target ${target.ref} is blocked or disabled.`,
+                };
+              }
+            }
           }
-        } finally {
+
+          if (box) {
+            target.controlBox = { x: box.x, y: box.y, width: box.width, height: box.height };
+          }
+
+          await this.animateCursorTo(hitX, hitY, clickLabel, opts.signal);
+
+          // Pre-dispatch anti-shift click guard: verify target is STILL at (hitX, hitY) right after
+          // cursor animation before dispatching click so animated shifts never hit an adjacent button.
+          if (supportsRichProbe && !useDomFallback) {
+            const preGuard = await this.cdp.findClickablePointForBackendNode!(target.backendNodeId, {
+              sessionId: target.sessionId,
+              frameId: target.frameId,
+              dispatchPoint: { x: hitX, y: hitY },
+              signal: opts.signal,
+            });
+            if (!preGuard.isClickable && preGuard.blocker !== "unavailable") {
+              if (attempt < maxClickAttempts) {
+                await new Promise((r) => setTimeout(r, 80));
+                continue;
+              }
+              return {
+                success: false,
+                message: `Target ${target.ref} moved or became covered (${preGuard.blocker || "shifted"}) right before click dispatch; no click was sent. Wait briefly or re-read the page.`,
+              };
+            }
+          }
+
           this.host.setAgentCursor({
             x: hitX,
             y: hitY,
             label: clickLabel,
-            clicking: false,
+            clicking: true,
             visible: true,
           });
+          let dialogNote = "";
+          try {
+            if (useDomFallback && typeof this.cdp.clickAndFocusBackendNodeFallback === "function") {
+              const fb = await this.cdp.clickAndFocusBackendNodeFallback(target.backendNodeId, {
+                sessionId: target.sessionId,
+                signal: opts.signal,
+              });
+              if (fb.label && !probedLabel) probedLabel = fb.label;
+              if (!fb.clicked) {
+                return {
+                  success: false,
+                  message: `Target ${target.ref} could not be clicked because it became detached.`,
+                };
+              }
+            } else {
+              const outcome = await this.withControlPopupPassThrough(hitX, hitY, () =>
+                this.cdp.dispatchTrustedMouseClick(hitX, hitY, {
+                  button,
+                  clickCount,
+                  modifiers,
+                  signal: opts.signal,
+                }),
+              );
+              if (outcome?.dialogOpened) {
+                dialogNote = ` [Dialog opened: ${outcome.dialogOpened.type} ${JSON.stringify(outcome.dialogOpened.message)} — call tab_accept_dialog/browser_accept_dialog or tab_dismiss_dialog/browser_dismiss_dialog first.]`;
+              } else if (typeof this.cdp.ensureBackendNodeFocused === "function") {
+                await this.cdp.ensureBackendNodeFocused(target.backendNodeId, {
+                  sessionId: target.sessionId,
+                  signal: opts.signal,
+                });
+              }
+            }
+          } finally {
+            this.host.setAgentCursor({
+              x: hitX,
+              y: hitY,
+              label: clickLabel,
+              clicking: false,
+              visible: true,
+            });
+          }
+          const resolvedName = (target.name?.trim() || probedLabel).slice(0, 60);
+          const clickedName = resolvedName ? ` "${resolvedName}"` : "";
+          return {
+            success: true,
+            message: `Clicked ${target.ref}${clickedName} (${button} x${clickCount}) at (${hitX}, ${hitY})${dialogNote}`,
+          };
         }
-        return {
-          success: true,
-          message: `Clicked ${target.ref} (${button} x${clickCount}) at (${hitX}, ${hitY})${dialogNote}`,
-        };
       }
 
       if (target.fallbackKey) {
         const located = (await withTimeout(
           this.host.webContents.executeJavaScript(
-            `(() => {
+            `(async () => {
               const el = globalThis.__vzReadonlyNodes?.get(${JSON.stringify(target.fallbackKey)});
               if (!el || !el.isConnected) return { found: false };
-              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+              const r0 = el.getBoundingClientRect();
+              if (r0.top < 48 || r0.bottom > window.innerHeight - 24 || r0.left < 0 || r0.right > window.innerWidth) {
+                el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+                await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+              }
               const r = el.getBoundingClientRect();
               return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
             })()`,
@@ -3198,11 +3716,24 @@ export class AgentDomService {
           "clickElement.fallbackLocate",
         )) as { found: boolean; x?: number; y?: number };
 
-        if (!located?.found || located.x === undefined || located.y === undefined) {
+        let resolvedX = located?.found ? located.x : undefined;
+        let resolvedY = located?.found ? located.y : undefined;
+        if ((resolvedX === undefined || resolvedY === undefined) && target.name?.trim()) {
+          // Self-heal detached React/SPA DOM nodes by re-locating the live control by role/name
+          const healed = await this.locateLiveTarget(
+            { text: target.name.trim(), role: target.role },
+            opts.signal,
+          ).catch(() => null);
+          if (healed?.found) {
+            resolvedX = healed.x;
+            resolvedY = healed.y;
+          }
+        }
+        if (resolvedX === undefined || resolvedY === undefined) {
           throw new BrowserTargetChangedError(`Fallback node ${target.ref} is detached.`);
         }
-        const hitX = Math.round(located.x + (opts.offsetX ?? 0));
-        const hitY = Math.round(located.y + (opts.offsetY ?? 0));
+        const hitX = Math.round(resolvedX + (opts.offsetX ?? 0));
+        const hitY = Math.round(resolvedY + (opts.offsetY ?? 0));
         await this.animateCursorTo(hitX, hitY, clickLabel, opts.signal);
         this.host.setAgentCursor({
           x: hitX,
@@ -3244,9 +3775,10 @@ export class AgentDomService {
             visible: true,
           });
         }
+        const clickedName = target.name?.trim() ? ` "${target.name.trim().slice(0, 60)}"` : "";
         return {
           success: true,
-          message: `Clicked ${target.ref} (${button} x${clickCount}) at (${hitX}, ${hitY})${dialogNote}`,
+          message: `Clicked ${target.ref}${clickedName} (${button} x${clickCount}) at (${hitX}, ${hitY})${dialogNote}`,
         };
       }
 
@@ -3283,14 +3815,125 @@ export class AgentDomService {
                 ? "Double click"
                 : "Click";
       const vp = await this.getCssViewportSize(opts.signal);
-      const targetX =
+      let rawX = Math.round(x);
+      let rawY = Math.round(y);
+
+      // If caller targeted a coordinate outside the current viewport (below/above), automatically
+      // scroll the page so that coordinate comes visibly into the viewport center BEFORE moving
+      // the cursor and clicking.
+      let scrollNote = "";
+      if (
+        vp &&
+        vp.height > 0 &&
+        (rawY < 0 || rawY >= vp.height || rawX < 0 || rawX >= vp.width) &&
+        !this.host.webContents.isDestroyed() &&
+        typeof this.host.webContents.executeJavaScript === "function"
+      ) {
+        const scrollOutcome = (await withTimeout(
+          this.host.webContents.executeJavaScript(
+            `(async () => {
+              const wantX = ${rawX}, wantY = ${rawY};
+              const beforeX = window.scrollX || 0;
+              const beforeY = window.scrollY || 0;
+              const targetScrollY = wantY < 0 || wantY >= window.innerHeight
+                ? Math.max(0, beforeY + wantY - Math.round(window.innerHeight * 0.5))
+                : beforeY;
+              const targetScrollX = wantX < 0 || wantX >= window.innerWidth
+                ? Math.max(0, beforeX + wantX - Math.round(window.innerWidth * 0.5))
+                : beforeX;
+              window.scrollTo({ left: targetScrollX, top: targetScrollY, behavior: 'instant' });
+              await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+              const dx = (window.scrollX || 0) - beforeX;
+              const dy = (window.scrollY || 0) - beforeY;
+              return { dx: Math.round(dx), dy: Math.round(dy) };
+            })()`,
+            true,
+          ),
+          1_500,
+          "clickAtAbsolute.autoScroll",
+        ).catch(() => null)) as { dx?: number; dy?: number } | null;
+        if (scrollOutcome && (scrollOutcome.dx || scrollOutcome.dy)) {
+          rawX -= scrollOutcome.dx ?? 0;
+          rawY -= scrollOutcome.dy ?? 0;
+          scrollNote = ` [auto-scrolled by (${scrollOutcome.dx ?? 0}, ${scrollOutcome.dy ?? 0})]`;
+        }
+      }
+
+      let targetX =
         vp && vp.width > 0
-          ? Math.max(0, Math.min(vp.width - 1, Math.round(x)))
-          : Math.round(x);
-      const targetY =
+          ? Math.max(0, Math.min(vp.width - 1, rawX))
+          : rawX;
+      let targetY =
         vp && vp.height > 0
-          ? Math.max(0, Math.min(vp.height - 1, Math.round(y)))
-          : Math.round(y);
+          ? Math.max(0, Math.min(vp.height - 1, rawY))
+          : rawY;
+
+      // Magnetic interactive-control snap: if raw coordinates miss onto dead background
+      // (within 24px of a visible interactive button/link/input), snap dynamically to the
+      // button's exact center so small coordinate estimation drift never wastes turns on [hit: none].
+      let snapNote = "";
+      if (
+        !this.host.webContents.isDestroyed() &&
+        typeof this.host.webContents.executeJavaScript === "function"
+      ) {
+        const snap = (await withTimeout(
+          this.host.webContents.executeJavaScript(
+            `(() => {
+              const px = ${targetX}, py = ${targetY};
+              const isInteractive = (el) => {
+                if (!el || el.nodeType !== 1) return false;
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'button' || tag === 'a' || tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'canvas' || tag === 'video' || tag === 'label') return true;
+                const role = (el.getAttribute('role') || '').toLowerCase();
+                if (role === 'button' || role === 'link' || role === 'menuitem' || role === 'tab' || role === 'option' || role === 'checkbox' || role === 'radio' || role === 'switch') return true;
+                if (el.hasAttribute('onclick') || el.getAttribute('tabindex') === '0') return true;
+                try { if (window.getComputedStyle(el).cursor === 'pointer') return true; } catch {}
+                return false;
+              };
+              const hit = document.elementFromPoint(px, py);
+              let cur = hit;
+              while (cur && cur !== document.body && cur !== document.documentElement) {
+                if (isInteractive(cur)) return { snapped: false };
+                cur = cur.parentElement;
+              }
+              const candidates = document.querySelectorAll('button:not([disabled]), a[href], input:not([type="hidden"]):not([disabled]), [role="button"]:not([aria-disabled="true"]), [role="link"], [role="tab"], [role="menuitem"]');
+              let best = null;
+              let bestDist = 24;
+              for (let i = 0; i < candidates.length && i < 250; i++) {
+                const el = candidates[i];
+                const r = el.getBoundingClientRect();
+                if (r.width < 8 || r.height < 8 || r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) continue;
+                const dx = px < r.left ? r.left - px : (px > r.right ? px - r.right : 0);
+                const dy = py < r.top ? r.top - py : (py > r.bottom ? py - r.bottom : 0);
+                const edgeDist = Math.hypot(dx, dy);
+                if (edgeDist <= bestDist) {
+                  bestDist = edgeDist;
+                  const lbl = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 40);
+                  best = { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2), tag: el.tagName.toLowerCase(), label: lbl };
+                }
+              }
+              return best ? { snapped: true, ...best } : { snapped: false };
+            })()`,
+            true,
+          ),
+          600,
+          "clickAtAbsolute.magneticSnap",
+        ).catch(() => null)) as {
+          snapped?: boolean;
+          cx?: number;
+          cy?: number;
+          tag?: string;
+          label?: string;
+        } | null;
+        if (snap?.snapped && typeof snap.cx === "number" && typeof snap.cy === "number") {
+          const origX = targetX;
+          const origY = targetY;
+          targetX = vp && vp.width > 0 ? Math.max(0, Math.min(vp.width - 1, snap.cx)) : snap.cx;
+          targetY = vp && vp.height > 0 ? Math.max(0, Math.min(vp.height - 1, snap.cy)) : snap.cy;
+          const lblPart = snap.label ? ` "${snap.label}"` : "";
+          snapNote = ` [snapped from (${origX},${origY}) to ${snap.tag || "control"}${lblPart} center]`;
+        }
+      }
       await this.animateCursorTo(targetX, targetY, clickLabel, opts.signal);
       this.host.setAgentCursor({
         x: targetX,
@@ -3355,7 +3998,7 @@ export class AgentDomService {
       }
       return {
         success: true,
-        message: `Clicked (${button} x${clickCount}) at (${targetX}, ${targetY})${hitHint}${dialogNote}`,
+        message: `Clicked (${button} x${clickCount}) at (${targetX}, ${targetY})${scrollNote}${snapNote}${hitHint}${dialogNote}`,
       };
     });
   }
@@ -6153,6 +6796,678 @@ export class AgentDomService {
         : usePartial
           ? `Scrolled to edge; no exact/word-boundary match for ${JSON.stringify(matchNeedle)}, returning earliest partial match seen at scroll ${partialFallback!.step}.`
           : `Scrolled ${stepsTaken} step(s) to container edge without matching ${JSON.stringify(matchNeedle)}.`,
+    };
+  }
+
+  recordNativeBlockerIntercepted(kind: string): void {
+    const clean = String(kind || "dialog").trim().slice(0, 64);
+    if (!clean) return;
+    this.nativeBlockerNotices.push({ kind: clean, at: Date.now() });
+    if (this.nativeBlockerNotices.length > 16) {
+      this.nativeBlockerNotices.splice(0, this.nativeBlockerNotices.length - 16);
+    }
+  }
+
+  drainNativeBlockerNotices(): Array<{ kind: string; at: number }> {
+    const out = this.nativeBlockerNotices.slice();
+    this.nativeBlockerNotices = [];
+    return out;
+  }
+
+  /**
+   * Starts same-origin JSON + auth/rate-limit (401/403/429) network response capture
+   * on the active tab via CDP Network events. Includes automatic 2-minute TTL cleanup,
+   * cross-origin navigation auto-stop, GraphQL operationName extraction, JSON top-level
+   * key summarization, and strict JWT/Bearer/secret scrubbing.
+   */
+  async startResponseCapture(opts?: {
+    pathPrefix?: string;
+    ttlMs?: number;
+    signal?: AbortSignal;
+  }): Promise<{ active: boolean; origin: string; pathPrefix: string; ttlMs: number; message: string }> {
+    this.assertActive(opts?.signal);
+    const currentUrl = this.host.webContents.getURL();
+    const origin = normalizeExactOrigin(currentUrl);
+    const ttlMs = Math.max(5_000, Math.min(300_000, opts?.ttlMs ?? 120_000));
+    if (!origin) {
+      return {
+        active: false,
+        origin: "",
+        pathPrefix: "",
+        ttlMs,
+        message: "Cannot start response capture on a non-HTTP(S) page.",
+      };
+    }
+
+    const prefix = (opts?.pathPrefix ?? "").trim();
+    this.stopResponseCapture();
+    this.responseCaptureOrigin = origin;
+    this.responseCapturePathPrefix = prefix;
+    this.responseCaptureActive = true;
+    this.capturedResponses = [];
+    this.pendingResponseMeta.clear();
+    this.responseCaptureTtlTimer = setTimeout(() => {
+      this.stopResponseCapture();
+    }, ttlMs);
+    this.responseCaptureTtlTimer.unref?.();
+
+    await this.cdp.ensureAttached(opts?.signal).catch(() => {});
+    await this.cdp.send("Network.enable", { maxPostDataSize: 4096 }).catch(() => {});
+
+    const requestInfo = new Map<string, { method: string; operationName?: string }>();
+    const MAX_CAPTURED = 40;
+    const MAX_BODY_CHARS = 16_000;
+    const SECRET_JSON_KEY_RE =
+      /("(?:access_?token|refresh_?token|id_?token|api_?key|secret|password|passwd|session_?id|cookie|authorization|bearer|private_?key|client_?secret|csrf_?token)"\s*:\s*")([^"]*)(")/gi;
+    const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+    const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b/gi;
+
+    const pushCaptured = (
+      reqId: string,
+      meta: {
+        url: string;
+        method: string;
+        status: number;
+        mimeType: string;
+        authOrRateLimit: boolean;
+        operationName?: string;
+      },
+      rawBody?: string,
+      failedReason?: string,
+    ) => {
+      let bodyPreview: string | undefined;
+      let truncated = false;
+      let jsonKeys: string[] | undefined;
+      if (typeof rawBody === "string" && rawBody.length > 0) {
+        try {
+          const parsed = JSON.parse(rawBody) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            jsonKeys = Object.keys(parsed as Record<string, unknown>).slice(0, 12);
+          }
+        } catch {
+          // Non-JSON body (e.g. 429 plain text)
+        }
+        const scrubbed = rawBody
+          .replace(SECRET_JSON_KEY_RE, "$1[REDACTED]$3")
+          .replace(JWT_RE, "[REDACTED_JWT]")
+          .replace(BEARER_RE, "Bearer [REDACTED]");
+        const redacted = redactBrowserText(scrubbed, this.secrets);
+        if (redacted.length > MAX_BODY_CHARS) {
+          bodyPreview = redacted.slice(0, MAX_BODY_CHARS);
+          truncated = true;
+        } else {
+          bodyPreview = redacted;
+        }
+      }
+      this.capturedResponses.push({
+        requestId: reqId,
+        url: redactBrowserUrl(meta.url, this.secrets),
+        method: meta.method,
+        status: meta.status,
+        mimeType: meta.mimeType,
+        capturedAt: Date.now(),
+        ...(meta.operationName ? { operationName: meta.operationName } : {}),
+        ...(jsonKeys?.length ? { jsonKeys } : {}),
+        ...(bodyPreview !== undefined ? { bodyPreview } : {}),
+        ...(truncated ? { truncated: true } : {}),
+        ...(meta.authOrRateLimit ? { authOrRateLimit: true } : {}),
+        ...(failedReason ? { failedReason } : {}),
+      });
+      if (this.capturedResponses.length > MAX_CAPTURED) {
+        this.capturedResponses.splice(0, this.capturedResponses.length - MAX_CAPTURED);
+      }
+    };
+
+    this.responseCaptureUnsub = this.cdp.onEvent((method, params) => {
+      if (!this.responseCaptureActive) return;
+
+      // Auto-stop if top frame navigates to a different origin to prevent cross-site leaks
+      if (method === "Page.frameNavigated") {
+        const frame = params.frame as { parentId?: string; url?: string } | undefined;
+        if (frame && !frame.parentId && frame.url) {
+          const nextOrigin = normalizeExactOrigin(frame.url);
+          if (nextOrigin && nextOrigin !== this.responseCaptureOrigin) {
+            this.stopResponseCapture();
+            return;
+          }
+        }
+        return;
+      }
+
+      if (method === "Network.requestWillBeSent") {
+        const reqId = typeof params.requestId === "string" ? params.requestId : "";
+        const req = params.request as { method?: string; url?: string; postData?: string } | undefined;
+        if (reqId && req?.method) {
+          let operationName: string | undefined;
+          if (typeof req.postData === "string" && req.postData.length < 4096 && /graphql/i.test(req.url ?? "")) {
+            try {
+              const bodyObj = JSON.parse(req.postData) as { operationName?: string };
+              if (typeof bodyObj?.operationName === "string" && bodyObj.operationName.trim()) {
+                operationName = bodyObj.operationName.trim().slice(0, 80);
+              }
+            } catch {}
+          }
+          requestInfo.set(reqId, {
+            method: String(req.method).toUpperCase(),
+            ...(operationName ? { operationName } : {}),
+          });
+          if (requestInfo.size > 250) {
+            const firstKey = requestInfo.keys().next().value;
+            if (firstKey) requestInfo.delete(firstKey);
+          }
+        }
+        return;
+      }
+
+      if (method === "Network.responseReceived") {
+        const reqId = typeof params.requestId === "string" ? params.requestId : "";
+        const response = params.response as
+          | { url?: string; status?: number; mimeType?: string }
+          | undefined;
+        if (!reqId || !response?.url) return;
+        const respOrigin = normalizeExactOrigin(response.url);
+        if (!respOrigin || respOrigin !== this.responseCaptureOrigin) return;
+        if (this.responseCapturePathPrefix) {
+          try {
+            const parsed = new URL(response.url);
+            if (!parsed.pathname.startsWith(this.responseCapturePathPrefix)) return;
+          } catch {
+            return;
+          }
+        }
+        const status = Number(response.status ?? 0);
+        const mimeType = String(response.mimeType ?? "").toLowerCase();
+        const isJson = mimeType.includes("json");
+        const isAuthOrRateLimit = status === 401 || status === 403 || status === 429;
+        if (!isJson && !isAuthOrRateLimit) return;
+
+        const info = requestInfo.get(reqId);
+        this.pendingResponseMeta.set(reqId, {
+          url: response.url,
+          method: info?.method ?? "GET",
+          status,
+          mimeType,
+          authOrRateLimit: isAuthOrRateLimit,
+          ...(info?.operationName ? { operationName: info.operationName } : {}),
+        });
+        return;
+      }
+
+      if (method === "Network.loadingFailed") {
+        const reqId = typeof params.requestId === "string" ? params.requestId : "";
+        const meta = this.pendingResponseMeta.get(reqId);
+        if (!meta) return;
+        this.pendingResponseMeta.delete(reqId);
+        if (meta.authOrRateLimit) {
+          pushCaptured(
+            reqId,
+            meta,
+            undefined,
+            typeof params.errorText === "string" ? params.errorText : "loading_failed",
+          );
+        }
+        return;
+      }
+
+      if (method === "Network.loadingFinished") {
+        const reqId = typeof params.requestId === "string" ? params.requestId : "";
+        const meta = this.pendingResponseMeta.get(reqId);
+        if (!meta) return;
+        this.pendingResponseMeta.delete(reqId);
+
+        void this.cdp
+          .send<{ body?: string; base64Encoded?: boolean }>("Network.getResponseBody", {
+            requestId: reqId,
+          })
+          .then((res) => {
+            if (!res?.body) {
+              pushCaptured(reqId, meta, undefined);
+              return;
+            }
+            const decoded = res.base64Encoded
+              ? Buffer.from(res.body, "base64").toString("utf8")
+              : res.body;
+            pushCaptured(reqId, meta, decoded);
+          })
+          .catch(() => {
+            pushCaptured(reqId, meta, undefined);
+          });
+      }
+    });
+
+    return {
+      active: true,
+      origin,
+      pathPrefix: prefix,
+      ttlMs,
+      message: `Capturing same-origin JSON and 401/403/429 responses on ${origin}${prefix ? ` (path prefix: ${prefix})` : ""} (auto-stops after ${Math.round(ttlMs / 1000)}s).`,
+    };
+  }
+
+  readCapturedResponses(opts?: {
+    pathPrefix?: string;
+    limit?: number;
+    clear?: boolean;
+  }): {
+    active: boolean;
+    origin: string;
+    totalCaptured: number;
+    items: Array<{
+      requestId: string;
+      url: string;
+      method: string;
+      status: number;
+      mimeType: string;
+      capturedAt: number;
+      operationName?: string;
+      jsonKeys?: string[];
+      bodyPreview?: string;
+      truncated?: boolean;
+      authOrRateLimit?: boolean;
+      failedReason?: string;
+    }>;
+  } {
+    const filterPrefix = (opts?.pathPrefix ?? "").trim();
+    const limit = Math.max(1, Math.min(40, Math.floor(opts?.limit ?? 15)));
+    let filtered = this.capturedResponses;
+    if (filterPrefix) {
+      filtered = filtered.filter((entry) => {
+        try {
+          return new URL(entry.url).pathname.startsWith(filterPrefix);
+        } catch {
+          return entry.url.includes(filterPrefix);
+        }
+      });
+    }
+    const items = filtered.slice(-limit);
+    const totalCaptured = filtered.length;
+    if (opts?.clear) {
+      this.capturedResponses = [];
+    }
+    return {
+      active: this.responseCaptureActive,
+      origin: this.responseCaptureOrigin,
+      totalCaptured,
+      items,
+    };
+  }
+
+  stopResponseCapture(): { active: false; clearedCount: number } {
+    const clearedCount = this.capturedResponses.length;
+    this.responseCaptureActive = false;
+    this.responseCaptureOrigin = "";
+    this.responseCapturePathPrefix = "";
+    if (this.responseCaptureTtlTimer) {
+      clearTimeout(this.responseCaptureTtlTimer);
+      this.responseCaptureTtlTimer = null;
+    }
+    if (this.responseCaptureUnsub) {
+      try {
+        this.responseCaptureUnsub();
+      } catch {
+        // Ignore teardown races
+      }
+      this.responseCaptureUnsub = null;
+    }
+    this.pendingResponseMeta.clear();
+    this.capturedResponses = [];
+    return { active: false, clearedCount };
+  }
+
+  /**
+   * Structured paginated element finder across document + open shadow DOM.
+   * Supports filtering by role, accessible name, text, data-testid, CSS selector,
+   * container (`within`), and arbitrary attribute name/value.
+   */
+  async findElementsStructured(opts: {
+    role?: string;
+    name?: string;
+    text?: string;
+    testId?: string;
+    selector?: string;
+    within?: string;
+    attr?: { name: string; value?: string };
+    exact?: boolean;
+    limit?: number;
+    offset?: number;
+    signal?: AbortSignal;
+  }): Promise<{
+    total: number;
+    offset: number;
+    limit: number;
+    hasMore: boolean;
+    items: Array<{
+      ref?: string;
+      tag: string;
+      role: string;
+      name: string;
+      text: string;
+      visible: boolean;
+      disabled: boolean;
+      bounds: { x: number; y: number; width: number; height: number };
+      selectorHint?: string;
+    }>;
+  }> {
+    this.assertActive(opts.signal);
+    const limit = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 25)));
+    const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+    const querySpec = {
+      role: opts.role?.trim().toLowerCase() ?? "",
+      name: opts.name?.trim() ?? "",
+      text: opts.text?.trim() ?? "",
+      testId: opts.testId?.trim() ?? "",
+      selector: opts.selector?.trim() ?? "",
+      within: opts.within?.trim() ?? "",
+      attrName: opts.attr?.name?.trim() ?? "",
+      attrValue: opts.attr?.value !== undefined ? String(opts.attr.value) : null,
+      exact: opts.exact === true,
+      limit,
+      offset,
+    };
+
+    const script = `(() => {
+      const q = ${JSON.stringify(querySpec)};
+      const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+      const matchStr = (candidate, needle) => {
+        if (!needle) return true;
+        const a = norm(candidate);
+        const b = norm(needle);
+        return q.exact ? a === b : a.toLowerCase().includes(b.toLowerCase());
+      };
+      const inferRole = (el) => {
+        const explicit = (el.getAttribute("role") || "").trim().toLowerCase();
+        if (explicit) return explicit;
+        const tag = el.tagName.toLowerCase();
+        if (tag === "a" && el.hasAttribute("href")) return "link";
+        if (tag === "button") return "button";
+        if (tag === "textarea") return "textbox";
+        if (tag === "select") return "combobox";
+        if (tag === "input") {
+          const t = (el.getAttribute("type") || "text").toLowerCase();
+          if (t === "checkbox") return "checkbox";
+          if (t === "radio") return "radio";
+          if (t === "submit" || t === "button" || t === "reset") return "button";
+          if (t === "search") return "searchbox";
+          return "textbox";
+        }
+        return tag;
+      };
+      const inferName = (el) => {
+        const aria = el.getAttribute("aria-label");
+        if (aria) return norm(aria);
+        const labelledBy = el.getAttribute("aria-labelledby");
+        if (labelledBy) {
+          const parts = labelledBy.split(/\\s+/).map((id) => {
+            const refEl = document.getElementById(id);
+            return refEl ? norm(refEl.innerText || refEl.textContent) : "";
+          }).filter(Boolean);
+          if (parts.length) return parts.join(" ");
+        }
+        if (el.getAttribute("title")) return norm(el.getAttribute("title"));
+        if (el.getAttribute("placeholder")) return norm(el.getAttribute("placeholder"));
+        if (el.getAttribute("alt")) return norm(el.getAttribute("alt"));
+        return norm(el.innerText || el.textContent).slice(0, 140);
+      };
+      const buildHint = (el) => {
+        const tid = el.getAttribute("data-testid") || el.getAttribute("data-test-id");
+        if (tid) return '[data-testid="' + tid.replace(/"/g, '\\\\"') + '"]';
+        if (el.id) return "#" + el.id;
+        return el.tagName.toLowerCase();
+      };
+
+      const roots = [];
+      if (q.within) {
+        try {
+          roots.push(...Array.from(document.querySelectorAll(q.within)));
+        } catch {}
+      }
+      if (roots.length === 0) roots.push(document);
+
+      const candidates = [];
+      const seen = new Set();
+      const collectFromRoot = (root) => {
+        let list = [];
+        if (q.selector) {
+          try {
+            list = Array.from(root.querySelectorAll(q.selector));
+          } catch {
+            list = [];
+          }
+        } else if (q.testId) {
+          list = Array.from(root.querySelectorAll('[data-testid],[data-test-id],[data-cy]'));
+        } else {
+          list = Array.from(
+            root.querySelectorAll(
+              'a[href],button,input,textarea,select,[role],[tabindex],[data-testid],[contenteditable="true"],h1,h2,h3,h4,li,tr,article,section',
+            ),
+          );
+        }
+        for (const el of list) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            candidates.push(el);
+          }
+        }
+        const all = root.querySelectorAll ? root.querySelectorAll("*") : [];
+        for (let i = 0; i < all.length && i < 1200; i++) {
+          const sr = all[i] && all[i].shadowRoot;
+          if (sr) collectFromRoot(sr);
+        }
+      };
+
+      for (const r of roots) collectFromRoot(r);
+
+      const matched = [];
+      for (const el of candidates) {
+        const role = inferRole(el);
+        if (q.role && role !== q.role) continue;
+        if (q.testId) {
+          const tid = el.getAttribute("data-testid") || el.getAttribute("data-test-id") || el.getAttribute("data-cy") || "";
+          if (!matchStr(tid, q.testId)) continue;
+        }
+        if (q.attrName) {
+          if (!el.hasAttribute(q.attrName)) continue;
+          if (q.attrValue !== null && !matchStr(el.getAttribute(q.attrName) || "", q.attrValue)) continue;
+        }
+        const name = inferName(el);
+        if (q.name && !matchStr(name, q.name)) continue;
+        const text = norm(el.innerText || el.textContent).slice(0, 180);
+        if (q.text && !matchStr(text, q.text)) continue;
+
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        const visible =
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          Number(style.opacity || "1") > 0 &&
+          rect.width > 0 &&
+          rect.height > 0;
+        const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+        matched.push({
+          tag: el.tagName.toLowerCase(),
+          role,
+          name,
+          text,
+          visible,
+          disabled,
+          bounds: {
+            x: Math.round(rect.x),
+            y: Math.round(rect.y),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          },
+          selectorHint: buildHint(el),
+        });
+      }
+
+      const slice = matched.slice(q.offset, q.offset + q.limit);
+      return {
+        total: matched.length,
+        offset: q.offset,
+        limit: q.limit,
+        hasMore: q.offset + slice.length < matched.length,
+        items: slice,
+      };
+    })()`;
+
+    const raw = (await this.host.webContents.executeJavaScript(script, true)) as {
+      total: number;
+      offset: number;
+      limit: number;
+      hasMore: boolean;
+      items: Array<{
+        tag: string;
+        role: string;
+        name: string;
+        text: string;
+        visible: boolean;
+        disabled: boolean;
+        bounds: { x: number; y: number; width: number; height: number };
+        selectorHint?: string;
+      }>;
+    };
+
+    const items = (raw?.items ?? []).map((item) => {
+      let matchedRef: string | undefined;
+      for (const entry of this.refs.values()) {
+        if (entry.controlBox) {
+          const dx = Math.abs(entry.controlBox.x - item.bounds.x);
+          const dy = Math.abs(entry.controlBox.y - item.bounds.y);
+          if (dx <= 6 && dy <= 6 && (!item.name || entry.name.toLowerCase() === item.name.toLowerCase())) {
+            matchedRef = entry.ref;
+            break;
+          }
+        }
+      }
+      // Register a live actionable semantic ref so the agent can act on found elements
+      // immediately without needing an extra tab_read round-trip.
+      if (!matchedRef && item.visible && item.bounds.width > 0 && item.bounds.height > 0) {
+        this.refSequence += 1;
+        const freshRef = `@e${this.refSequence}`;
+        const ver = (this.refVersions.get(freshRef) ?? 0) + 1;
+        this.refVersions.set(freshRef, ver);
+        this.refs.set(freshRef, {
+          ref: freshRef,
+          version: ver,
+          frameId: "root",
+          loaderId: "",
+          role: item.role,
+          name: redactBrowserText(item.name, this.secrets),
+          disabled: item.disabled || undefined,
+          controlBox: { ...item.bounds },
+          fallbackKey: item.selectorHint,
+        });
+        matchedRef = freshRef;
+      }
+      return {
+        ...(matchedRef ? { ref: matchedRef } : {}),
+        ...item,
+        inViewport:
+          item.bounds.x + item.bounds.width > 0 &&
+          item.bounds.y + item.bounds.height > 0,
+        name: redactBrowserText(item.name, this.secrets),
+        text: redactBrowserText(item.text, this.secrets),
+      };
+    });
+
+    return {
+      total: Number(raw?.total ?? items.length),
+      offset: Number(raw?.offset ?? offset),
+      limit: Number(raw?.limit ?? limit),
+      hasMore: Boolean(raw?.hasMore),
+      items,
+    };
+  }
+
+  /**
+   * Clicks an element (e.g. a site's "Copy" button), captures the resulting clipboard
+   * delta safely with secret redaction, and restores the owner's previous clipboard
+   * contents afterwards unless `keepInClipboard: true` is requested.
+   */
+  async copyFromElement(
+    elementId: string,
+    opts?: {
+      expectedVersion?: number;
+      signal?: AbortSignal;
+      keepInClipboard?: boolean;
+      readClipboard?: () => string;
+      writeClipboard?: (text: string) => void;
+    },
+  ): Promise<{
+    success: boolean;
+    changed: boolean;
+    text: string;
+    restoredClipboard: boolean;
+    message: string;
+  }> {
+    this.assertActive(opts?.signal);
+    const readClip = (): string => {
+      if (opts?.readClipboard) return opts.readClipboard();
+      try {
+        // Lazy require so Node-only Vitest suites run without an Electron binary
+        const electronMod = require("electron") as { clipboard?: { readText?: () => string } };
+        return String(electronMod?.clipboard?.readText?.() ?? "");
+      } catch {
+        return "";
+      }
+    };
+    const writeClip = (value: string): boolean => {
+      if (opts?.writeClipboard) {
+        opts.writeClipboard(value);
+        return true;
+      }
+      try {
+        const electronMod = require("electron") as {
+          clipboard?: { writeText?: (t: string) => void };
+        };
+        if (typeof electronMod?.clipboard?.writeText === "function") {
+          electronMod.clipboard.writeText(value);
+          return true;
+        }
+      } catch {}
+      return false;
+    };
+
+    const before = readClip();
+    const clickRes = await this.clickElement(elementId, {
+      expectedVersion: opts?.expectedVersion,
+      signal: opts?.signal,
+    });
+    if (!clickRes.success) {
+      return {
+        success: false,
+        changed: false,
+        text: "",
+        restoredClipboard: false,
+        message: clickRes.message || `Failed to click ${elementId} to copy.`,
+      };
+    }
+
+    let after = before;
+    let restoredClipboard = false;
+    try {
+      const deadline = Date.now() + 400;
+      while (Date.now() < deadline) {
+        after = readClip();
+        if (after !== before && after.length > 0) break;
+        await sleepAbortable(35, opts?.signal);
+      }
+    } finally {
+      if (!opts?.keepInClipboard && after !== before) {
+        restoredClipboard = writeClip(before);
+      }
+    }
+
+    const changed = after !== before;
+    const safeText = redactBrowserText(after, this.secrets).slice(0, 16_000);
+    return {
+      success: true,
+      changed,
+      text: safeText,
+      restoredClipboard,
+      message: changed
+        ? `Clicked ${elementId} and captured ${safeText.length} character(s) from clipboard${restoredClipboard ? " (previous clipboard restored)" : ""}.`
+        : `Clicked ${elementId}, but clipboard text did not change.`,
     };
   }
 }

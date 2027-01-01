@@ -3,6 +3,10 @@ import {
   BUILTIN_AGENT_SKILLS,
   type AgentSkillItem,
 } from "../../shared/agentSkills";
+import {
+  rankSkillsForPersona,
+  resolveCompanionPersona,
+} from "../../shared/companionPersonas";
 import { IconExternalLink, IconTerminal } from "./Icons";
 
 const CATEGORY_LABEL: Record<AgentSkillItem["category"], string> = {
@@ -16,10 +20,12 @@ const CATEGORY_LABEL: Record<AgentSkillItem["category"], string> = {
 export function filterSkillsForQuery(
   skills: AgentSkillItem[],
   query: string,
+  activePersonaId?: string | null,
 ): AgentSkillItem[] {
+  const ordered = activePersonaId ? rankSkillsForPersona(skills, activePersonaId) : skills;
   const q = query.trim().toLowerCase();
-  if (!q) return skills;
-  return skills.filter(
+  if (!q) return ordered;
+  return ordered.filter(
     (sk) =>
       sk.command.toLowerCase().includes(q) ||
       sk.name.toLowerCase().includes(q) ||
@@ -60,6 +66,7 @@ export const SlashCommandPopup: React.FC<{
   skills: AgentSkillItem[];
   query: string;
   activeIndex: number;
+  activePersonaId?: string | null;
   onHoverIndex: (index: number) => void;
   onSelect: (skill: AgentSkillItem) => void;
   onManageSkills: () => void;
@@ -67,11 +74,15 @@ export const SlashCommandPopup: React.FC<{
   skills,
   query,
   activeIndex,
+  activePersonaId,
   onHoverIndex,
   onSelect,
   onManageSkills,
 }) => {
-  const filtered = filterSkillsForQuery(skills, query);
+  const filtered = filterSkillsForQuery(skills, query, activePersonaId);
+  const pinnedSet = new Set(
+    resolveCompanionPersona(activePersonaId).pinnedSkills.map((c) => c.toLowerCase()),
+  );
 
   return (
     <div className="mention-popup slash-popup" role="listbox" aria-label="Agent skills and slash commands">
@@ -114,6 +125,7 @@ export const SlashCommandPopup: React.FC<{
               role="option"
               aria-selected={idx === activeIndex}
               className={`mention-popup-item slash-popup-item ${idx === activeIndex ? "active" : ""}`}
+              data-pinned={pinnedSet.has(sk.command.toLowerCase()) ? "true" : undefined}
               onMouseEnter={() => onHoverIndex(idx)}
               onMouseDown={(e) => {
                 e.preventDefault();

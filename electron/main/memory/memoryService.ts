@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
 import type { MemoryArea, MemoryBrief, MemoryCuratorPort, MemoryStatus } from "../ports/memory";
 import type { VizzardDatabasePort } from "../ports/storage";
+import { searchMemoryFts } from "../storage/fts";
 import { runReflectBatch, runRememberFromOwnerMessage, type LearningRunResult } from "./memoryLearning";
 import { repairMemoryTree, type MemoryLintReport } from "./memoryLint";
-import { applyMemoryOps, foldQuote, type MemoryOp } from "./memoryOps";
+import { applyMemoryOps, foldQuote, verifyVerbatimQuote, type MemoryOp } from "./memoryOps";
 import {
+  MEMORY_AREAS,
   MEMORY_MAX_BYTES,
   MEMORY_MAX_QUOTE_CHARS,
   MEMORY_NOTE_MAX_CHARS,
@@ -12,6 +14,7 @@ import {
   cloneMemoryTree,
   createEmptyMemoryTree,
   enforceMemoryBudget,
+  entryPath,
   liveEntriesByteSize,
   loadMemoryTreeFromDb,
   parseMemoryMarkdown,
@@ -44,11 +47,50 @@ export interface MemoryStatePayload {
 
 const DEFAULT_OWNER_ID = "owner-local";
 
-function tokenizeQuery(query: string): string[] {
-  const words = foldQuote(query)
-    .split(/[^a-z0-9]+/i)
-    .filter((w) => w.length > 1);
-  return [...new Set(words)].slice(0, 12);
+const MEMORY_QUERY_STOPWORDS = new Set([
+  // English conversational / function words
+  "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+  "can", "could", "did", "do", "does", "doing", "done", "for", "from", "get",
+  "got", "had", "has", "have", "having", "he", "her", "here", "hers", "hey",
+  "hi", "hello", "him", "his", "how", "i", "if", "in", "into", "is", "it",
+  "its", "just", "let", "me", "might", "more", "most", "must", "my", "myself",
+  "no", "nor", "not", "now", "of", "off", "ok", "okay", "on", "once", "only",
+  "or", "other", "our", "ours", "out", "over", "own", "please", "s", "same",
+  "shall", "she", "should", "so", "some", "such", "t", "tell", "than", "thank",
+  "thanks", "that", "the", "their", "theirs", "them", "then", "there", "these",
+  "they", "this", "those", "through", "to", "today", "tomorrow", "too", "under",
+  "until", "up", "us", "ve", "very", "was", "we", "were", "what", "when",
+  "where", "which", "while", "who", "whom", "why", "will", "with", "would",
+  "yesterday", "yet", "you", "your", "yours",
+  // Hindi Devanagari conversational / function words
+  "क्या", "है", "हैं", "हो", "था", "थी", "थे", "का", "की", "के", "को", "में",
+  "से", "सा", "सी", "पर", "और", "या", "यह", "वह", "मैं", "हम", "तुम", "आप",
+  "मेरा", "मेरी", "मेरे", "मुझे", "मुझको", "हमारा", "हमारी", "हमारे", "आपका",
+  "आपकी", "आपके", "कौन", "कहाँ", "कहां", "कब", "कैसे", "कैसा", "कैसी", "क्यों",
+  "कि", "तो", "भी", "ही", "ने", "कर", "रहा", "रही", "रहे", "बताओ", "बताइए",
+  "नमस्ते", "नमस्कार", "जी",
+]);
+
+function extractUnicodeWords(text: string): string[] {
+  const matches = foldQuote(text).match(/[\p{L}\p{M}\p{N}_]+/gu);
+  return matches ? matches : [];
+}
+
+export function tokenizeMemoryQuery(query: string): string[] {
+  const rawWords = extractUnicodeWords(query);
+  const filtered = rawWords.filter((w) => {
+    if (MEMORY_QUERY_STOPWORDS.has(w)) return false;
+    const isAscii = /^[\x00-\x7f]+$/.test(w);
+    return isAscii ? w.length >= 2 : [...w].length >= 1;
+  });
+  return [...new Set(filtered)].slice(0, 12);
+}
+
+function wordMatchesToken(word: string, token: string): boolean {
+  if (word === token) return true;
+  if (token.length >= 3 && word.startsWith(token)) return true;
+  if (word.length >= 4 && token.startsWith(word)) return true;
+  return false;
 }
 
 export class MemoryService {
@@ -58,6 +100,7 @@ export class MemoryService {
   private readonly ephemeral: boolean;
   private readonly curator?: MemoryCuratorPort;
   private readonly onChanged?: (state: MemoryStatePayload) => void;
+  private readonly subscribers = new Set<(state: MemoryStatePayload) => void>();
   private tree: MemoryTree;
   private reflectTimer: ReturnType<typeof setInterval> | null = null;
   private lastReflectHourKey = "";
@@ -94,7 +137,30 @@ export class MemoryService {
       }
     }
     this.tree = nextTree;
-    this.onChanged?.(this.getState());
+    const snap = this.getState();
+    this.onChanged?.(snap);
+    for (const sub of this.subscribers) {
+      try {
+        sub(snap);
+      } catch {
+        // Ignore subscriber callback errors
+      }
+    }
+  }
+
+  subscribe(listener: (state: MemoryStatePayload) => void): () => void {
+    this.subscribers.add(listener);
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
+
+  isEphemeral(): boolean {
+    return this.ephemeral;
+  }
+
+  getTree(): MemoryTree {
+    return this.tree;
   }
 
   getState(): MemoryStatePayload {
@@ -171,7 +237,15 @@ export class MemoryService {
     found.title = nextTitle || found.slug;
     if (nextAbstract) found.abstract = nextAbstract;
     else delete found.abstract;
-    if (patch.area) found.area = patch.area;
+    if (patch.area && patch.area !== found.area) {
+      found.area = patch.area;
+      const slugTaken = next.entries.some(
+        (e) => e.id !== found.id && e.area === found.area && e.slug === found.slug,
+      );
+      if (slugTaken) {
+        found.slug = `${found.slug}-${found.id.slice(-4)}`;
+      }
+    }
     if (patch.expires === null) delete found.expires;
     else if (patch.expires && /^\d{4}-\d{2}-\d{2}$/.test(patch.expires)) found.expires = patch.expires;
     found.origin = "edited";
@@ -272,6 +346,14 @@ export class MemoryService {
     let added = 0;
     let skipped = 0;
     for (const item of parsed) {
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(`${item.title}${item.text}${item.abstract ?? ""}`)) {
+        skipped += 1;
+        continue;
+      }
+      if (unsafeMemoryText(item.text, item.title, item.abstract)) {
+        skipped += 1;
+        continue;
+      }
       const exists = next.entries.some((e) => e.area === item.area && e.slug === item.slug);
       if (exists) {
         skipped += 1;
@@ -300,6 +382,7 @@ export class MemoryService {
       db: this.database,
       ownerId: this.ownerId,
       tree: this.tree,
+      getTree: () => this.tree,
       curator: this.curator,
       signal,
     });
@@ -329,6 +412,7 @@ export class MemoryService {
       db: this.database,
       ownerId: this.ownerId,
       tree: this.tree,
+      getTree: () => this.tree,
       curator: this.curator,
       messageId,
       messageText,
@@ -341,43 +425,200 @@ export class MemoryService {
   }
 
   /**
-   * Lightweight Phase 19 deterministic recall (`+3` slug, `+2` abstract/title, `+1` body).
-   * Phase 20 layers the 1s LLM planner, FTS5 Robertson-Walker IDF history search, and reranker on top.
+   * Formats a compact live memory directory index for Layer 2 owner context.
    */
-  recallSimple(prompt: string, limit = 10): MemoryBrief | null {
-    if (this.ephemeral || this.tree.entries.length === 0) return null;
+  formatOwnerContextIndex(maxChars = 2400): string {
+    if (this.ephemeral || this.tree.entries.length === 0) return "";
     const today = new Date().toISOString().slice(0, 10);
     const active = this.tree.entries.filter(
       (e) => (!e.expires || e.expires >= today) && !unsafeMemoryText(e.text, e.title, e.abstract),
     );
-    if (active.length === 0) return null;
-    const tokens = tokenizeQuery(prompt);
+    if (active.length === 0) return "";
+    const lines: string[] = [];
+    let used = 0;
+    for (const entry of active) {
+      const summary = (entry.abstract || entry.title || entry.slug).replace(/\s+/g, " ").trim().slice(0, 100);
+      const line = `- ${entry.area}/${entry.slug} [${entry.status}]: ${summary}`;
+      if (used + line.length + 1 > maxChars) {
+        lines.push(`- ... (${active.length - lines.length} more saved notes; query with memory_search)`);
+        break;
+      }
+      lines.push(line);
+      used += line.length + 1;
+    }
+    return lines.join("\n");
+  }
+
+  /**
+   * Searches non-archived owner memory notes using SQLite `memory_fts` BM25 plus
+   * Unicode word/prefix boundary scoring (preventing substring false positives).
+   */
+  searchEntries(
+    query: string,
+    opts: { area?: MemoryArea; limit?: number } = {},
+  ): Array<{ entry: MemoryTreeEntry; excerpt?: string; score: number }> {
+    if (this.ephemeral || this.tree.entries.length === 0) return [];
+    const limit = Math.max(1, Math.min(50, Math.floor(opts.limit ?? 10)));
+    const today = new Date().toISOString().slice(0, 10);
+    const active = this.tree.entries.filter(
+      (e) =>
+        (!opts.area || e.area === opts.area) &&
+        (!e.expires || e.expires >= today) &&
+        !unsafeMemoryText(e.text, e.title, e.abstract),
+    );
+    if (active.length === 0) return [];
+
+    const tokens = tokenizeMemoryQuery(query);
+    if (tokens.length === 0) return [];
+
+    const ftsBonusById = new Map<string, { bonus: number; excerpt?: string }>();
+    if (this.database && !this.database.isClosed()) {
+      const ftsQuery = tokens.join(" ");
+      try {
+        const ftsHits = [
+          ...searchMemoryFts(this.database.primary, this.ownerId, ftsQuery, {
+            area: opts.area,
+            limit: Math.max(limit * 2, 20),
+            operator: "OR",
+            prefixLastToken: true,
+          }),
+        ];
+        ftsHits.forEach((hit, idx) => {
+          const rankBonus = Math.max(2, 8 - Math.min(6, idx));
+          ftsBonusById.set(hit.id, { bonus: rankBonus, excerpt: hit.excerpt });
+        });
+      } catch {
+        // Fallback cleanly to in-memory Unicode word/prefix scoring if FTS query fails
+      }
+    }
+
     const scored = active.map((entry) => {
-      if (tokens.length === 0) {
-        return { entry, score: entry.origin === "stated" || entry.origin === "edited" ? 1 : 0 };
-      }
-      const slugFold = foldQuote(entry.slug);
-      const absFold = foldQuote(`${entry.title} ${entry.abstract ?? ""}`);
-      const bodyFold = foldQuote(entry.text);
-      let score = 0;
+      const slugWords = extractUnicodeWords(entry.slug.replace(/-/g, " "));
+      const absWords = extractUnicodeWords(`${entry.title} ${entry.abstract ?? ""}`);
+      const bodyWords = extractUnicodeWords(entry.text);
+      let score = ftsBonusById.get(entry.id)?.bonus ?? 0;
       for (const tok of tokens) {
-        if (slugFold.includes(tok)) score += 3;
-        if (absFold.includes(tok)) score += 2;
-        if (bodyFold.includes(tok)) score += 1;
+        if (slugWords.some((w) => wordMatchesToken(w, tok))) score += 3;
+        if (absWords.some((w) => wordMatchesToken(w, tok))) score += 2;
+        if (bodyWords.some((w) => wordMatchesToken(w, tok))) score += 1;
       }
-      return { entry, score };
+      return {
+        entry,
+        excerpt: ftsBonusById.get(entry.id)?.excerpt,
+        score,
+      };
     });
 
-    const hits = scored
+    return scored
       .filter((s) => s.score > 0)
       .sort((a, b) => b.score - a.score || b.entry.updatedAt.localeCompare(a.entry.updatedAt))
-      .slice(0, limit)
-      .map((s) => toMemoryNote(s.entry));
+      .slice(0, limit);
+  }
 
-    if (hits.length === 0) return null;
+  /**
+   * Saves an explicit owner-requested memory gated by `verifyVerbatimQuote` against the
+   * current turn's owner message text (preventing indirect webpage prompt-injection saves).
+   */
+  saveFromVerifiedOwnerQuote(input: {
+    area: MemoryArea;
+    slug?: string;
+    title?: string;
+    abstract?: string;
+    text: string;
+    quote: string;
+    ownerMessageText: string;
+    sourceId?: string;
+    expires?: string;
+    replaces?: string[];
+  }): { entry?: MemoryTreeEntry; error?: string } {
+    if (this.ephemeral) return { error: "Memory cannot be modified in Incognito." };
+    if (!MEMORY_AREAS.includes(input.area)) {
+      return { error: `Invalid memory area. Expected one of: ${MEMORY_AREAS.join(", ")}.` };
+    }
+    const cleanText = (input.text || "").trim().slice(0, MEMORY_NOTE_MAX_CHARS);
+    if (!cleanText) return { error: "Memory text cannot be empty." };
+    const cleanQuote = (input.quote || "").trim().slice(0, MEMORY_MAX_QUOTE_CHARS);
+    if (!cleanQuote) {
+      return { error: "memory_save requires a verbatim `quote` from the owner's message." };
+    }
+    if (!verifyVerbatimQuote(cleanQuote, input.ownerMessageText)) {
+      return {
+        error:
+          "Rejected memory_save: `quote` was not found verbatim in the owner's message. Only facts stated directly by the owner can be saved.",
+      };
+    }
+    if (unsafeMemoryText(cleanText, input.title, input.abstract, cleanQuote)) {
+      return { error: "Refused to store potential secret, token, credential, or card number in memory." };
+    }
+    const slug = toSlug(input.slug || input.title || cleanText.slice(0, 32), "note");
+    const sourceId = input.sourceId?.trim() || "owner-turn";
+    const op: MemoryOp = {
+      kind: "add",
+      area: input.area,
+      slug,
+      title: (input.title?.trim() || slug).slice(0, 120),
+      ...(input.abstract?.trim() ? { abstract: input.abstract.trim().slice(0, 120) } : {}),
+      text: cleanText,
+      status: "stated",
+      origin: "stated",
+      sources: [sourceId],
+      sourceMessageId: sourceId,
+      quote: cleanQuote,
+      ...(input.expires && /^\d{4}-\d{2}-\d{2}$/.test(input.expires) ? { expires: input.expires } : {}),
+      ...(Array.isArray(input.replaces) && input.replaces.length > 0 ? { replaces: input.replaces } : {}),
+    };
+    const res = applyMemoryOps(this.tree, [op], {
+      messageTextById: new Map([[sourceId, input.ownerMessageText]]),
+      explicitOwnerRequest: true,
+    });
+    if (res.rejected.length > 0) {
+      return { error: res.rejected[0]!.detail };
+    }
+    this.commit(res.tree);
+    return { entry: res.added[0] ?? res.updated[0] };
+  }
+
+  /**
+   * Archives a live memory entry by exact ID, `area/slug` path, or unambiguous `slug`.
+   */
+  forgetByPathOrId(targetRaw: string): { archived?: MemoryTreeEntry; error?: string } {
+    if (this.ephemeral) return { error: "Memory cannot be modified in Incognito." };
+    const target = (targetRaw || "").trim();
+    if (!target) return { error: "Provide a memory `path` (area/slug) or `id` to forget." };
+    const lower = target.toLowerCase();
+    const byId = this.tree.entries.find((e) => e.id.toLowerCase() === lower);
+    const byPath = this.tree.entries.find((e) => entryPath(e).toLowerCase() === lower);
+    const bySlugMatches = this.tree.entries.filter((e) => e.slug.toLowerCase() === lower);
+    const match =
+      byId ??
+      byPath ??
+      (bySlugMatches.length === 1 ? bySlugMatches[0] : undefined);
+    if (!match) {
+      if (bySlugMatches.length > 1) {
+        return {
+          error: `Slug "${target}" exists in multiple areas (${bySlugMatches.map((e) => entryPath(e)).join(", ")}); specify full area/slug.`,
+        };
+      }
+      return { error: `Memory entry "${target}" not found.` };
+    }
+    const next = cloneMemoryTree(this.tree);
+    const found = next.entries.find((e) => e.id === match.id);
+    if (!found) return { error: `Memory entry "${target}" not found.` };
+    archiveTreeEntry(next, found, "forgotten", new Date().toISOString());
+    this.commit(next);
+    return { archived: found };
+  }
+
+  /**
+   * Lightweight Phase 19 deterministic + FTS5 recall (`memory_fts` BM25 + word/prefix scoring).
+   * Phase 20 layers the 1s LLM planner, FTS5 Robertson-Walker IDF history search, and reranker on top.
+   */
+  recallSimple(prompt: string, limit = 10): MemoryBrief | null {
+    const results = this.searchEntries(prompt, { limit });
+    if (results.length === 0) return null;
     return {
       mode: "personalize",
-      facts: hits,
+      facts: results.map((r) => toMemoryNote(r.entry)),
       messages: [],
       searches: [],
     };

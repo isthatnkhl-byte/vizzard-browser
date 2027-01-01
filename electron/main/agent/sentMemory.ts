@@ -21,11 +21,26 @@ export function memoryForPrompt(brief: MemoryBrief, budget: number): MemoryBrief
     facts: [],
     messages: [],
     searches: [],
+    ...(brief.graphFacts?.length ? { graphFacts: [] } : {}),
+    ...(brief.activityCards?.length ? { activityCards: [] } : {}),
   };
   const keep = <T>(target: T[], item: T) => {
     target.push(item);
     if (JSON.stringify(result).length > budget) target.pop();
   };
+  if (brief.graphFacts?.length && result.graphFacts) {
+    for (const gf of brief.graphFacts) {
+      keep(result.graphFacts, gf.slice(0, 220));
+    }
+  }
+  if (brief.activityCards?.length && result.activityCards) {
+    for (const card of brief.activityCards) {
+      keep(result.activityCards, {
+        ...card,
+        summary: card.summary.slice(0, 320),
+      });
+    }
+  }
   for (const note of brief.facts) {
     keep(result.facts, {
       id: note.id,

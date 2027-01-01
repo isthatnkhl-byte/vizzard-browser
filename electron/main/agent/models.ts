@@ -1164,7 +1164,11 @@ export async function* streamAnthropicTurn(opts: {
       throw watchdog.timeoutError("Anthropic");
     }
 
-    usage.totalTokens = usage.inputTokens + usage.outputTokens;
+    usage.totalTokens =
+      usage.inputTokens +
+      (usage.cacheReadTokens ?? 0) +
+      (usage.cacheWriteTokens ?? 0) +
+      usage.outputTokens;
     yield { type: "usage", usage };
     yield { type: "done", stopReason, provider: opts.ai.provider, model: opts.spec.id };
   } catch (err) {
@@ -1771,12 +1775,6 @@ export async function* streamOpenAiResponsesTurn(opts: {
       ...(explicitCache ? { prompt_cache_breakpoint: { mode: "explicit" } } : {}),
     });
   }
-  if (opts.systemDynamicSuffix) {
-    systemContentParts.push({
-      type: "input_text",
-      text: opts.systemDynamicSuffix,
-    });
-  }
   const inputItems: unknown[] = [
     {
       role: roleForInstructions,
@@ -1860,6 +1858,14 @@ export async function* streamOpenAiResponsesTurn(opts: {
     } else {
       inputItems.push({ role: t.role, content: t.text });
     }
+  }
+
+  // Keep volatile per-step context at the tail so the system + owner + history KV prefix stays warm.
+  if (opts.systemDynamicSuffix) {
+    inputItems.push({
+      role: "user",
+      content: [{ type: "input_text", text: opts.systemDynamicSuffix }],
+    });
   }
 
   const responsesThinkingMap = opts.spec.compat?.thinkingLevelMap;
@@ -2059,8 +2065,10 @@ export async function* streamProviderTurn(opts: {
     return;
   }
   if (opts.spec.api === "claude-acp" || opts.spec.api === "cli-agent") {
+    const supportsImages = opts.ai.provider === "antigravity-cli";
     const serializedEntries = opts.turns.map((t) => {
       const parts: string[] = [];
+      const images: Array<{ data: string; mimeType: string }> = [];
       const header = t.role.toUpperCase();
       if (t.text.trim()) {
         parts.push(`${header}: ${t.text}`);
@@ -2068,9 +2076,16 @@ export async function* streamProviderTurn(opts: {
         parts.push(`${header}:`);
       }
       if (t.screenshotBase64) {
-        parts.push(
-          "[Screenshot captured in Vizzard, but headless CLI mode is text-only and cannot view image pixels. Rely on tab_read, tab_find_by_text, tab_scroll_until, tab_scroll, or tab_run (frozen page.* RPCs, never bare document/window) instead of calling tab_screenshot.]",
-        );
+        if (supportsImages) {
+          images.push({ data: t.screenshotBase64, mimeType: "image/jpeg" });
+          parts.push(
+            "[Live webpage screenshot attached as an image block — inspect the actual pixels directly.]",
+          );
+        } else {
+          parts.push(
+            "[Screenshot captured in Vizzard, but headless CLI mode is text-only and cannot view image pixels. Rely on tab_read, tab_find_by_text, tab_scroll_until, tab_scroll, or tab_run (frozen page.* RPCs, never bare document/window) instead of calling tab_screenshot.]",
+          );
+        }
       }
       if (t.toolCalls?.length) {
         for (const tc of t.toolCalls) {
@@ -2086,14 +2101,18 @@ export async function* streamProviderTurn(opts: {
           );
         }
       }
-      return { role: t.role, text: parts.join("\n") };
+      return { role: t.role, text: parts.join("\n"), ...(images.length > 0 ? { images } : {}) };
     });
+
+    const latestImages = [...serializedEntries]
+      .reverse()
+      .find((e) => e.images && e.images.length > 0)?.images;
 
     const promptText = [
       opts.systemText,
       opts.ownerContextText,
       opts.systemDynamicSuffix,
-      formatVizzardCliToolsSection(opts.tools),
+      formatVizzardCliToolsSection(opts.tools, { supportsImages }),
       ...serializedEntries.map((e) => e.text),
       "ASSISTANT:",
     ]
@@ -2107,6 +2126,7 @@ export async function* streamProviderTurn(opts: {
       effort: opts.ai.effort,
       apiKey: opts.ai.apiKey,
       prompt: promptText,
+      ...(latestImages?.length ? { images: latestImages } : {}),
       tools: opts.tools,
       streamEvents: true,
       signal: opts.signal,

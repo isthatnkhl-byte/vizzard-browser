@@ -87,18 +87,6 @@ export function buildCursorOverlayScript(opts: CursorOverlayScriptOptions): stri
     #__vz-ai-cursor-root .__vz-fallback-orb{font:700 19px/1 system-ui,-apple-system,sans-serif;color:#0f172a;letter-spacing:-0.02em;}
   `.replace(/\s+/g, " ").trim();
 
-  const innerHtml = `
-    <div class="__vz-ripple"></div>
-    <svg class="__vz-pointer-svg" width="24" height="24" viewBox="0 0 24 24">
-      <path class="__vz-arrow" d="M4 3 L19 11.5 L11.8 13.6 L9 20.5 Z" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/>
-    </svg>
-    <div class="__vz-avatar" data-activity="${activity}">
-      <div class="__vz-orbit-ring"></div>
-      <img class="__vz-3d-frame" alt="" style="display:none"/>
-      <span class="__vz-fallback-orb">${initialLetter}</span>
-    </div>
-  `.replace(/\s+/g, " ").trim();
-
   return `(() => {
     const ROOT_ID = '__vz-ai-cursor-root';
     const STYLE_ID = '__vz-ai-cursor-style';
@@ -108,22 +96,142 @@ export function buildCursorOverlayScript(opts: CursorOverlayScriptOptions): stri
     const act = ${JSON.stringify(activity)};
     const clicking = ${clicking};
     const nextFrames = ${JSON.stringify(activeFrames)};
+    const initialLetter = ${JSON.stringify(initialLetter)};
 
     let st = document.getElementById(STYLE_ID);
     if (!st) {
-      st = document.createElement('style');
-      st.id = STYLE_ID;
-      st.textContent = ${JSON.stringify(cssRules)};
-      (document.head || document.documentElement).appendChild(st);
+      try {
+        st = document.createElement('style');
+        st.id = STYLE_ID;
+        st.textContent = ${JSON.stringify(cssRules)};
+        (document.head || document.documentElement).appendChild(st);
+      } catch {}
     }
 
     let root = document.getElementById(ROOT_ID);
     if (!root) {
+      // 100% Trusted-Types & strict style-src CSP-safe DOM construction:
+      // never uses innerHTML, and sets critical layout via CSSOM .style.* so
+      // sites blocking <style> injection (Google, GitHub, YouTube, Discord) still render the live cursor at (tx, ty).
       root = document.createElement('div');
       root.id = ROOT_ID;
       root.setAttribute('aria-hidden', 'true');
-      root.innerHTML = ${JSON.stringify(innerHtml)};
-      (document.body || document.documentElement).appendChild(root);
+      root.setAttribute('data-vz-overlay', '1');
+      Object.assign(root.style, {
+        position: 'fixed',
+        left: '0px',
+        top: '0px',
+        width: '26px',
+        height: '26px',
+        zIndex: '2147483647',
+        pointerEvents: 'none',
+        overflow: 'visible',
+        willChange: 'transform',
+        margin: '0',
+        padding: '0',
+      });
+
+      const rippleEl = document.createElement('div');
+      rippleEl.className = '__vz-ripple';
+      Object.assign(rippleEl.style, {
+        position: 'absolute',
+        left: '2px',
+        top: '2px',
+        width: '28px',
+        height: '28px',
+        borderRadius: '999px',
+        opacity: '0',
+        pointerEvents: 'none',
+        boxSizing: 'border-box',
+      });
+      root.appendChild(rippleEl);
+
+      const svgNS = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(svgNS, 'svg');
+      svg.setAttribute('class', '__vz-pointer-svg');
+      svg.setAttribute('width', '26');
+      svg.setAttribute('height', '26');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      Object.assign(svg.style, {
+        display: 'block',
+        position: 'absolute',
+        left: '0px',
+        top: '0px',
+        width: '26px',
+        height: '26px',
+        overflow: 'visible',
+        filter: 'drop-shadow(0 2px 6px rgba(0,0,0,0.52))',
+        pointerEvents: 'none',
+      });
+      const path = document.createElementNS(svgNS, 'path');
+      path.setAttribute('class', '__vz-arrow');
+      path.setAttribute('d', 'M3.5 2.5 L19.5 11.5 L12.0 13.7 L9.0 21.0 Z');
+      path.setAttribute('stroke', '#ffffff');
+      path.setAttribute('stroke-width', '1.8');
+      path.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(path);
+      root.appendChild(svg);
+
+      const av = document.createElement('div');
+      av.className = '__vz-avatar';
+      av.setAttribute('data-activity', act);
+      Object.assign(av.style, {
+        position: 'absolute',
+        left: '18px',
+        top: '20px',
+        width: '48px',
+        height: '48px',
+        borderRadius: '999px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: '#ffffff',
+        border: '2.5px solid ' + col,
+        boxShadow: '0 8px 22px rgba(0,0,0,0.36), 0 0 0 1px rgba(15,23,42,0.14)',
+        overflow: 'hidden',
+        boxSizing: 'border-box',
+        pointerEvents: 'none',
+      });
+      const orbit = document.createElement('div');
+      orbit.className = '__vz-orbit-ring';
+      Object.assign(orbit.style, {
+        position: 'absolute',
+        inset: '2px',
+        borderRadius: '999px',
+        pointerEvents: 'none',
+      });
+      av.appendChild(orbit);
+      const img = document.createElement('img');
+      img.className = '__vz-3d-frame';
+      img.alt = '';
+      Object.assign(img.style, {
+        width: '100%',
+        height: '100%',
+        objectFit: 'cover',
+        objectPosition: 'center 38%',
+        transform: 'scale(1.12)',
+        display: 'none',
+        pointerEvents: 'none',
+        borderRadius: '999px',
+      });
+      av.appendChild(img);
+      const orb = document.createElement('span');
+      orb.className = '__vz-fallback-orb';
+      orb.textContent = initialLetter;
+      Object.assign(orb.style, {
+        fontFamily: 'system-ui,-apple-system,sans-serif',
+        fontWeight: '700',
+        fontSize: '18px',
+        lineHeight: '1',
+        color: '#0f172a',
+        letterSpacing: '-0.02em',
+      });
+      av.appendChild(orb);
+      root.appendChild(av);
+
+      (document.documentElement || document.body).appendChild(root);
+    } else if (!root.isConnected) {
+      (document.documentElement || document.body).appendChild(root);
     }
 
     root.style.setProperty('--vz-c', col);
@@ -133,7 +241,7 @@ export function buildCursorOverlayScript(opts: CursorOverlayScriptOptions): stri
     const avatar = root.querySelector('.__vz-avatar');
     const parseColorLum = (raw) => {
       if (!raw || raw === 'transparent') return null;
-      const m = raw.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/i);
+      const m = raw.match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,\\s/]+([\\d.]+))?/i);
       if (!m) return null;
       const a = m[4] === undefined ? 1 : Number(m[4]);
       if (!Number.isFinite(a) || a < 0.15) return null;
@@ -287,11 +395,35 @@ export function buildCursorOverlayScript(opts: CursorOverlayScriptOptions): stri
     }
 
     const ripple = root.querySelector('.__vz-ripple');
-    if (ripple && clicking) {
-      ripple.style.border = '2px solid ' + col;
-      ripple.style.animation = 'none';
-      void ripple.offsetWidth;
-      ripple.style.animation = '__vzRipple 420ms ease-out forwards';
+    const pointerSvg = root.querySelector('.__vz-pointer-svg');
+    if (clicking) {
+      if (ripple) {
+        ripple.style.border = '2.5px solid ' + col;
+        if (typeof ripple.animate === 'function') {
+          ripple.animate(
+            [
+              { transform: 'translate(-50%,-50%) scale(0.32)', opacity: 0.95 },
+              { transform: 'translate(-50%,-50%) scale(2.4)', opacity: 0 },
+            ],
+            { duration: 420, easing: 'ease-out', fill: 'forwards' },
+          );
+        } else {
+          ripple.style.animation = 'none';
+          void ripple.offsetWidth;
+          ripple.style.animation = '__vzRipple 420ms ease-out forwards';
+        }
+      }
+      if (pointerSvg && typeof pointerSvg.animate === 'function') {
+        pointerSvg.animate(
+          [
+            { transform: 'scale(1)' },
+            { transform: 'scale(0.82)' },
+            { transform: 'scale(1.06)' },
+            { transform: 'scale(1)' },
+          ],
+          { duration: 240, easing: 'cubic-bezier(0.22,1,0.36,1)' },
+        );
+      }
     }
   })()`;
 }

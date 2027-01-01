@@ -103,7 +103,12 @@ export function isContextExhausted(opts: {
   overflow?: boolean;
 }): boolean {
   if (opts.overflow) return true;
-  if (opts.stopReason !== "incomplete" && opts.stopReason !== "length" && opts.stopReason !== "max_tokens") {
+  const normalizedReason = opts.stopReason?.trim().toLowerCase();
+  if (
+    normalizedReason !== "incomplete" &&
+    normalizedReason !== "length" &&
+    normalizedReason !== "max_tokens"
+  ) {
     return false;
   }
   if (!opts.usage) return false;
@@ -311,29 +316,45 @@ export interface TimestampedConversationTurn extends ConversationTurn {
 }
 
 /**
- * Trims oversized (`> 2000` chars) `toolResults` from earlier requests (`timestamp < startedAt`),
- * sparing smaller (`<= 2000`) results so recent turns stay concise without busting active-turn cache.
+ * Trims oversized (`> 2000` chars) `toolResults` from earlier requests (`timestamp < startedAt`)
+ * OR earlier tool-result turns within a long multi-step run (sparing the last `keepRecentToolTurns`
+ * tool-result turns so active working context stays intact while earlier steps stay lean).
  */
 export function pruneEarlierResults(
   turns: TimestampedConversationTurn[],
   startedAt: number,
   keptChars = KEPT_RESULT_CHARACTERS,
+  keepRecentToolTurns = 6,
 ): { turns: TimestampedConversationTurn[]; prunedCount: number } {
   if (!startedAt) return { turns, prunedCount: 0 };
+  // Identify the indices of the last `keepRecentToolTurns` tool-result turns
+  const toolTurnIndices: number[] = [];
+  for (let i = 0; i < turns.length; i += 1) {
+    if (turns[i]!.role === "user" && turns[i]!.toolResults?.length) {
+      toolTurnIndices.push(i);
+    }
+  }
+  const protectedIndices = new Set(
+    toolTurnIndices.slice(Math.max(0, toolTurnIndices.length - Math.max(0, keepRecentToolTurns))),
+  );
+
   let prunedCount = 0;
-  const pruned = turns.map((turn) => {
+  const pruned = turns.map((turn, idx) => {
     if (turn.role !== "user" || !turn.toolResults?.length) return turn;
     const ts = turn.timestamp ?? 0;
-    if (ts >= startedAt) return turn;
+    const isEarlierRequest = ts < startedAt;
+    const isStaleInLongRun = !protectedIndices.has(idx) && toolTurnIndices.length > keepRecentToolTurns;
+    if (!isEarlierRequest && !isStaleInLongRun) return turn;
+    const effectiveKeptChars = isEarlierRequest ? keptChars : Math.max(keptChars, 4_000);
 
     let changed = false;
     const nextResults = turn.toolResults.map((tr) => {
-      if (tr.output.length <= keptChars) return tr;
+      if (tr.output.length <= effectiveKeptChars) return tr;
       changed = true;
       prunedCount++;
       return {
         ...tr,
-        output: `This ${tr.name} result (${tr.output.length.toLocaleString("en-US")} characters) came from an earlier request and is no longer in context. If you need its details, read the source again. Never repeat an action only to see its result.`,
+        output: `This ${tr.name} result (${tr.output.length.toLocaleString("en-US")} characters) came from an earlier ${isEarlierRequest ? "request" : "step"} and is no longer in context. If you need its details, read the source again. Never repeat an action only to see its result.`,
       };
     });
 
@@ -362,6 +383,8 @@ export function collapseSupersededTabSnapshots<T extends TimestampedConversation
         const rawTab = tc.input?.tabId;
         if (typeof rawTab === "string" && rawTab.trim()) {
           callTabById.set(tc.id, rawTab.trim());
+        } else if (SUPERSEDE_TRIGGER_NAMES.has(tc.name)) {
+          callTabById.set(tc.id, "__active__");
         }
       }
     }

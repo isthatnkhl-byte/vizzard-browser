@@ -7,16 +7,53 @@ import type { AiEffortLevel, CliAgentProviderKind } from "../../../shared/types"
 import type { AgentToolDefinition, ModelStreamEvent, ModelStreamUsage } from "../ports";
 import { toModelRequestError } from "./failureTaxonomy";
 import { AGENT_TOOL_DEFINITIONS } from "./toolExecutor";
+import { AgyAcpClient, type AgyAcpPromptBlock } from "./agyAcpClient";
 
 const CLI_STREAM_SILENCE_MS = 2 * 60_000;
 const PERSISTENT_CLI_IDLE_TTL_MS = 5 * 60_000;
 const PERSISTENT_CLI_MAX_SESSIONS = 4;
 
+interface PersistentAcpSession {
+  key: string;
+  signature: string;
+  client: AgyAcpClient;
+  prefixHashes: string[];
+  lastDynamicSuffixHash: string;
+  busy: boolean;
+  lastUsedAt: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+const PERSISTENT_ACP_SESSIONS = new Map<string, PersistentAcpSession>();
+
+function disposeAcpSession(session: PersistentAcpSession): void {
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer);
+    session.idleTimer = undefined;
+  }
+  if (PERSISTENT_ACP_SESSIONS.get(session.key) === session) {
+    PERSISTENT_ACP_SESSIONS.delete(session.key);
+  }
+  session.client.close();
+}
+
+function armAcpSessionIdleTimer(session: PersistentAcpSession): void {
+  if (session.idleTimer) clearTimeout(session.idleTimer);
+  session.idleTimer = setTimeout(() => {
+    if (!session.busy) disposeAcpSession(session);
+  }, PERSISTENT_CLI_IDLE_TTL_MS);
+  session.idleTimer.unref?.();
+}
+
 export interface PersistentCliTurnOptions {
   sessionKey: string;
   systemSignature: string;
   dynamicSuffix?: string;
-  serializedTurns: Array<{ role: string; text: string }>;
+  serializedTurns: Array<{
+    role: string;
+    text: string;
+    images?: Array<{ data: string; mimeType: string }>;
+  }>;
 }
 
 export interface ClaudeAcpMcpServerConfig {
@@ -31,6 +68,7 @@ export interface ClaudeAcpRunOptions {
   model?: string;
   effort?: AiEffortLevel;
   prompt: string;
+  images?: Array<{ data: string; mimeType: string }>;
   apiKey?: string;
   signal?: AbortSignal;
   tools?: AgentToolDefinition[];
@@ -247,6 +285,7 @@ export function formatVizzardMcpToolAppendix(
  */
 export function formatVizzardCliToolsSection(
   tools: readonly AgentToolDefinition[] = [],
+  opts?: { supportsImages?: boolean },
 ): string {
   if (!tools || tools.length === 0) return "";
   const compactTools = tools.map((t) => ({
@@ -254,6 +293,9 @@ export function formatVizzardCliToolsSection(
     description: t.description,
     parameters: t.parameters,
   }));
+  const visionRule = opts?.supportsImages
+    ? "4. MULTIMODAL VISION ENABLED: You CAN see webpage screenshots natively as attached image blocks! Whenever a task or question depends on visual content (photos, people, quizzes, charts, diagrams, layouts, or unlabeled icons), call `tab_screenshot({ tabId, annotate: true })` (or inspect the auto-attached screenshot) and identify what you actually see — NEVER guess visually."
+    : "4. TEXT-ONLY SCREENSHOT LIMIT: Headless CLI mode cannot view screenshot pixels (`tab_screenshot` output is stripped to a text placeholder). Do NOT waste turns calling `tab_screenshot` expecting to read images; use `tab_read`, `tab_find_by_text`, `tab_scroll_until`, `tab_scroll`, `tab_read({ selector })`, or `tab_run` instead.";
   return [
     "<vizzard_cli_tools>",
     "IMPORTANT: You are connected directly to Vizzard (a live desktop Chromium browser) and HAVE FULL LIVE CONTROL over browser tabs, pages, PDFs, DOM elements, clicks, dragging, typing, scrolling, and background tasks via ONLY the Vizzard tools listed below.",
@@ -261,7 +303,7 @@ export function formatVizzardCliToolsSection(
     "1. NEVER claim you do not have browser-tab tools or cannot inspect/open/control live tabs. You DO have them here.",
     "2. STRICTLY FORBIDDEN: NEVER invoke any of your own built-in IDE/CLI/assistant tools (such as `run_command`, `view_file`, `list_dir`, `grep_search`, `find_by_name`, `write_to_file`, `read_url_content`, `search_web`, `open_browser_url`, `read_browser_page`, `browser_*`, `call_mcp_tool`, or `invoke_subagent`). Headless CLI mode auto-denies built-in tools and aborts with empty output.",
     "3. Whenever a task requires inspecting or acting on any open webpage, PDF, document, Telegram/chat message, click, drag, type, scroll, wait, or background web task, ALWAYS invoke Vizzard tools below.",
-    "4. TEXT-ONLY SCREENSHOT LIMIT: Headless CLI mode cannot view screenshot pixels (`tab_screenshot` output is stripped to a text placeholder). Do NOT waste turns calling `tab_screenshot` expecting to read images; use `tab_read`, `tab_find_by_text`, `tab_scroll_until`, `tab_scroll`, `tab_read({ selector })`, or `tab_run` instead.",
+    visionRule,
     "5. FEWER TURNS & LONG PAGES: `tab_open` and `tab_navigate` return the initial snapshot automatically (`observe` defaults to `true`, pass `false` to skip), and `tab_click` defaults to `observe: \"auto\"` (brief settle wait + compact `page_diff` on navigation/DOM change). Also pass `observe: true` on `tab_type` or `tab_scroll` whenever you need to inspect immediately afterward — skip separate `tab_read` turns! Batch predictable action pairs in one `vizzard_tool_call` JSON array (e.g. `tab_type` with `humanLike: false` for fast chunked code-editor insertion + `tab_click` Submit). After Submit or SPA actions, ALWAYS pass event conditions to `tab_wait` (`text`, `selector`, or `url`, e.g. `text: \"Accepted\"`) instead of blind `waitMs` delays. Prefer `tab_read({ selector })` or `tab_read({ full: false })` when you only need a heading, form, or result banner. On long/paginated pages, prefer `tab_scroll_until({ matchText })` or a single `tab_run` loop (`page.evaluate(\"<expr>\" | () => ...)` with no VM closures and `page.click(\"<selector>\" | { role, name, text, elementId })`; never bare `document`/`window`/`fetch` globals) instead of repeating `Load More` + `tab_find_by_text`.",
     "6. To invoke one or more Vizzard tools, output a fenced block with tag `vizzard_tool_call` containing valid JSON `{ \"name\": \"<tool_name>\", \"input\": { ... } }` (or a JSON array of calls), and then STOP your message immediately so Vizzard executes them and returns `<vizzard_tool_result>` on the next turn:",
     "```vizzard_tool_call",
@@ -349,6 +391,19 @@ export function parseCliToolCallsFromText(
 
   let cleaned = rawText.replace(
     /```(?:vizzard_tool_call|vizzard-tool-call)\s*\r?\n([\s\S]*?)```/gi,
+    (full, body: string) => {
+      const calls = tryParseJsonCalls(body);
+      if (calls.length > 0) {
+        toolCalls.push(...calls);
+        return "";
+      }
+      return full;
+    },
+  );
+
+  // Fallback for an unclosed trailing ```vizzard_tool_call fence when the model stops right after `]` / `}`
+  cleaned = cleaned.replace(
+    /```(?:vizzard_tool_call|vizzard-tool-call)\s*\r?\n([\s\S]+)$/i,
     (full, body: string) => {
       const calls = tryParseJsonCalls(body);
       if (calls.length > 0) {
@@ -1258,6 +1313,158 @@ export class ClaudeAcpHost {
     return session;
   }
 
+  private async runAgyAcpTurn(
+    preset: CliAgentPreset,
+    exe: string,
+    opts: ClaudeAcpRunOptions,
+    fullPrompt: string,
+  ): Promise<AttemptOutcome> {
+    if (opts.signal?.aborted) {
+      throw new DOMException(`${preset.label} run aborted`, "AbortError");
+    }
+    const secrets = opts.apiKey ? [opts.apiKey] : [];
+    const persistent = opts.persistent;
+    const sessionKey = persistent?.sessionKey || `acp-oneshot-${crypto.randomUUID()}`;
+    const configSignature = computePersistentConfigSignature(preset, exe, opts);
+    const signature = persistent
+      ? computePersistentSignature(configSignature, opts)
+      : configSignature;
+    const turnHashes = persistent
+      ? persistent.serializedTurns.map((t) =>
+          sha256Hex(`${t.role}:${t.text}:${t.images?.length ?? 0}`),
+        )
+      : [];
+    const dynamicSuffix = (persistent?.dynamicSuffix || "").trim();
+    const dynamicSuffixHash = sha256Hex(dynamicSuffix);
+
+    const existing = persistent ? PERSISTENT_ACP_SESSIONS.get(sessionKey) : undefined;
+    let canReuse = false;
+    let deltaText = "";
+    let deltaImages: Array<{ data: string; mimeType: string }> = [];
+
+    if (
+      existing &&
+      existing.client.isAlive() &&
+      !existing.busy &&
+      existing.signature === signature &&
+      turnHashes.length > existing.prefixHashes.length &&
+      existing.prefixHashes.every((h, idx) => turnHashes[idx] === h)
+    ) {
+      const freshTurns = persistent!.serializedTurns
+        .slice(existing.prefixHashes.length)
+        .filter((t) => t.role !== "assistant" && (t.text.trim().length > 0 || (t.images?.length ?? 0) > 0));
+      if (freshTurns.length > 0) {
+        canReuse = true;
+        const parts: string[] = [];
+        if (dynamicSuffix && dynamicSuffixHash !== existing.lastDynamicSuffixHash) {
+          parts.push(`[Updated browser context]\n${dynamicSuffix}`);
+        }
+        for (const ft of freshTurns) {
+          if (ft.text.trim()) parts.push(ft.text);
+          if (ft.images?.length) deltaImages.push(...ft.images);
+        }
+        deltaText = parts.join("\n\n");
+      }
+    }
+
+    let session: PersistentAcpSession;
+    if (canReuse && existing) {
+      session = existing;
+    } else {
+      if (existing) disposeAcpSession(existing);
+      while (PERSISTENT_ACP_SESSIONS.size >= PERSISTENT_CLI_MAX_SESSIONS) {
+        let oldest: PersistentAcpSession | null = null;
+        for (const s of PERSISTENT_ACP_SESSIONS.values()) {
+          if (!s.busy && (!oldest || s.lastUsedAt < oldest.lastUsedAt)) oldest = s;
+        }
+        if (!oldest) break;
+        disposeAcpSession(oldest);
+      }
+      const client = new AgyAcpClient({ executablePath: exe });
+      await client.startSession([], { model: opts.model, effort: opts.effort });
+      session = {
+        key: sessionKey,
+        signature,
+        client,
+        prefixHashes: [],
+        lastDynamicSuffixHash: "",
+        busy: false,
+        lastUsedAt: Date.now(),
+      };
+      if (persistent) {
+        PERSISTENT_ACP_SESSIONS.set(sessionKey, session);
+      }
+    }
+
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = undefined;
+    }
+    session.busy = true;
+    session.lastUsedAt = Date.now();
+
+    const blocks: AgyAcpPromptBlock[] = [];
+    const textBody = canReuse ? deltaText : fullPrompt;
+    blocks.push({ type: "text", text: textBody });
+    const imagesToSend = canReuse ? deltaImages : (opts.images ?? []);
+    for (const img of imagesToSend.slice(-2)) {
+      if (img.data) {
+        blocks.push({
+          type: "image",
+          data: img.data,
+          mimeType: img.mimeType || "image/jpeg",
+        });
+      }
+    }
+
+    let emittedAnyDelta = false;
+    try {
+      const res = await session.client.prompt(blocks, {
+        signal: opts.signal,
+        onUpdate: (u) => {
+          if (u.type === "text_delta" && u.textDelta) {
+            emittedAnyDelta = true;
+            opts.onDelta?.(u.textDelta);
+          } else if (u.type === "usage" && u.usage) {
+            opts.onUsage?.(u.usage);
+          }
+        },
+      });
+      if (res.usage) {
+        opts.onUsage?.(res.usage);
+      }
+      session.busy = false;
+      session.lastUsedAt = Date.now();
+      if (persistent) {
+        session.prefixHashes = turnHashes;
+        session.lastDynamicSuffixHash = dynamicSuffixHash;
+        armAcpSessionIdleTimer(session);
+      } else {
+        disposeAcpSession(session);
+      }
+      return { kind: "ok", text: res.text };
+    } catch (err) {
+      session.busy = false;
+      disposeAcpSession(session);
+      if (opts.signal?.aborted) {
+        throw new DOMException(`${preset.label} run aborted`, "AbortError");
+      }
+      if (canReuse && !emittedAnyDelta) {
+        // Warm ACP session dropped before emitting output; retry cleanly once on a fresh cold session
+        return this.runAgyAcpTurn(preset, exe, opts, fullPrompt);
+      }
+      return {
+        kind: "error",
+        emittedAnyDelta,
+        error: toModelRequestError(
+          err instanceof Error ? err.message : String(err),
+          false,
+          secrets,
+        ),
+      };
+    }
+  }
+
   private runPersistentTurn(
     preset: CliAgentPreset,
     exe: string,
@@ -1455,7 +1662,7 @@ export class ClaudeAcpHost {
       opts.tools.length > 0 &&
       !basePrompt.includes("<vizzard_cli_tools>")
     ) {
-      basePrompt = `${formatVizzardCliToolsSection(opts.tools)}\n\n${basePrompt}`;
+      basePrompt = `${formatVizzardCliToolsSection(opts.tools, { supportsImages: preset.id === "antigravity-cli" })}\n\n${basePrompt}`;
     }
 
     const runAttempt = (
@@ -1464,6 +1671,11 @@ export class ClaudeAcpHost {
       allowEffortRetry: boolean,
       allowDeniedRetry: boolean,
     ): Promise<AttemptOutcome> => {
+      const isRealAgyBinary =
+        !attemptOpts.executablePath || /^agy(?:\.exe)?$/i.test(path.basename(exe));
+      if (preset.id === "antigravity-cli" && isRealAgyBinary) {
+        return this.runAgyAcpTurn(preset, exe, attemptOpts, promptText);
+      }
       if (
         attemptOpts.persistent?.sessionKey &&
         preset.supportsPersistentStreamJson &&

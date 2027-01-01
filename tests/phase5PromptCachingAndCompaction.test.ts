@@ -587,11 +587,14 @@ describe("Phase 5: 3-Layer Prompt Caching, Context Compaction, Image Hysteresis 
       );
       expect(oaiRes.text).toBe("key ok");
       expect(received[1].body.prompt_cache_key).toBe(cacheKey);
-      const oaiInput = received[1].body.input as Array<{ content: Array<Record<string, unknown>> }>;
-      expect(oaiInput[0].content).toHaveLength(3);
-      expect(oaiInput[0].content[0].prompt_cache_breakpoint).toEqual({ mode: "explicit" });
-      expect(oaiInput[0].content[1].prompt_cache_breakpoint).toEqual({ mode: "explicit" });
-      expect(oaiInput[0].content[2].prompt_cache_breakpoint).toBeUndefined();
+      const oaiInput = received[1].body.input as Array<{ role?: string; content: Array<Record<string, unknown>> | string }>;
+      expect(oaiInput[0].content).toHaveLength(2);
+      const sysParts = oaiInput[0].content as Array<Record<string, unknown>>;
+      expect(sysParts[0].prompt_cache_breakpoint).toEqual({ mode: "explicit" });
+      expect(sysParts[1].prompt_cache_breakpoint).toEqual({ mode: "explicit" });
+      const tailMsg = oaiInput[oaiInput.length - 1]!;
+      expect(tailMsg.role).toBe("user");
+      expect(JSON.stringify(tailMsg.content)).toContain("Layer3 Volatile Time");
     } finally {
       __setAllowLoopbackModelEndpointsForTests(false);
       await new Promise<void>((r) => srv.close(() => r()));

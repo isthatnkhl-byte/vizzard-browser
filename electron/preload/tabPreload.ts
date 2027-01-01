@@ -66,6 +66,94 @@ if (!isGoogleAuthOrigin) {
   } catch {
     // Ignore if main handler is unavailable
   }
+
+  // Native-blocker interception: while a tab is actively driven by Vizzard's agent,
+  // short-circuit modal OS pickers (window.print / File System Access pickers) so
+  // autonomous turns never deadlock waiting on an unclickable native OS dialog.
+  let nativeBlockerShimInstalled = false;
+  const installNativeBlockerShim = () => {
+    if (nativeBlockerShimInstalled) return;
+    nativeBlockerShimInstalled = true;
+    const shimCode = `(() => {
+      if (window.__vzNativeBlockerShim) return;
+      Object.defineProperty(window, "__vzNativeBlockerShim", { value: true, configurable: false });
+      const origPrint = typeof window.print === "function" ? window.print.bind(window) : null;
+      if (origPrint) {
+        window.print = function vzGuardedPrint() {
+          if (window.__vzAgentControlled === true) {
+            window.dispatchEvent(new CustomEvent("__vz_native_blocker", { detail: { kind: "print" } }));
+            return undefined;
+          }
+          return origPrint();
+        };
+      }
+      for (const apiName of ["showOpenFilePicker", "showSaveFilePicker", "showDirectoryPicker"]) {
+        const orig = typeof window[apiName] === "function" ? window[apiName].bind(window) : null;
+        if (!orig) continue;
+        window[apiName] = function vzGuardedPicker(...args) {
+          if (window.__vzAgentControlled === true) {
+            window.dispatchEvent(new CustomEvent("__vz_native_blocker", { detail: { kind: apiName } }));
+            return Promise.reject(new DOMException("Blocked native picker during automated tab control.", "AbortError"));
+          }
+          return orig(...args);
+        };
+      }
+      // Suppress fullscreen hijacks while agent-controlled
+      if (typeof Element !== "undefined" && Element.prototype) {
+        const origFs = typeof Element.prototype.requestFullscreen === "function"
+          ? Element.prototype.requestFullscreen
+          : null;
+        if (origFs) {
+          Element.prototype.requestFullscreen = function vzGuardedFullscreen(...args) {
+            if (window.__vzAgentControlled === true) {
+              window.dispatchEvent(new CustomEvent("__vz_native_blocker", { detail: { kind: "requestFullscreen" } }));
+              return Promise.reject(new DOMException("Blocked fullscreen during automated tab control.", "NotAllowedError"));
+            }
+            return origFs.apply(this, args);
+          };
+        }
+      }
+      // Short-circuit blocking Notification permission prompts while agent-controlled
+      if (typeof Notification !== "undefined" && typeof Notification.requestPermission === "function") {
+        const origNotif = Notification.requestPermission.bind(Notification);
+        Notification.requestPermission = function vzGuardedNotificationPermission(...args) {
+          if (window.__vzAgentControlled === true) {
+            window.dispatchEvent(new CustomEvent("__vz_native_blocker", { detail: { kind: "Notification.requestPermission" } }));
+            return Promise.resolve("denied");
+          }
+          return origNotif(...args);
+        };
+      }
+      // Prevent beforeunload modal confirmation dialogs from deadlocking agent navigation
+      window.addEventListener("beforeunload", (ev) => {
+        if (window.__vzAgentControlled === true) {
+          ev.stopImmediatePropagation();
+          try { Object.defineProperty(ev, "returnValue", { value: undefined, writable: true }); } catch {}
+          window.dispatchEvent(new CustomEvent("__vz_native_blocker", { detail: { kind: "beforeunload" } }));
+        }
+      }, true);
+    })();`;
+    void webFrame.executeJavaScript(shimCode, false).catch(() => {});
+  };
+
+  window.addEventListener("__vz_native_blocker", (evt) => {
+    try {
+      const detail = (evt as CustomEvent<{ kind?: string }>).detail;
+      ipcRenderer.send("vizzard:native-blocker-intercepted", {
+        kind: typeof detail?.kind === "string" ? detail.kind : "unknown",
+      });
+    } catch {
+      // Ignore if channel is unavailable
+    }
+  });
+
+  ipcRenderer.on("vizzard:agent-controlled-changed", (_event, controlled: unknown) => {
+    const active = controlled === true;
+    if (active) installNativeBlockerShim();
+    void webFrame
+      .executeJavaScript(`window.__vzAgentControlled = ${active ? "true" : "false"};`, false)
+      .catch(() => {});
+  });
 }
 
 // Notify main process when user clicks/taps inside any frame of a managed web tab

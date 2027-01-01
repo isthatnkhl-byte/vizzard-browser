@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { neutralised, untrustedBlock, untrustedParts } from "./prompt";
 import { redactSecretText } from "../security/redaction";
@@ -55,6 +55,28 @@ export function createContextOutput(
   getSecrets?: () => Iterable<string>,
 ) {
   const files = new Map<string, string>();
+  const MAX_SPILL_AGE_MS = 24 * 60 * 60 * 1000;
+
+  // Best-effort background cleanup of spilled outputs older than 24h on boot
+  void (async () => {
+    try {
+      const entries = await readdir(outputsDir);
+      const cutoff = Date.now() - MAX_SPILL_AGE_MS;
+      for (const entry of entries) {
+        const full = join(outputsDir, entry);
+        try {
+          const st = await stat(full);
+          if (st.isFile() && st.mtimeMs < cutoff) {
+            await unlink(full).catch(() => {});
+          }
+        } catch {
+          // ignore race
+        }
+      }
+    } catch {
+      // directory may not exist yet
+    }
+  })();
 
   const save = async (
     content: ContextOutputPart[],
@@ -115,6 +137,16 @@ export function createContextOutput(
       } else {
         file = join(outputsDir, `${key}.txt`);
         await writeFile(file, Buffer.from(text, "utf8"), { signal, mode: 0o600 });
+      }
+      if (files.size >= 256) {
+        const oldestKey = files.keys().next().value;
+        if (oldestKey !== undefined) {
+          const evictedPath = files.get(oldestKey);
+          files.delete(oldestKey);
+          if (evictedPath) {
+            void unlink(evictedPath).catch(() => {});
+          }
+        }
       }
       files.set(key, file);
     }

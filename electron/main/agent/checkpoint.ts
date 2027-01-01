@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ConversationTurn } from "./models";
 
@@ -264,6 +264,17 @@ export class SessionCheckpointStore {
   fileForThread(threadId: string): string {
     const hash = createHash("sha256").update(threadId).digest("hex").slice(0, 24);
     return join(this.sessionRoot, `${hash}.jsonl`);
+  }
+
+  deleteThread(threadId: string): void {
+    try {
+      const target = this.fileForThread(threadId);
+      if (existsSync(target)) {
+        unlinkSync(target);
+      }
+    } catch {
+      // Non-fatal cleanup error
+    }
   }
 
   saveMessages(threadId: string, messages: CheckpointMessage[]): {

@@ -950,7 +950,7 @@ export async function applyNativeChromeUserAgentMetadata(
       );
     }
 
-    // Bind worker / shared_worker / service_worker propagation once per WebContents (matches Strawberry pYe)
+    // Bind worker / shared_worker / service_worker propagation once per WebContents
     if (!state.workerAttachBound && typeof dbg.on === "function") {
       state.workerAttachBound = true;
       try {
@@ -1531,7 +1531,7 @@ export function ensureSessionHooks(
             !isMobileUa
           ) {
             // Match HTTP Sec-CH-UA exactly to navigator.userAgentData:
-            // - When native Blink userAgentMetadata is active (matching Strawberry), include "Google Chrome".
+            // - When native Blink userAgentMetadata is active, include "Google Chrome".
             // - Otherwise, keep unbranded Chromium brands (no fabricated "Google Chrome").
             const normalized = isAuthFlow && !hasNativeChromeMeta
               ? stripUnbrandedClientHintsHeader(lower, val)
@@ -1543,7 +1543,7 @@ export function ensureSessionHooks(
           }
         }
       }
-      // Strawberry qQt parity: ensure HTTPS requests from tabs with native Chrome metadata
+      // Ensure HTTPS requests from tabs with native Chrome metadata
       // always carry consistent Sec-CH-UA headers even if Chromium omitted them.
       if (
         hasNativeChromeMeta &&

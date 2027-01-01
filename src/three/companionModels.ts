@@ -10,7 +10,7 @@ import {
 
 export type CompanionVariant = 'koda';
 
-export type CompanionActivity =
+export type CoreCompanionActivity =
   | 'idle'
   | 'thinking'
   | 'searching'
@@ -19,6 +19,30 @@ export type CompanionActivity =
   | 'waiting'
   | 'greet'
   | 'celebrate';
+
+export type CustomCompanionAnimationId =
+  | 'wave_double'
+  | 'bow'
+  | 'happy_dance'
+  | 'twirl'
+  | 'salute'
+  | 'heart_hands'
+  | 'stretch'
+  | 'shrug'
+  | 'nod_yes'
+  | 'head_shake'
+  | 'clap'
+  | 'peace_pose'
+  | 'peek_a_boo'
+  | 'meditate'
+  | 'superhero'
+  | 'jazz_hands'
+  | 'dj_groove'
+  | 'tiptoe_sneak'
+  | 'sleepy_yawn'
+  | 'star_jump';
+
+export type CompanionActivity = CoreCompanionActivity | CustomCompanionAnimationId;
 
 export type CompanionPoseMode = 'full' | 'bust';
 
@@ -32,20 +56,50 @@ export interface CompanionPresetMeta {
 export interface CompanionAnimationMeta {
   id: CompanionActivity;
   label: string;
+  description: string;
+  category: 'core' | 'welcome' | 'expressive' | 'playful' | 'focus';
 }
 
+export const CORE_COMPANION_ANIMATIONS: readonly CompanionAnimationMeta[] = [
+  { id: 'idle', label: 'Stand', description: 'Upright neutral standing posture with subtle breathing and cursor eye tracking.', category: 'core' },
+  { id: 'greet', label: 'Greet', description: 'Friendly wave and welcoming posture.', category: 'core' },
+  { id: 'thinking', label: 'Think', description: 'Chin-ponder gesture synced to live reasoning and thought streams.', category: 'core' },
+  { id: 'searching', label: 'Search', description: 'Magnifying glass sweep active during web and memory search.', category: 'core' },
+  { id: 'reading', label: 'Read', description: 'Open book with turning pages active while reading or analyzing sources.', category: 'core' },
+  { id: 'typing', label: 'Type', description: 'Mechanical keyboard strokes active while writing text, UI inputs, or files.', category: 'core' },
+  { id: 'celebrate', label: 'Cheer', description: 'Joyful grounded cheer with happy eyes, warm sway, and expressive hand waves.', category: 'core' },
+];
+
+export const CUSTOM_COMPANION_ANIMATIONS: readonly CompanionAnimationMeta[] = [
+  { id: 'wave_double', label: 'Double Wave', description: 'Cheerful two-handed overhead welcome wave with a friendly side sway.', category: 'welcome' },
+  { id: 'bow', label: 'Polite Bow', description: 'Formal courteous bow from the waist with serene posture.', category: 'welcome' },
+  { id: 'happy_dance', label: 'Happy Dance', description: 'Upbeat rhythmic bounce with alternating knee bends and swinging arms.', category: 'playful' },
+  { id: 'twirl', label: 'Joyful Twirl', description: 'Graceful 360-degree spin with outstretched arms and sparkling joy.', category: 'playful' },
+  { id: 'salute', label: 'Ready Salute', description: 'Crisp playful salute showing readiness to take on any workspace task.', category: 'welcome' },
+  { id: 'heart_hands', label: 'Warm Heart', description: 'Both arms arched gently overhead into a warm heart frame with blush.', category: 'welcome' },
+  { id: 'stretch', label: 'Morning Stretch', description: 'Refreshing overhead reach with a gentle back arch and tiptoe lift.', category: 'expressive' },
+  { id: 'shrug', label: 'Curious Shrug', description: 'Palms-up shoulder raise with inquisitive head tilt.', category: 'expressive' },
+  { id: 'nod_yes', label: 'Warm Nod', description: 'Encouraging affirmative nods with open welcoming gesture.', category: 'expressive' },
+  { id: 'head_shake', label: 'Polite Decline', description: 'Calm side-to-side head shake respecting boundaries and limits.', category: 'expressive' },
+  { id: 'clap', label: 'Applause', description: 'Joyful two-hand rhythmic clapping with an upbeat mini bounce.', category: 'playful' },
+  { id: 'peace_pose', label: 'Victory Pose', description: 'Confident hip-tilt victory stance with celebratory raised arm.', category: 'playful' },
+  { id: 'peek_a_boo', label: 'Peek-a-Boo', description: 'Playful hands-over-eyes hide followed by a delighted surprise hop.', category: 'playful' },
+  { id: 'meditate', label: 'Zen Float', description: 'Calm levitating focus hover with steady mindful breathing.', category: 'focus' },
+  { id: 'superhero', label: 'Hero Stance', description: 'Bold hands-on-hips confidence pose ready to ship big goals.', category: 'focus' },
+  { id: 'jazz_hands', label: 'Sparkle Hands', description: 'Energetic flutter-wrist jazz hands framed by orbiting sparkles.', category: 'playful' },
+  { id: 'dj_groove', label: 'Focus Groove', description: 'Head-bobbing musical rhythm for deep creative sprints.', category: 'focus' },
+  { id: 'tiptoe_sneak', label: 'Stealth Sleuth', description: 'Detective tiptoe step with peering eyes scanning carefully.', category: 'focus' },
+  { id: 'sleepy_yawn', label: 'Cozy Yawn', description: 'Cute late-night drowsy stretch and gentle sway.', category: 'expressive' },
+  { id: 'star_jump', label: 'Star Jump', description: 'High-energy jumping-jack star leap celebrating major milestones.', category: 'playful' },
+];
+
 export const COMPANION_ANIMATION_SETS: readonly CompanionAnimationMeta[] = [
-  { id: 'idle', label: 'Stand' },
-  { id: 'greet', label: 'Greet' },
-  { id: 'thinking', label: 'Think' },
-  { id: 'searching', label: 'Search' },
-  { id: 'reading', label: 'Read' },
-  { id: 'typing', label: 'Type' },
-  { id: 'celebrate', label: 'Cheer' },
+  ...CORE_COMPANION_ANIMATIONS,
+  ...CUSTOM_COMPANION_ANIMATIONS,
 ];
 
 export const COMPANION_PRESETS: readonly CompanionPresetMeta[] = [
-  { id: 'koda', name: 'Koda', tagline: 'Web detective', accentHex: '#c26b67' },
+  { id: 'koda', name: 'Companion', tagline: 'Web detective', accentHex: '#c26b67' },
 ];
 
 export function normalizeCompanionVariant(_raw?: string | null): CompanionVariant {

@@ -366,9 +366,9 @@ export const ExternalAppsPage: React.FC<ExternalAppsPageProps> = ({
       }
 
       if (app.authStrategy === "oauth_or_token") {
-        setConnectTab(app.supportsDcr ? "oauth" : "token");
+        setConnectTab(app.pkceConnectorId || app.supportsDcr ? "oauth" : "token");
         setConnectPhase("idle");
-        setConnectShowOAuthAppFields(false);
+        setConnectShowOAuthAppFields(Boolean(app.pkceConnectorId));
         return;
       }
 
@@ -406,6 +406,29 @@ export const ExternalAppsPage: React.FC<ExternalAppsPageProps> = ({
     setConnectError("");
 
     if (connectTab === "oauth") {
+      if (connectApp.pkceConnectorId) {
+        setConnectPhase("authorizing");
+        try {
+          await api.invoke("mcp:pkce-connect", {
+            connectorId: connectApp.pkceConnectorId,
+            ...(connectClientId.trim() ? { clientId: connectClientId.trim() } : {}),
+            ...(connectClientSecret.trim() ? { clientSecret: connectClientSecret.trim() } : {}),
+          });
+          setConnectPhase("connected");
+          setLastConnectedSummary({
+            id: connectApp.id,
+            name: connectApp.name,
+            endpoint: `pkce://${connectApp.pkceConnectorId}`,
+            authType: "oauth",
+            status: "connected",
+            toolCount: 1,
+          });
+        } catch (err) {
+          setConnectPhase("idle");
+          setConnectError(err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
       await runDirectOAuthConnect(connectApp, {
         endpoint: connectEndpoint,
         clientId: connectClientId,
@@ -1044,10 +1067,10 @@ export const ExternalAppsPage: React.FC<ExternalAppsPageProps> = ({
                     </button>
                     <button
                       type="button"
-                      className={`extapps-seg-tab ${connectTab === "token" ? "active" : ""}`}
-                      onClick={() => setConnectTab("token")}
+                      className={`extapps-seg-tab ${connectTab === (connectApp.transport === "stdio" ? "stdio" : "token") ? "active" : ""}`}
+                      onClick={() => setConnectTab(connectApp.transport === "stdio" ? "stdio" : "token")}
                     >
-                      API Token / Key
+                      {connectApp.transport === "stdio" ? "Local MCP Preset" : "API Token / Key"}
                     </button>
                   </div>
                 )}

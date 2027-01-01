@@ -280,7 +280,8 @@ describe("Phase 1-10 Lead Upgrades Verification", () => {
       expect(retryAll).toContain("Prefers ANA nonstop to Haneda");
       expect(loop.getState().messages.some((m) => m.text.includes("Recovered cleanly"))).toBe(true);
 
-      // Second message -> SentMemoryStore deduplicated mem-fact-1 lazily after first turn succeeded
+      // Second message -> stateless API providers rebuild history from visible messages only,
+      // so recalled facts stay present on Turn 2 ("skip" mode), while persistent CLI sessions keep "reuse".
       capturedRequests.length = 0;
       await loop.sendUserMessage("Also check hotels near Shinjuku", null, { retryDelayMs: 5 });
       const secondReq = capturedRequests.find((r) => r.url.startsWith("/retry/chat/completions"));
@@ -289,8 +290,11 @@ describe("Phase 1-10 Lead Upgrades Verification", () => {
       const secondAll = secondMsgs.map((m) => String(m.content ?? "")).join("\n");
       // System message stays strictly byte-identical across turns for KV prefix caching
       expect(secondSys).toBe(retrySys);
-      expect(secondAll).not.toContain("Prefers ANA nonstop to Haneda");
-      expect(secondAll).toContain('\\"alreadyInConversation\\":1');
+      expect(secondAll).toContain("Prefers ANA nonstop to Haneda");
+      const cliReuseFirst = loop.preparePromptMemory(memoryBrief, "reuse");
+      cliReuseFirst.commit();
+      const cliReuseSecond = loop.preparePromptMemory(memoryBrief, "reuse");
+      expect(cliReuseSecond.brief?.alreadyInConversation).toBe(1);
 
       // Now verify Anthropic streaming receives moveOwnerFirst-reordered stable cache blocks (`ttl: "1h"`)
       const anthSpec = resolveModelSpec({

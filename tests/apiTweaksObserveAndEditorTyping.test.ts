@@ -106,7 +106,7 @@ describe("API-specific tweaks: observe defaults, observe: auto, and fast code-ed
       } as unknown as TabPoolManager,
       userRequests: new UserRequestsManager(rateLimiter, () => {}),
       rateLimiter,
-      getSettings: makeApiSettings,
+      getSettings: () => ({ ...makeApiSettings(), ai: { ...makeApiSettings().ai, permissionMode: "autopilot" } }),
       dnsResolver: async () => [{ address: "93.184.216.34", family: 4 }],
     });
 
@@ -212,7 +212,7 @@ describe("API-specific tweaks: observe defaults, observe: auto, and fast code-ed
       } as unknown as TabPoolManager,
       userRequests: new UserRequestsManager(rateLimiter, () => {}),
       rateLimiter,
-      getSettings: makeApiSettings,
+      getSettings: () => ({ ...makeApiSettings(), ai: { ...makeApiSettings().ai, permissionMode: "autopilot" } }),
     });
 
     // 1. Default auto + no navigation/DOM mutation -> skips readPage

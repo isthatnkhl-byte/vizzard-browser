@@ -91,6 +91,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   autoTorInIncognito: false,
   antiFingerprint: true,
   httpsOnlyMode: true,
+  activityMemoryEnabled: false,
   autoOnionRedirect: false,
   autoPipOnTabSwitch: true,
   mechanicalKeySounds: true,
@@ -153,6 +154,24 @@ function cloneSettings(
       ...DEFAULT_SETTINGS.voice!,
       ...(raw?.voice ?? {}),
     },
+    companionName:
+      typeof raw?.companionName === "string"
+        ? raw.companionName.trim().slice(0, 40)
+        : undefined,
+    ownerProfile:
+      raw?.ownerProfile && typeof raw.ownerProfile === "object"
+        ? { ...raw.ownerProfile }
+        : undefined,
+    welcomeStoryCompleted:
+      typeof raw?.welcomeStoryCompleted === "boolean"
+        ? raw.welcomeStoryCompleted
+        : undefined,
+    routines: Array.isArray(raw?.routines)
+      ? raw.routines.map((r) => ({ ...r }))
+      : [],
+    artifacts: Array.isArray(raw?.artifacts)
+      ? raw.artifacts.map((a) => ({ ...a }))
+      : [],
     ai: {
       ...DEFAULT_SETTINGS.ai,
       ...(aiRaw ?? {}),
@@ -366,7 +385,10 @@ export class AppStore {
 
   private buildDefaultData(initialOverride?: Partial<BrowserSettings>): PersistedAppData {
     const initialWsId = DEFAULT_WORKSPACES[0].id;
-    const initialSettings = cloneSettings(initialOverride, this.secretStorage);
+    const initialSettings = cloneSettings(
+      { welcomeStoryCompleted: false, ...(initialOverride ?? {}) },
+      this.secretStorage,
+    );
     return {
       settings: initialSettings,
       workspaceSettings: { [initialWsId]: cloneSettings(initialSettings, this.secretStorage) },
@@ -411,7 +433,7 @@ export class AppStore {
       Array.isArray(parsed.workspaces) && parsed.workspaces.length > 0
         ? parsed.workspaces.filter((w) => !isIncognitoWorkspace(w.id))
         : DEFAULT_WORKSPACES.map((w) => ({ ...w }));
-    if (!rawWorkspaces.some((w) => w.id === "ws-general")) {
+    if (rawWorkspaces.length === 0) {
       rawWorkspaces.unshift({ ...DEFAULT_WORKSPACES[0] });
     }
     const activeWorkspaceId =
@@ -1005,7 +1027,29 @@ export class AppStore {
     if (!this.data.workspaceSettings[wsId]) {
       this.data.workspaceSettings[wsId] = cloneSettings();
     }
-    return this.data.workspaceSettings[wsId];
+    const wsSettings = this.data.workspaceSettings[wsId];
+    if (!wsSettings.ai.apiKey?.trim()) {
+      const targetProvider = wsSettings.ai.provider;
+      const fallbackKey =
+        (this.data.workspaceSettings["ws-general"]?.ai.provider === targetProvider
+          ? this.data.workspaceSettings["ws-general"]?.ai.apiKey
+          : "") ||
+        (this.data.settings?.ai.provider === targetProvider ? this.data.settings.ai.apiKey : "") ||
+        Object.values(this.data.workspaceSettings).find(
+          (s) => s?.ai?.provider === targetProvider && Boolean(s.ai.apiKey?.trim()),
+        )?.ai.apiKey ||
+        "";
+      if (fallbackKey.trim()) {
+        return {
+          ...wsSettings,
+          ai: {
+            ...wsSettings.ai,
+            apiKey: fallbackKey,
+          },
+        };
+      }
+    }
+    return wsSettings;
   }
 
   updateSettings(
@@ -1022,6 +1066,18 @@ export class AppStore {
         ? [...patch.adBlockExceptedSites]
         : current.adBlockExceptedSites,
       websiteZoom: patch.websiteZoom ? { ...patch.websiteZoom } : current.websiteZoom,
+      ownerProfile:
+        patch.ownerProfile !== undefined
+          ? patch.ownerProfile
+            ? { ...(current.ownerProfile ?? {}), ...patch.ownerProfile }
+            : undefined
+          : current.ownerProfile,
+      routines: Array.isArray(patch.routines)
+        ? patch.routines.map((r) => ({ ...r }))
+        : current.routines,
+      artifacts: Array.isArray(patch.artifacts)
+        ? patch.artifacts.map((a) => ({ ...a }))
+        : current.artifacts,
       ai: patch.ai ? { ...current.ai, ...patch.ai } : current.ai,
     };
     if (isIncognitoWorkspace(wsId)) {
@@ -1071,10 +1127,19 @@ export class AppStore {
     return true;
   }
 
+  renameWorkspace(workspaceId: string, newName: string): Workspace | null {
+    if (typeof newName !== "string") return null;
+    const ws = this.data.workspaces.find((w) => w.id === workspaceId);
+    const cleaned = newName.trim().slice(0, 40);
+    if (!ws || !cleaned) return null;
+    ws.name = cleaned;
+    this.scheduleFlush("workspaces", "global");
+    return { ...ws };
+  }
+
   deleteWorkspace(workspaceId: string): { ok: boolean; newActiveId: string | null } {
     const idx = this.data.workspaces.findIndex((w) => w.id === workspaceId);
     if (idx < 0) return { ok: false, newActiveId: null };
-    if (workspaceId === "ws-general") return { ok: false, newActiveId: null };
     if (this.data.workspaces.length <= 1) return { ok: false, newActiveId: null };
     this.data.workspaces.splice(idx, 1);
     let newActiveId: string | null = null;
@@ -1102,14 +1167,18 @@ export class AppStore {
     };
     this.data.workspaces[idx] = updated;
     if (resetData) {
-      this.data.workspaceSettings[workspaceId] = cloneSettings();
+      this.data.workspaceSettings[workspaceId] = cloneSettings({
+        welcomeStoryCompleted: false,
+      });
       this.data.workspaceBookmarks[workspaceId] = [];
       this.data.workspaceHistory[workspaceId] = [];
       this.data.workspaceBrowseTime[workspaceId] = {};
       this.data.workspaceFavorites[workspaceId] = [];
       this.data.workspaceSitePermissions[workspaceId] = {};
     } else if (!this.data.workspaceSettings[workspaceId]) {
-      this.data.workspaceSettings[workspaceId] = cloneSettings();
+      this.data.workspaceSettings[workspaceId] = cloneSettings({
+        welcomeStoryCompleted: false,
+      });
     }
     if (workspaceId === this.data.activeWorkspaceId) {
       this.syncActiveMirrors();
@@ -1131,9 +1200,11 @@ export class AppStore {
     if (targetIdx < 0) return null;
     if (!this.data.workspaces.some((w) => w.id === sourceWorkspaceId)) return null;
 
-    this.data.workspaceSettings[targetWorkspaceId] = cloneSettings(
-      this.getSettings(sourceWorkspaceId),
-    );
+    const sourceSettings = this.getSettings(sourceWorkspaceId);
+    const clonedSyncedSettings = cloneSettings(sourceSettings);
+    clonedSyncedSettings.welcomeStoryCompleted =
+      sourceSettings.welcomeStoryCompleted ?? true;
+    this.data.workspaceSettings[targetWorkspaceId] = clonedSyncedSettings;
     this.data.workspaceBookmarks[targetWorkspaceId] = cloneBookmarks(
       this.getBookmarks(sourceWorkspaceId),
     );
@@ -1434,20 +1505,69 @@ export class AppStore {
     return next;
   }
 
+  private isInternalOrNoiseHistoryUrl(url: string): boolean {
+    const lower = url.toLowerCase();
+    if (lower.startsWith("about:") || lower.startsWith("vizzard:")) return true;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "file:") {
+        const p = parsed.pathname.toLowerCase();
+        if (p.includes("app.asar") || p.endsWith("/dist/index.html")) return true;
+      }
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        const host = parsed.hostname.toLowerCase();
+        const pathLower = parsed.pathname.toLowerCase();
+        if (
+          (host === "accounts.google.com" || host === "accounts.youtube.com") &&
+          (pathLower.includes("/checkcookie") ||
+            pathLower.includes("/setsid") ||
+            pathLower.includes("/rotatecookies"))
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      return true;
+    }
+    return false;
+  }
+
   getHistory(workspaceId?: string): HistoryRecord[] {
     const wsId = this.resolveWorkspaceId(workspaceId);
     if (isIncognitoWorkspace(wsId)) return [];
     if (!this.data.workspaceHistory[wsId]) {
       this.data.workspaceHistory[wsId] = [];
     }
-    return this.data.workspaceHistory[wsId];
+    const raw = this.data.workspaceHistory[wsId];
+    const filtered = raw.filter(
+      (entry) =>
+        entry &&
+        typeof entry.url === "string" &&
+        !this.isInternalOrNoiseHistoryUrl(entry.url),
+    );
+    if (filtered.length !== raw.length) {
+      this.data.workspaceHistory[wsId] = filtered;
+      if (wsId === this.data.activeWorkspaceId) this.data.history = filtered;
+      this.scheduleFlush(`history:${wsId}`);
+    }
+    const activeList = this.data.workspaceHistory[wsId];
+    // Guarantee newest-first order so older entries are never mixed ahead of recent visits.
+    activeList.sort((a, b) => (b.visitedAt || 0) - (a.visitedAt || 0));
+    return activeList;
   }
 
   recordHistory(url: string, title: string, workspaceId?: string): HistoryRecord[] {
     const wsId = this.resolveWorkspaceId(workspaceId);
     if (isIncognitoWorkspace(wsId)) return [];
     const list = this.getHistory(wsId);
-    if (typeof url !== "string" || !url || url.length > 16_384 || typeof title !== "string" || title.length > 2_048) {
+    if (
+      typeof url !== "string" ||
+      !url ||
+      url.length > 16_384 ||
+      typeof title !== "string" ||
+      title.length > 2_048 ||
+      this.isInternalOrNoiseHistoryUrl(url)
+    ) {
       return list;
     }
     let protocol: string;
@@ -1497,8 +1617,8 @@ export class AppStore {
       title: title || url,
       visitedAt: now,
     });
-    if (list.length > 1000) {
-      list.length = 1000;
+    if (list.length > 5000) {
+      list.length = 5000;
     }
     if (wsId === this.data.activeWorkspaceId) this.data.history = list;
     this.scheduleFlush(`history:${wsId}`);
@@ -1730,11 +1850,34 @@ export class AppStore {
     if (!this.data.workspaceBrowseTime[wsId]) {
       this.data.workspaceBrowseTime[wsId] = {};
     }
-    return this.data.workspaceBrowseTime[wsId];
+    const map = this.data.workspaceBrowseTime[wsId];
+    const today = this.todayKey();
+    let rolledOver = false;
+    for (const [domain, entry] of Object.entries(map)) {
+      if (!entry) continue;
+      const entryDay = entry.lastVisit
+        ? this.localDayKey(new Date(entry.lastVisit))
+        : "";
+      if (entryDay !== today && (entry.todayMs > 0 || entry.todayVisits > 0)) {
+        map[domain] = {
+          ...entry,
+          todayMs: 0,
+          todayVisits: 0,
+        };
+        rolledOver = true;
+      }
+    }
+    if (rolledOver) {
+      if (wsId === this.data.activeWorkspaceId) this.data.browseTime = map;
+      this.scheduleFlush(`browse_time:${wsId}`);
+    }
+    return map;
   }
 
   getBrowseTimeList(workspaceId?: string): BrowseTimeRecord[] {
-    return Object.values(this.getBrowseTime(workspaceId)).sort((a, b) => b.todayMs - a.todayMs);
+    return Object.values(this.getBrowseTime(workspaceId)).sort(
+      (a, b) => b.todayMs - a.todayMs || b.totalMs - a.totalMs,
+    );
   }
 
   recordBrowseTime(

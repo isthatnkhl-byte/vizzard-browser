@@ -56,7 +56,7 @@ export function buildFtsMatchQuery(
   rawQuery: string,
   options: FtsQueryOptions = {},
 ): string | null {
-  const tokens = rawQuery.match(/[\p{L}\p{N}_]+/gu);
+  const tokens = rawQuery.normalize("NFC").match(/[\p{L}\p{M}\p{N}_]+/gu);
   if (!tokens || tokens.length === 0) {
     return null;
   }
@@ -119,7 +119,6 @@ export function searchMessagesFts(
   } = {},
 ): MessageFtsHit[] {
   const match = buildFtsMatchQuery(rawQuery, { operator: opts.operator ?? "OR" });
-  if (!match) return [];
   const capped = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 30)));
 
   const scopeClauses = ["m.owner_id = ?", "m.hidden_at IS NULL"];
@@ -137,10 +136,7 @@ export function searchMessagesFts(
     scopeParams.push(opts.toIso);
   }
 
-  const clauses = ["messages_fts MATCH ?", ...scopeClauses];
-  const params: SqlBindValue[] = [match, ...scopeParams, capped];
-
-  const rows = client.all<{
+  let rows: Array<{
     id: string;
     role: string;
     text: string;
@@ -148,21 +144,71 @@ export function searchMessagesFts(
     threadId: string | null;
     createdAt: string;
     rank: number;
-  }>(
-    `SELECT m.id, m.role, m.text,
-            snippet(messages_fts, 0, '[', ']', ' ... ', 24) AS excerpt,
-            m.thread_id AS threadId, m.created_at AS createdAt,
-            bm25(messages_fts) AS rank
-     FROM messages_fts f
-     JOIN messages m ON m.rowid = f.rowid
-     WHERE ${clauses.join(" AND ")}
-     ORDER BY rank, m.created_at DESC, m.id DESC
-     LIMIT ?`,
-    ...params,
-  );
+  }> = [];
+
+  if (match) {
+    const clauses = ["messages_fts MATCH ?", ...scopeClauses];
+    const params: SqlBindValue[] = [match, ...scopeParams, capped];
+    rows = client.all<{
+      id: string;
+      role: string;
+      text: string;
+      excerpt: string;
+      threadId: string | null;
+      createdAt: string;
+      rank: number;
+    }>(
+      `SELECT m.id, m.role, m.text,
+              snippet(messages_fts, 0, '[', ']', ' ... ', 24) AS excerpt,
+              m.thread_id AS threadId, m.created_at AS createdAt,
+              bm25(messages_fts) AS rank
+       FROM messages_fts f
+       JOIN messages m ON m.rowid = f.rowid
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY rank, m.created_at DESC, m.id DESC
+       LIMIT ?`,
+      ...params,
+    );
+  }
+
+  // Fallback for unspaced CJK queries where SQLite unicode61 cannot tokenize substrings
+  if (rows.length === 0 && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(rawQuery)) {
+    const cjkSegments = [
+      ...new Set(
+        (rawQuery.normalize("NFC").match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]{1,8}/gu) ?? []),
+      ),
+    ].slice(0, 6);
+    if (cjkSegments.length > 0) {
+      const likeClauses = cjkSegments.map(() => "m.text LIKE ? ESCAPE '\\'");
+      const likeParams = cjkSegments.map((seg) => `%${seg.replace(/[\\%_]/g, "\\$&")}%`);
+      rows = client.all<{
+        id: string;
+        role: string;
+        text: string;
+        excerpt: string;
+        threadId: string | null;
+        createdAt: string;
+        rank: number;
+      }>(
+        `SELECT m.id, m.role, m.text,
+                substr(m.text, 1, 240) AS excerpt,
+                m.thread_id AS threadId, m.created_at AS createdAt,
+                0.0 AS rank
+         FROM messages m
+         WHERE (${likeClauses.join(" OR ")}) AND ${scopeClauses.join(" AND ")}
+         ORDER BY m.created_at DESC, m.id DESC
+         LIMIT ?`,
+        ...likeParams,
+        ...scopeParams,
+        capped,
+      );
+    }
+  }
 
   const distinctTerms = [
-    ...new Set((rawQuery.match(/[\p{L}\p{N}_]+/gu) ?? []).map((t) => t.toLowerCase())),
+    ...new Set(
+      (rawQuery.normalize("NFC").match(/[\p{L}\p{M}\p{N}_]+/gu) ?? []).map((t) => t.toLowerCase()),
+    ),
   ].slice(0, 16);
 
   if (opts.useIdfWeights !== false && distinctTerms.length > 1 && rows.length > 0) {
@@ -413,9 +459,12 @@ export function searchMemoryFts(
   client: DatabaseClientPort,
   ownerId: string,
   rawQuery: string,
-  opts: { area?: string; limit?: number; operator?: "OR" | "AND" } = {},
+  opts: { area?: string; limit?: number; operator?: "OR" | "AND"; prefixLastToken?: boolean } = {},
 ): MemoryFtsHit[] {
-  const match = buildFtsMatchQuery(rawQuery, { operator: opts.operator ?? "OR" });
+  const match = buildFtsMatchQuery(rawQuery, {
+    operator: opts.operator ?? "OR",
+    prefixLastToken: opts.prefixLastToken,
+  });
   if (!match) return [];
   const capped = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 20)));
   if (opts.area) {

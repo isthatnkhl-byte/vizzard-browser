@@ -46,10 +46,16 @@ import {
   type ConnectedAppSummary,
 } from "./AppMentionComposerPopup";
 import { CompanionProfileModal } from "./CompanionProfileModal";
+import {
+  BUILTIN_COMPANION_PERSONAS,
+  resolveCompanionDisplayName,
+  resolveCompanionPersona,
+  type CompanionPersonaId,
+} from "../../shared/companionPersonas";
 import { CompanionSlot } from "./CompanionSlot";
 import { EffortSelectPill, ModelPresetSelect } from "./AiModelControls";
 import { useVoiceConversation, VoiceMicButton, VoiceReplyToggle } from "./VoiceControls";
-import { COMPANION_PRESETS, type CompanionVariant } from "../three/companionModels";
+import type { CompanionVariant } from "../three/companionModels";
 import {
   deriveCompanionActivity,
   formatCompanionActivityLabel,
@@ -152,6 +158,12 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
 
   useEffect(() => subscribeCompanionVariant(setCompanionVariant), []);
 
+  useEffect(() => {
+    const onOpenModal = () => setProfileOpen(true);
+    window.addEventListener("vizzard:open-companion-modal", onOpenModal);
+    return () => window.removeEventListener("vizzard:open-companion-modal", onOpenModal);
+  }, []);
+
   const isRunning = chat.status === "running" || chat.status === "waiting_user";
   const companionActivity = deriveCompanionActivity(chat);
 
@@ -184,8 +196,18 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
   const sessions = chat.sessions ?? [];
   const activeSessionTitle =
     sessions.find((s) => s.id === chat.sessionId)?.title || "Companion chat";
-  const activePresetMeta =
-    COMPANION_PRESETS.find((p) => p.id === companionVariant) ?? COMPANION_PRESETS[0];
+  const activeCompanionName = resolveCompanionDisplayName(
+    settings.companionName,
+    settings.ownerProfile,
+  );
+  const activePersonaResolved = resolveCompanionPersona(
+    settings.ai.activePersonaId,
+    settings.ai.customPersonaInstructions,
+    {
+      companionName: settings.companionName,
+      ownerProfile: settings.ownerProfile,
+    },
+  );
 
   const lastMessage = chat.messages[chat.messages.length - 1];
   const liveTextLen = (lastMessage?.text?.length ?? 0) + (lastMessage?.thinkingText?.length ?? 0);
@@ -321,14 +343,18 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
     >
       <div className="ai-header">
         <div className="ai-header-identity">
-          <CompanionSlot
-            variant="micro"
-            status={chat.status}
-            activity={companionActivity}
-            companionVariant={companionVariant}
-            onClick={() => setProfileOpen(true)}
-            title="Open character profile"
-          />
+          {chat.messages.length > 0 && (
+            <div className="ai-header-koda-avatar">
+              <CompanionSlot
+                variant="dock"
+                status={chat.status}
+                activity={companionActivity}
+                companionVariant={companionVariant}
+                onClick={() => setProfileOpen(true)}
+                title={`Open ${activeCompanionName} profile`}
+              />
+            </div>
+          )}
           <div className="ai-header-titles">
             {sessions.length > 1 && onSelectChat ? (
               <select
@@ -348,16 +374,50 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
                 {activeSessionTitle}
               </strong>
             )}
-            <span className={`ai-status-sub state-${chat.status}`}>
-              {chat.retryCountdownSec && chat.retryCountdownSec > 0
-                ? `${chat.retryReason || "Retrying"} (${chat.retryCountdownSec}s)`
-                : chat.status === "idle"
-                  ? "Standby"
-                  : chat.status === "running"
-                    ? formatCompanionActivityLabel(companionActivity)
-                    : chat.status === "waiting_user"
-                      ? "Needs input"
-                      : "Attention"}
+            <span className={`ai-status-sub state-${chat.status}`} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <span>
+                {chat.retryCountdownSec && chat.retryCountdownSec > 0
+                  ? `${chat.retryReason || "Retrying"} (${chat.retryCountdownSec}s)`
+                  : chat.status === "idle"
+                    ? activePersonaResolved.name
+                    : chat.status === "running"
+                      ? formatCompanionActivityLabel(companionActivity)
+                      : chat.status === "waiting_user"
+                        ? "Needs input"
+                        : "Attention"}
+              </span>
+              <select
+                aria-label="Switch companion persona mode"
+                title="Switch companion specialist mode"
+                value={settings.ai.activePersonaId || "koda-general"}
+                onChange={(e) => {
+                  const nextId = e.target.value as CompanionPersonaId;
+                  const chosen = resolveCompanionPersona(nextId);
+                  onUpdateSettings({
+                    ai: {
+                      ...settings.ai,
+                      activePersonaId: nextId,
+                      effort: chosen.defaultEffort,
+                    },
+                  });
+                }}
+                style={{
+                  fontSize: 10.5,
+                  padding: "1px 6px",
+                  borderRadius: 999,
+                  border: "1px solid var(--border-subtle, rgba(128,128,128,0.28))",
+                  background: "var(--bg-surface, rgba(128,128,128,0.08))",
+                  color: "inherit",
+                  cursor: "pointer",
+                  maxWidth: 96,
+                }}
+              >
+                {BUILTIN_COMPANION_PERSONAS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.shortLabel}
+                  </option>
+                ))}
+              </select>
             </span>
           </div>
         </div>
@@ -518,15 +578,19 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
               type="button"
               className="studio-avatar-profile-btn"
               onClick={() => setProfileOpen(true)}
-              title="Open character profile"
+              title="Open companion profile"
             >
-              <span>{activePresetMeta.name}</span>
+              <span>{activeCompanionName}</span>
               <IconChevronDown size={12} />
             </button>
             <div className="ai-empty-copy">
-              <strong>Side companion</strong>
+              <strong>
+                {settings.ownerProfile?.ownerName
+                  ? `Ready for you, ${settings.ownerProfile.ownerName}`
+                  : activeCompanionName}
+              </strong>
               <span>
-                Inspect this tab, run tools, or drop files alongside the active page.
+                Inspect this tab, run /routine workflows, or drop files alongside the active page.
               </span>
             </div>
             <div className="ai-quick-prompts">
@@ -607,6 +671,7 @@ export const AiSidebar: React.FC<AiSidebarProps> = React.memo(({
               skills={skills}
               query={slashMatch.query}
               activeIndex={slashIndex}
+              activePersonaId={settings.ai.activePersonaId}
               onHoverIndex={setSlashIndex}
               onSelect={handlePickSidebarSlash}
               onManageSkills={() => {

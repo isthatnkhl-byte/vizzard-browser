@@ -53,6 +53,74 @@ describe("Companion Chat Sessions & Left Sidebar Chat Switching", () => {
     expect(snapshots.length).toBeGreaterThanOrEqual(4);
   });
 
+  it("keeps a live running chat working in the background when opening a new chat or switching chats", async () => {
+    const rateLimiter = new AgentRateLimiter({ consumeRateAlerts: () => [] } as never);
+    const loop = new AiAgentLoop({
+      tabPool: { listTabs: () => [], getActiveTabId: () => "tab-1" } as never,
+      toolExecutor: { clearCache: () => {} } as never,
+      rateLimiter,
+      getSettings: () =>
+        ({
+          ai: {
+            provider: "openai",
+            model: "gpt-4o",
+            apiKey: "",
+            includeActiveTabScreenshot: false,
+            rateLimiterEnabled: false,
+          },
+        }) as never,
+      onStateChanged: () => {},
+    });
+
+    const chatA = loop.newChat();
+    const acA = new AbortController();
+    // Simulate chatA actively running a live turn
+    (loop as unknown as {
+      sessionRuns: Map<
+        string,
+        {
+          sessionId: string;
+          turnId: string;
+          abort: AbortController;
+          messages: unknown[];
+          pendingSteer: string | null;
+          status: string;
+        }
+      >;
+    }).sessionRuns.set(chatA.sessionId, {
+      sessionId: chatA.sessionId,
+      turnId: "turn-a",
+      abort: acA,
+      messages: loop.getState().messages,
+      pendingSteer: null,
+      status: "running",
+    });
+
+    // Opening a brand-new chatB must NOT abort chatA, and chatB can send its own message independently!
+    const chatB = loop.newChat();
+    expect(acA.signal.aborted).toBe(false);
+    expect(chatB.sessionId).not.toBe(chatA.sessionId);
+    expect(chatB.status).toBe("idle");
+    expect(chatB.sessions?.find((s) => s.id === chatA.sessionId)?.status).toBe("running");
+
+    await loop.sendUserMessage("Independent prompt in Chat B");
+    expect(acA.signal.aborted).toBe(false);
+
+    // Switching back to chatA restores its live "running" status without stopping it
+    expect(loop.selectChat(chatA.sessionId)).toBe(true);
+    expect(acA.signal.aborted).toBe(false);
+    expect(loop.getState().status).toBe("running");
+
+    // Switching back to chatB and pressing Stop stops ONLY chatB, leaving chatA alive
+    expect(loop.selectChat(chatB.sessionId)).toBe(true);
+    loop.stop();
+    expect(acA.signal.aborted).toBe(false);
+
+    // Stopping all on shutdown aborts chatA cleanly
+    loop.stop({ all: true });
+    expect(acA.signal.aborted).toBe(true);
+  });
+
   it("validates chat:new, chat:select, and chat:delete IPC payloads cleanly", () => {
     expect(() =>
       validateIpcPayload("chat:new", { openWindow: true, workspaceId: "ws-general" }),

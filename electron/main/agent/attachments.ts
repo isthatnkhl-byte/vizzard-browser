@@ -5,6 +5,7 @@ import zlib from "node:zlib";
 import crypto from "node:crypto";
 import type { ChatAttachmentKind, ChatAttachmentSummary } from "../../../shared/types";
 import { redactSecretText } from "../security/redaction";
+import { preprocessAttachmentInWorker } from "./mediaPreprocessorWorker";
 
 const MAX_ATTACHMENT_COUNT = 12;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -466,6 +467,48 @@ export function ingestAttachmentPaths(paths: string[]): ChatAttachmentSummary[] 
   }
 
   return results;
+}
+
+/**
+ * Off-thread attachment ingestion pipeline: runs `ingestAttachmentPaths` for standard
+ * text/folder/archive handling and enriches PDF & image attachments asynchronously via
+ * `preprocessAttachmentInWorker` so PDF stream inflation & image header inspection never
+ * block the Electron main thread.
+ */
+export async function ingestAttachmentPathsAsync(
+  rawPaths: string[],
+): Promise<ChatAttachmentSummary[]> {
+  const base = ingestAttachmentPaths(rawPaths);
+  await Promise.all(
+    base.map(async (item) => {
+      if (!item.path || isSensitiveAttachmentPath(item.path)) return;
+      const ext = path.extname(item.path).toLowerCase();
+      if (ext !== ".pdf" && !IMAGE_MIME_MAP[ext]) return;
+      try {
+        const meta = await preprocessAttachmentInWorker({
+          filePath: item.path,
+          maxTextChars: MAX_TEXT_CHARS_PER_ATTACHMENT,
+          maxImageBytes: MAX_IMAGE_BYTES,
+        });
+        if (meta.kind === "pdf") {
+          item.mimeType = "application/pdf";
+          const pagesLabel = `${meta.pageCount ?? 1} page${(meta.pageCount ?? 1) === 1 ? "" : "s"}`;
+          item.summary = `${pagesLabel} · ${formatByteSize(item.sizeBytes)}`;
+          if (meta.textPreview && meta.textPreview.trim()) {
+            item.textContext = redactPreviewText(
+              `PDF Document: ${item.name} (${pagesLabel}, ${formatByteSize(item.sizeBytes)})\n${meta.textPreview}`,
+            );
+          }
+        } else if (meta.kind === "image" && meta.width && meta.height) {
+          item.mimeType = meta.mimeType;
+          item.summary = `${meta.width}x${meta.height} · ${formatByteSize(item.sizeBytes)}`;
+        }
+      } catch {
+        // Non-fatal: keep base synchronous summary
+      }
+    }),
+  );
+  return base;
 }
 
 export function formatAttachmentsForModel(attachments?: ChatAttachmentSummary[]): string {

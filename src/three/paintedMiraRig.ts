@@ -1077,18 +1077,63 @@ function updatePaintedFaceExpression(
   }
 
   // Smooth expression targets per activity & hover/bounce state
-  const isCelebrate = activity === 'celebrate';
-  const isGreet = activity === 'greet';
-  const isThinking = activity === 'thinking';
-  const isSearching = activity === 'searching';
+  const isCelebrate =
+    activity === 'celebrate' ||
+    activity === 'happy_dance' ||
+    activity === 'twirl' ||
+    activity === 'clap' ||
+    activity === 'jazz_hands' ||
+    activity === 'star_jump';
+  const isGreet =
+    activity === 'greet' ||
+    activity === 'wave_double' ||
+    activity === 'heart_hands' ||
+    activity === 'peace_pose' ||
+    activity === 'peek_a_boo' ||
+    activity === 'nod_yes' ||
+    activity === 'dj_groove' ||
+    activity === 'bow';
+  const isThinking =
+    activity === 'thinking' ||
+    activity === 'shrug' ||
+    activity === 'head_shake';
+  const isSearching =
+    activity === 'searching' ||
+    activity === 'tiptoe_sneak' ||
+    activity === 'salute' ||
+    activity === 'superhero';
   const isReading = activity === 'reading';
+  const isSereneClosed = activity === 'meditate' || activity === 'sleepy_yawn';
 
-  const hopPeak = isCelebrate ? Math.max(0, 0.5 - 0.5 * Math.cos(elapsed * 5.2)) : 0;
-  const targetHappy = isCelebrate ? 0.55 + hopPeak * 0.45 : isGreet ? 0.45 + rig.hoverAmount * 0.25 : rig.hoverAmount * 0.28;
+  const targetHappy = isCelebrate
+    ? 0.88 + 0.10 * Math.sin(elapsed * 4.2)
+    : isGreet
+      ? 0.56 + rig.hoverAmount * 0.22
+      : activity === 'stretch'
+        ? 0.36
+        : rig.hoverAmount * 0.28;
   const targetFocus = isSearching ? 0.72 : isReading ? 0.35 : 0;
   const targetThink = isThinking ? 1.0 : 0;
-  const targetSquint = isSearching ? 0.18 : isThinking ? 0.16 : isReading ? 0.14 : 0;
-  const targetBlush = Math.min(0.55, (isCelebrate ? 0.42 : isGreet ? 0.34 : 0) + rig.hoverAmount * 0.24);
+  const targetSquint = isSereneClosed
+    ? 0.62
+    : isSearching
+      ? 0.18
+      : isThinking
+        ? 0.16
+        : isReading
+          ? 0.14
+          : 0;
+  const targetBlush = Math.min(
+    0.62,
+    (activity === 'heart_hands'
+      ? 0.55
+      : isCelebrate
+        ? 0.42
+        : isGreet
+          ? 0.34
+          : 0) +
+      rig.hoverAmount * 0.24,
+  );
 
   const smoothRate = dt > 0.0005 ? 1 - Math.exp(-12 * dt) : 1;
   rig.exprSmoothHappy = THREE.MathUtils.lerp(rig.exprSmoothHappy, targetHappy, smoothRate);
@@ -1353,7 +1398,7 @@ export function applyPaintedMiraActivityProps(rig: PaintedMiraRig, activity: Com
   rig.webGroup.visible = activity === 'searching';
   rig.bookGroup.visible = activity === 'reading';
   rig.keyboardGroup.visible = activity === 'typing';
-  rig.sparkleGroup.visible = activity === 'thinking' || activity === 'celebrate';
+  rig.sparkleGroup.visible = false;
 }
 
 export function updatePaintedMiraAnimation(
@@ -1608,10 +1653,7 @@ export function updatePaintedMiraAnimation(
     bones.UpperArmL.rotation.set(0.05 + pulse * 0.02 - ahaEnv * 0.08, -1.05, -0.62);
     bones.ForearmL.rotation.set(0.25, -0.80, 1.48);
     bones.HandL.rotation.set(-1.15, -0.45, 0.10);
-
-    const s = Math.max(0.001, ahaEnv * 1.1);
-    rig.sparkleGroup.scale.setScalar(s);
-    rig.sparkleStar.rotation.y = elapsed * 4.5;
+    rig.sparkleGroup.visible = false;
   } else if (mode === 'greet') {
     const waveEnv = 0.65 + 0.35 * Math.sin(elapsed * 2.2);
     const waveOsc = Math.sin(elapsed * 8.5) * 0.28 * waveEnv;
@@ -1656,37 +1698,335 @@ export function updatePaintedMiraAnimation(
       bones.ForearmL.rotation.set(0, -0.16, 0.48 + beckon);
     }
   } else if (mode === 'celebrate') {
-    // Smooth cosine hop cycle (C1 continuous at bottom & apex)
-    const hopCycle = 0.5 - 0.5 * Math.cos(elapsed * 5.2);
-    const cheerWave = Math.sin(elapsed * 5.2);
-    bones.Hips.position.y = (isKoda ? 0.52 : 0.58) + hopCycle * (isKoda ? 0.12 : 0.10);
-    bones.Spine.rotation.x = -0.05;
-    bones.Head.rotation.set(-0.08, -0.05, cheerWave * 0.07);
+    // Grounded, expressive joy/cheer: no jumping — feet stay planted while torso sways warmly,
+    // head tilts & nods happily with joyful ^ ^ eyes, and both hands wave rhythmically with excitement.
+    const sway = Math.sin(elapsed * 3.6);
+    const waveL = Math.sin(elapsed * 7.2);
+    const waveR = Math.sin(elapsed * 7.2 + 0.65);
+    const happyPulse = 0.5 + 0.5 * Math.sin(elapsed * 3.6 * 2);
+
+    bones.Hips.position.y = rig.hipsBaseY;
+    bones.Hips.rotation.set(0, sway * 0.08, sway * 0.035);
+    bones.Spine.rotation.set(-0.04 - happyPulse * 0.025, sway * 0.07, sway * 0.055);
+    bones.Chest.rotation.set(-0.03, sway * 0.04, 0);
+    bones.Head.rotation.set(
+      rig.headPitch * 0.25 - 0.05 + Math.sin(elapsed * 7.2) * 0.045,
+      rig.headYaw * 0.25 + sway * 0.14,
+      -sway * 0.10
+    );
+
     if (isKoda) {
-      bones.ShoulderL.rotation.z = 0.26;
-      bones.UpperArmL.rotation.set(-0.14, -0.20, 0.52 + hopCycle * 0.14 - cheerWave * 0.10);
-      bones.ForearmL.rotation.set(0, -0.14, 0.22 + hopCycle * 0.10);
-      bones.ShoulderR.rotation.z = -0.26;
-      bones.UpperArmR.rotation.set(-0.14, 0.20, -0.52 - hopCycle * 0.14 + cheerWave * 0.10);
-      bones.ForearmR.rotation.set(0, 0.14, -0.22 - hopCycle * 0.10);
-      bones.ThighL.rotation.set(-0.16 * hopCycle, 0, 0.06 * hopCycle);
-      bones.ShinL.rotation.set(0.28 * hopCycle, 0, 0);
-      bones.ThighR.rotation.set(-0.10 * hopCycle, 0, -0.06 * hopCycle);
-      bones.ShinR.rotation.set(0.20 * hopCycle, 0, 0);
+      bones.ShoulderL.rotation.set(0, -0.08, 0.20 + waveL * 0.05);
+      bones.UpperArmL.rotation.set(-0.14, -0.24, 0.34 + waveL * 0.16);
+      bones.ForearmL.rotation.set(0.06, -0.20, 0.48 + waveL * 0.26);
+      bones.HandL.rotation.set(0, 0, waveL * 0.24);
+
+      bones.ShoulderR.rotation.set(0, 0.08, -0.20 - waveR * 0.05);
+      bones.UpperArmR.rotation.set(-0.14, 0.24, -0.34 - waveR * 0.16);
+      bones.ForearmR.rotation.set(0.06, 0.20, -0.48 - waveR * 0.26);
+      bones.HandR.rotation.set(0, 0, -waveR * 0.24);
     } else {
-      bones.ShoulderL.rotation.z = 0.20;
-      bones.UpperArmL.rotation.set(-0.18, -0.18, 0.66 - cheerWave * 0.14);
-      bones.ForearmL.rotation.set(0, -0.12, 0.16);
-      bones.ShoulderR.rotation.z = -0.20;
-      bones.UpperArmR.rotation.set(-0.18, 0.18, -0.66 + cheerWave * 0.14);
-      bones.ForearmR.rotation.set(0, 0.12, -0.16);
-      bones.ThighL.rotation.set(-0.18 * hopCycle + cheerWave * 0.10, 0, 0.10);
-      bones.ShinL.rotation.set(0.28 * hopCycle, 0, 0);
-      bones.ThighR.rotation.set(-0.14 * hopCycle - cheerWave * 0.10, 0, -0.10);
-      bones.ShinR.rotation.set(0.18 * hopCycle, 0, 0);
+      bones.ShoulderL.rotation.z = 0.18;
+      bones.UpperArmL.rotation.set(-0.16, -0.20, 0.48 + waveL * 0.16);
+      bones.ForearmL.rotation.set(0, -0.14, 0.42 + waveL * 0.24);
+      bones.ShoulderR.rotation.z = -0.18;
+      bones.UpperArmR.rotation.set(-0.16, 0.20, -0.48 - waveR * 0.16);
+      bones.ForearmR.rotation.set(0, 0.14, -0.42 - waveR * 0.24);
     }
-    rig.sparkleGroup.scale.setScalar(0.95 + Math.sin(elapsed * 5.2) * 0.2);
-    rig.sparkleStar.rotation.y = elapsed * 5.2;
+    rig.sparkleGroup.visible = false;
+  } else if (mode === 'wave_double') {
+    // 1. Cheerful two-handed overhead welcome wave with side-to-side hip sway
+    const sway = Math.sin(elapsed * 3.0);
+    const wave = Math.sin(elapsed * 9.0) * 0.26;
+    bones.Hips.position.y = rig.hipsBaseY + Math.abs(sway) * 0.025;
+    bones.Spine.rotation.set(-0.04, sway * 0.06, sway * 0.06);
+    bones.Head.rotation.set(-0.05, sway * 0.12, -sway * 0.09);
+    bones.ShoulderL.rotation.z = 0.22;
+    bones.UpperArmL.rotation.set(-0.14, -0.22, 0.48 + wave * 0.4);
+    bones.ForearmL.rotation.set(0, -0.14, 0.42 + wave * 0.65);
+    bones.HandL.rotation.set(0, 0, wave * 0.35);
+    bones.ShoulderR.rotation.z = -0.22;
+    bones.UpperArmR.rotation.set(-0.14, 0.22, -0.48 - wave * 0.4);
+    bones.ForearmR.rotation.set(0, 0.14, -0.42 - wave * 0.65);
+    bones.HandR.rotation.set(0, 0, -wave * 0.35);
+  } else if (mode === 'bow') {
+    // 2. Formal courteous welcome bow from the waist
+    const cycle = elapsed % 3.4;
+    const bowDepth = Math.sin(Math.min(1, cycle / 2.4) * Math.PI);
+    const smoothBow = bowDepth * bowDepth * (3 - 2 * bowDepth);
+    bones.Spine.rotation.set(0.34 * smoothBow, 0, 0);
+    bones.Chest.rotation.set(0.16 * smoothBow, 0, 0);
+    bones.Head.rotation.set(0.22 * smoothBow, rig.headYaw * 0.25, 0);
+    bones.ShoulderL.rotation.z = -0.10;
+    bones.UpperArmL.rotation.set(0.16 + 0.22 * smoothBow, -0.35 - 0.25 * smoothBow, -0.95);
+    bones.ForearmL.rotation.set(0.10, -0.55 - 0.25 * smoothBow, -0.12);
+    bones.ShoulderR.rotation.z = 0.10;
+    bones.UpperArmR.rotation.set(0.16 + 0.22 * smoothBow, 0.35 + 0.25 * smoothBow, 0.95);
+    bones.ForearmR.rotation.set(0.10, 0.55 + 0.25 * smoothBow, 0.12);
+  } else if (mode === 'happy_dance') {
+    // 3. Upbeat rhythmic bounce with alternating knee bends & swinging forearms
+    const beat = elapsed * 6.0;
+    const bounce = 0.5 - 0.5 * Math.cos(beat * 2);
+    const side = Math.sin(beat);
+    bones.Hips.position.y = rig.hipsBaseY + bounce * 0.065;
+    bones.Hips.rotation.set(0, side * 0.14, side * 0.06);
+    bones.Spine.rotation.set(-0.04, -side * 0.10, side * 0.08);
+    bones.Head.rotation.set(-0.04 + bounce * 0.05, side * 0.12, -side * 0.10);
+    bones.ShoulderL.rotation.z = 0.12 + side * 0.12;
+    bones.UpperArmL.rotation.set(0.12 - side * 0.22, -0.35, -0.25 + side * 0.42);
+    bones.ForearmL.rotation.set(0.08, -0.55, 0.52 + side * 0.25);
+    bones.ShoulderR.rotation.z = -0.12 + side * 0.12;
+    bones.UpperArmR.rotation.set(0.12 + side * 0.22, 0.35, 0.25 + side * 0.42);
+    bones.ForearmR.rotation.set(0.08, 0.55, -0.52 + side * 0.25);
+    bones.ThighL.rotation.set(Math.max(0, side) * -0.24, 0, 0.04);
+    bones.ShinL.rotation.set(Math.max(0, side) * 0.34, 0, 0);
+    bones.ThighR.rotation.set(Math.max(0, -side) * -0.24, 0, -0.04);
+    bones.ShinR.rotation.set(Math.max(0, -side) * 0.34, 0, 0);
+  } else if (mode === 'twirl') {
+    // 4. Graceful 360-degree spin with outstretched arms and light mid-spin lift
+    const spinCycle = (elapsed % 2.8) / 2.8;
+    const smoothSpin = spinCycle < 0.72
+      ? smoothstep(0, 0.72, spinCycle) * Math.PI * 2
+      : Math.PI * 2;
+    const lift = spinCycle < 0.72 ? Math.sin((spinCycle / 0.72) * Math.PI) : 0;
+    bones.Root.rotation.y = smoothSpin;
+    bones.Hips.position.y = rig.hipsBaseY + lift * 0.08;
+    bones.Spine.rotation.set(-0.05 * lift, 0, Math.sin(elapsed * 3) * 0.04);
+    bones.Head.rotation.set(-0.06 * lift, 0, 0.06 * lift);
+    bones.ShoulderL.rotation.z = 0.14;
+    bones.UpperArmL.rotation.set(-0.06, -0.18, -0.14 + lift * 0.44);
+    bones.ForearmL.rotation.set(0, -0.16, 0.18 + lift * 0.16);
+    bones.ShoulderR.rotation.z = -0.14;
+    bones.UpperArmR.rotation.set(-0.06, 0.18, 0.14 - lift * 0.44);
+    bones.ForearmR.rotation.set(0, 0.16, -0.18 - lift * 0.16);
+    bones.ThighL.rotation.set(-0.14 * lift, 0, 0.06 * lift);
+    bones.ShinL.rotation.set(0.24 * lift, 0, 0);
+  } else if (mode === 'salute') {
+    // 5. Crisp formal salute showing workspace readiness
+    const pulse = 0.5 + 0.5 * Math.sin(elapsed * 2.4);
+    bones.Spine.rotation.set(-0.04, 0.04, 0);
+    bones.Head.rotation.set(-0.06, rig.headYaw * 0.25, -0.02);
+    bones.ShoulderL.rotation.z = -0.14;
+    bones.UpperArmL.rotation.set(0.08, -0.12, -1.08);
+    bones.ForearmL.rotation.set(0.04, -0.28, -0.12);
+    bones.ShoulderR.rotation.set(0, 0.12, -0.16);
+    bones.UpperArmR.rotation.set(-0.22, 0.52, -0.18 - pulse * 0.06);
+    bones.ForearmR.rotation.set(0.16, 0.92, -1.28);
+    bones.HandR.rotation.set(0.05, 0.12, -0.15);
+  } else if (mode === 'heart_hands') {
+    // 6. Both arms arched overhead forming a warm heart frame
+    const heartbeat = 0.5 - 0.5 * Math.cos(elapsed * 4.4);
+    bones.Hips.position.y = rig.hipsBaseY + heartbeat * 0.024;
+    bones.Spine.rotation.set(-0.04, 0, Math.sin(elapsed * 2.2) * 0.04);
+    bones.Head.rotation.set(-0.04, rig.headYaw * 0.3, Math.sin(elapsed * 2.2) * 0.07);
+    bones.ShoulderL.rotation.z = 0.26;
+    bones.UpperArmL.rotation.set(-0.12, -0.26, 0.72 + heartbeat * 0.06);
+    bones.ForearmL.rotation.set(0.08, -0.35, 1.05);
+    bones.HandL.rotation.set(0, 0, 0.32);
+    bones.ShoulderR.rotation.z = -0.26;
+    bones.UpperArmR.rotation.set(-0.12, 0.26, -0.72 - heartbeat * 0.06);
+    bones.ForearmR.rotation.set(0.08, 0.35, -1.05);
+    bones.HandR.rotation.set(0, 0, -0.32);
+  } else if (mode === 'stretch') {
+    // 7. Refreshing overhead morning stretch with tiptoe rise
+    const stretchEnv = 0.5 - 0.5 * Math.cos(elapsed * 1.9);
+    bones.Hips.position.y = rig.hipsBaseY + stretchEnv * 0.055;
+    bones.Spine.rotation.set(-0.14 * stretchEnv, 0, Math.sin(elapsed * 1.9) * 0.05);
+    bones.Chest.rotation.set(-0.08 * stretchEnv, 0, 0);
+    bones.Head.rotation.set(-0.18 * stretchEnv, rig.headYaw * 0.2, 0.04 * Math.sin(elapsed * 1.9));
+    bones.ShoulderL.rotation.z = 0.24 * stretchEnv;
+    bones.UpperArmL.rotation.set(-0.18 * stretchEnv, -0.14, -0.82 + 1.65 * stretchEnv);
+    bones.ForearmL.rotation.set(0, -0.12, 0.14 * stretchEnv);
+    bones.ShoulderR.rotation.z = -0.24 * stretchEnv;
+    bones.UpperArmR.rotation.set(-0.18 * stretchEnv, 0.14, 0.82 - 1.65 * stretchEnv);
+    bones.ForearmR.rotation.set(0, 0.12, -0.14 * stretchEnv);
+    bones.FootL.rotation.set(0.24 * stretchEnv, 0, 0);
+    bones.FootR.rotation.set(0.24 * stretchEnv, 0, 0);
+  } else if (mode === 'shrug') {
+    // 8. Expressive curious shrug with palms-up forearms and head tilt
+    const shrugEnv = 0.5 - 0.5 * Math.cos(elapsed * 2.8);
+    const tilt = Math.sin(elapsed * 1.4);
+    bones.Spine.rotation.set(0.03, tilt * 0.05, tilt * 0.04);
+    bones.Head.rotation.set(0.04, rig.headYaw * 0.35 + tilt * 0.08, 0.16 * shrugEnv * (tilt >= 0 ? 1 : -1));
+    bones.ShoulderL.rotation.z = 0.26 * shrugEnv;
+    bones.UpperArmL.rotation.set(0.14, -0.45, -0.78 + 0.36 * shrugEnv);
+    bones.ForearmL.rotation.set(0.10, -0.68, 0.54 * shrugEnv);
+    bones.HandL.rotation.set(-0.25 * shrugEnv, 0, 0.30 * shrugEnv);
+    bones.ShoulderR.rotation.z = -0.26 * shrugEnv;
+    bones.UpperArmR.rotation.set(0.14, 0.45, 0.78 - 0.36 * shrugEnv);
+    bones.ForearmR.rotation.set(0.10, 0.68, -0.54 * shrugEnv);
+    bones.HandR.rotation.set(-0.25 * shrugEnv, 0, -0.30 * shrugEnv);
+  } else if (mode === 'nod_yes') {
+    // 9. Warm affirmative nod with open welcoming hand gesture
+    const nod = Math.sin(elapsed * 6.4);
+    bones.Spine.rotation.set(0.04 + Math.max(0, nod) * 0.05, 0, 0);
+    bones.Head.rotation.set(0.14 * nod + 0.06, rig.headYaw * 0.3, 0);
+    bones.ShoulderL.rotation.z = -0.10;
+    bones.UpperArmL.rotation.set(0.16, -0.56, -0.78);
+    bones.ForearmL.rotation.set(0.12, -0.52, 0.30 + nod * 0.06);
+    bones.ShoulderR.rotation.z = 0.10;
+    bones.UpperArmR.rotation.set(0.16, 0.56, 0.78);
+    bones.ForearmR.rotation.set(0.12, 0.52, -0.30 - nod * 0.06);
+  } else if (mode === 'head_shake') {
+    // 10. Polite side-to-side decline with calm palms-forward boundary hands
+    const shake = Math.sin(elapsed * 5.6);
+    bones.Spine.rotation.set(0.02, -shake * 0.04, 0);
+    bones.Head.rotation.set(0.02, shake * 0.28, -shake * 0.05);
+    bones.ShoulderL.rotation.z = -0.06;
+    bones.UpperArmL.rotation.set(0.18, -0.82, -0.68);
+    bones.ForearmL.rotation.set(0.08, -0.42, 0.64 + shake * 0.08);
+    bones.ShoulderR.rotation.z = 0.06;
+    bones.UpperArmR.rotation.set(0.18, 0.82, 0.68);
+    bones.ForearmR.rotation.set(0.08, 0.42, -0.64 + shake * 0.08);
+  } else if (mode === 'clap') {
+    // 11. Joyful rhythmic two-hand applause with happy bounce
+    const clapWave = 0.5 - 0.5 * Math.cos(elapsed * 10.5);
+    const bounce = 0.5 - 0.5 * Math.cos(elapsed * 5.25);
+    bones.Hips.position.y = rig.hipsBaseY + bounce * 0.036;
+    bones.Spine.rotation.set(-0.03, 0, Math.sin(elapsed * 2.6) * 0.04);
+    bones.Head.rotation.set(-0.04 + bounce * 0.04, rig.headYaw * 0.25, Math.sin(elapsed * 2.6) * 0.06);
+    bones.ShoulderL.rotation.set(0, -0.22, -0.04);
+    bones.UpperArmL.rotation.set(0.16, -0.86 - clapWave * 0.22, -0.66);
+    bones.ForearmL.rotation.set(0.10, -0.62 - clapWave * 0.24, 0.44);
+    bones.ShoulderR.rotation.set(0, 0.22, 0.04);
+    bones.UpperArmR.rotation.set(0.16, 0.86 + clapWave * 0.22, 0.66);
+    bones.ForearmR.rotation.set(0.10, 0.62 + clapWave * 0.24, -0.44);
+  } else if (mode === 'peace_pose') {
+    // 12. Cute confident hip-tilt victory stance
+    const sway = Math.sin(elapsed * 2.6);
+    bones.Hips.rotation.set(0, -0.14, 0.06);
+    bones.Spine.rotation.set(-0.04, 0.12, -0.07 + sway * 0.03);
+    bones.Head.rotation.set(-0.04, 0.06 + rig.headYaw * 0.25, -0.11 + sway * 0.04);
+    bones.ShoulderL.rotation.z = 0.20;
+    bones.UpperArmL.rotation.set(-0.14, -0.24, 0.48 + sway * 0.08);
+    bones.ForearmL.rotation.set(0.06, -0.22, 0.64);
+    bones.ShoulderR.rotation.z = 0.12;
+    bones.UpperArmR.rotation.set(0.12, 0.22, 0.82);
+    bones.ForearmR.rotation.set(0.14, 0.72, 0.62);
+    bones.ThighL.rotation.set(-0.08, 0, 0.08);
+    bones.ThighR.rotation.set(0.04, 0, -0.06);
+  } else if (mode === 'peek_a_boo') {
+    // 13. Playful hands-over-eyes hide followed by a delighted surprise hop
+    const cycle = elapsed % 3.2;
+    const hideEnv = cycle < 1.5 ? smoothstep(0.0, 0.35, cycle) * (1 - smoothstep(1.2, 1.5, cycle)) : 0;
+    const popEnv = cycle >= 1.45 && cycle < 2.6 ? Math.sin(((cycle - 1.45) / 1.15) * Math.PI) : 0;
+    bones.Hips.position.y = rig.hipsBaseY + popEnv * 0.09;
+    bones.Spine.rotation.set(0.08 * hideEnv - 0.06 * popEnv, 0, 0);
+    bones.Head.rotation.set(0.08 * hideEnv - 0.08 * popEnv, rig.headYaw * 0.25, popEnv * 0.08);
+    bones.ShoulderL.rotation.z = 0.12 * popEnv;
+    bones.UpperArmL.rotation.set(-0.16 * hideEnv, -0.88 * hideEnv - 0.22 * popEnv, -0.42 + 0.88 * popEnv);
+    bones.ForearmL.rotation.set(0.16 * hideEnv, -0.86 * hideEnv - 0.16 * popEnv, 1.18 * hideEnv + 0.22 * popEnv);
+    bones.ShoulderR.rotation.z = -0.12 * popEnv;
+    bones.UpperArmR.rotation.set(-0.16 * hideEnv, 0.88 * hideEnv + 0.22 * popEnv, 0.42 - 0.88 * popEnv);
+    bones.ForearmR.rotation.set(0.16 * hideEnv, 0.86 * hideEnv + 0.16 * popEnv, -1.18 * hideEnv - 0.22 * popEnv);
+  } else if (mode === 'meditate') {
+    // 14. Calm levitating zen float with steady mindful breath
+    const hover = Math.sin(elapsed * 1.8);
+    bones.Hips.position.y = rig.hipsBaseY + 0.12 + hover * 0.045;
+    bones.Spine.rotation.set(0.02 * hover, 0, 0);
+    bones.Head.rotation.set(0.05 + 0.02 * hover, rig.headYaw * 0.15, 0);
+    bones.ShoulderL.rotation.z = -0.10;
+    bones.UpperArmL.rotation.set(0.14, -0.46, -0.82);
+    bones.ForearmL.rotation.set(0.12, -0.78, 0.26);
+    bones.ShoulderR.rotation.z = 0.10;
+    bones.UpperArmR.rotation.set(0.14, 0.46, 0.82);
+    bones.ForearmR.rotation.set(0.12, 0.78, -0.26);
+    bones.ThighL.rotation.set(-0.56, 0.28, 0.34);
+    bones.ShinL.rotation.set(0.95, 0, -0.26);
+    bones.ThighR.rotation.set(-0.56, -0.28, -0.34);
+    bones.ShinR.rotation.set(0.95, 0, 0.26);
+  } else if (mode === 'superhero') {
+    // 15. Bold hands-on-hips hero power stance
+    const breathHero = Math.sin(elapsed * 2.2);
+    bones.Spine.rotation.set(-0.08 - breathHero * 0.02, 0, 0);
+    bones.Chest.rotation.set(-0.06, 0, 0);
+    bones.Head.rotation.set(-0.08, rig.headYaw * 0.35, 0);
+    bones.ShoulderL.rotation.z = -0.06;
+    bones.UpperArmL.rotation.set(0.10, -0.22, -0.76);
+    bones.ForearmL.rotation.set(0.12, -0.76, -0.66);
+    bones.ShoulderR.rotation.z = 0.06;
+    bones.UpperArmR.rotation.set(0.10, 0.22, 0.76);
+    bones.ForearmR.rotation.set(0.12, 0.76, 0.66);
+    bones.ThighL.rotation.set(0, 0, 0.10);
+    bones.ThighR.rotation.set(0, 0, -0.10);
+  } else if (mode === 'jazz_hands') {
+    // 16. Upbeat flutter-wrist jazz hands with orbiting sparkle star
+    const flutter = Math.sin(elapsed * 16.0);
+    const groove = Math.sin(elapsed * 4.0);
+    bones.Hips.position.y = rig.hipsBaseY + Math.abs(groove) * 0.032;
+    bones.Spine.rotation.set(-0.05, groove * 0.08, groove * 0.06);
+    bones.Head.rotation.set(-0.06, groove * 0.10, -groove * 0.08);
+    bones.ShoulderL.rotation.z = 0.16;
+    bones.UpperArmL.rotation.set(-0.10, -0.45, 0.18 + groove * 0.14);
+    bones.ForearmL.rotation.set(0.08, -0.36, 0.68);
+    bones.HandL.rotation.set(0, flutter * 0.32, flutter * 0.28);
+    bones.ShoulderR.rotation.z = -0.16;
+    bones.UpperArmR.rotation.set(-0.10, 0.45, -0.18 + groove * 0.14);
+    bones.ForearmR.rotation.set(0.08, 0.36, -0.68);
+    bones.HandR.rotation.set(0, -flutter * 0.32, -flutter * 0.28);
+  } else if (mode === 'dj_groove') {
+    // 17. Cool musical focus groove with rhythmic head bob
+    const beat = elapsed * 5.4;
+    const bob = 0.5 - 0.5 * Math.cos(beat);
+    const sway = Math.sin(beat * 0.5);
+    bones.Hips.position.y = rig.hipsBaseY - bob * 0.035;
+    bones.Spine.rotation.set(0.05 * bob, sway * 0.10, sway * 0.05);
+    bones.Head.rotation.set(0.14 * bob - 0.04, sway * 0.12, -sway * 0.08);
+    bones.ShoulderL.rotation.z = 0.12;
+    bones.UpperArmL.rotation.set(-0.10, -0.48, -0.05);
+    bones.ForearmL.rotation.set(0.16, -0.78, 1.15);
+    bones.ShoulderR.rotation.z = 0.06;
+    bones.UpperArmR.rotation.set(0.16 + bob * 0.10, 0.72, 0.66);
+    bones.ForearmR.rotation.set(0.10 + Math.sin(beat * 2) * 0.16, 0.48, -0.12);
+    bones.ThighL.rotation.set(-0.14 * bob, 0, 0.04);
+    bones.ShinL.rotation.set(0.24 * bob, 0, 0);
+    bones.ThighR.rotation.set(-0.14 * bob, 0, -0.04);
+    bones.ShinR.rotation.set(0.24 * bob, 0, 0);
+  } else if (mode === 'tiptoe_sneak') {
+    // 18. Playful detective stealth tiptoe step with peering scan
+    const step = elapsed * 3.4;
+    const s = Math.sin(step);
+    bones.Hips.position.y = rig.hipsBaseY - 0.04 + Math.abs(s) * 0.03;
+    bones.Spine.rotation.set(0.22, s * 0.10, 0);
+    bones.Head.rotation.set(-0.10, Math.sin(elapsed * 1.7) * 0.34, 0);
+    bones.ShoulderL.rotation.z = -0.04;
+    bones.UpperArmL.rotation.set(0.26 - s * 0.18, -0.52, -0.62);
+    bones.ForearmL.rotation.set(0.14, -0.64, 0.42);
+    bones.ShoulderR.rotation.z = 0.04;
+    bones.UpperArmR.rotation.set(0.26 + s * 0.18, 0.52, 0.62);
+    bones.ForearmR.rotation.set(0.14, 0.64, -0.42);
+    bones.ThighL.rotation.set(-0.32 * Math.max(0, s) - 0.10, 0, 0.04);
+    bones.ShinL.rotation.set(0.54 * Math.max(0, s) + 0.18, 0, 0);
+    bones.ThighR.rotation.set(-0.32 * Math.max(0, -s) - 0.10, 0, -0.04);
+    bones.ShinR.rotation.set(0.54 * Math.max(0, -s) + 0.18, 0, 0);
+  } else if (mode === 'sleepy_yawn') {
+    // 19. Cozy late-night sleepy sway and gentle yawn stretch
+    const yawn = 0.5 - 0.5 * Math.cos(elapsed * 1.5);
+    const sway = Math.sin(elapsed * 1.1) * 0.06;
+    bones.Spine.rotation.set(0.06 - 0.10 * yawn, 0, sway);
+    bones.Head.rotation.set(0.14 - 0.22 * yawn, rig.headYaw * 0.2, sway * 1.5);
+    bones.ShoulderL.rotation.z = -0.08 + 0.14 * yawn;
+    bones.UpperArmL.rotation.set(0.10, -0.66 * yawn - 0.12, -0.96 + 0.88 * yawn);
+    bones.ForearmL.rotation.set(0.12, -0.78 * yawn - 0.28, 0.92 * yawn);
+    bones.ShoulderR.rotation.z = 0.12;
+    bones.UpperArmR.rotation.set(0.10, 0.14, 1.06 - 0.22 * yawn);
+    bones.ForearmR.rotation.set(0.06, 0.34, 0.14);
+  } else if (mode === 'star_jump') {
+    // 20. High-energy celebratory star jump
+    const jump = 0.5 - 0.5 * Math.cos(elapsed * 5.6);
+    bones.Hips.position.y = rig.hipsBaseY + jump * 0.18;
+    bones.Spine.rotation.set(-0.08 * jump, 0, 0);
+    bones.Head.rotation.set(-0.10 * jump, 0, Math.sin(elapsed * 5.6) * 0.06);
+    bones.ShoulderL.rotation.z = 0.28 * jump;
+    bones.UpperArmL.rotation.set(-0.10, -0.14, -0.92 + 1.62 * jump);
+    bones.ForearmL.rotation.set(0, -0.10, 0.12 * jump);
+    bones.ShoulderR.rotation.z = -0.28 * jump;
+    bones.UpperArmR.rotation.set(-0.10, 0.14, 0.92 - 1.62 * jump);
+    bones.ForearmR.rotation.set(0, 0.10, -0.12 * jump);
+    bones.ThighL.rotation.set(-0.08 * jump, 0, 0.36 * jump);
+    bones.ShinL.rotation.set(0.12 * jump, 0, 0);
+    bones.ThighR.rotation.set(-0.08 * jump, 0, -0.36 * jump);
+    bones.ShinR.rotation.set(0.12 * jump, 0, 0);
   } else {
     const gentleSway = Math.sin(elapsed * 1.4) * 0.025 * idleScale;
     if (isKoda) {

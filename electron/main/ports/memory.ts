@@ -49,6 +49,13 @@ export interface MemoryBrief {
     complete: boolean;
     nextCursor: string | null;
   }>;
+  graphFacts?: string[];
+  activityCards?: Array<{
+    url: string;
+    title: string;
+    summary: string;
+    visitedAt: string;
+  }>;
   truncated?: boolean;
 }
 
@@ -82,6 +89,8 @@ export interface MemoryRecallPort {
       background?: boolean;
       proactivity?: boolean;
       taskContext?: boolean;
+      timeZone?: string;
+      recentHistory?: Array<{ role: string; text: string; at?: string }>;
     },
     signal?: AbortSignal,
   ): Promise<MemoryBrief | undefined>;

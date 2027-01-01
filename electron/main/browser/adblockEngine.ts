@@ -12,6 +12,7 @@ import { readResponseTextBounded, safePublicFetchResolved } from "../mcp/safeRem
 import { extractOnionLocationFromHeaders } from "../network/httpsOnlyGuard";
 import { assertPublicAgentUrl, isLiteralPrivateOrLocalUrl } from "../network/ssrfGuard";
 import { isAuthOrIdentityFlowUrl, isGoogleAuthCompanionUrl } from "./authUrlMatchers";
+import { compileAdblockRulesInWorker, type CompiledAdblockRuleIndex } from "./adblockWorker";
 
 /**
  * Known adblock extensions detected for hand-off awareness.
@@ -478,6 +479,10 @@ export class AdblockEngine {
   private networkRuleCount = 0;
   private cosmeticRulesCount = 0;
   private scriptletCount = 4;
+  private workerBlockedDomains = new Set<string>();
+  private workerAllowDomains = new Set<string>();
+  private workerUrlSubstrings: string[] = [];
+  private workerRuleCount = 0;
 
   private readonly blockedCountByWcId = new Map<number, number>();
   private readonly blockedHostsByWcId = new Map<number, Set<string>>();
@@ -1152,18 +1157,56 @@ export class AdblockEngine {
     }
 
     const res = this.filtersEngine.match(req);
-    const outcome = !res.match
+    let outcome: { blocked: boolean; rule?: string; redirectDataUrl?: string } = !res.match
       ? { blocked: false }
       : {
           blocked: true,
           rule: res.filter?.rawLine || res.filter?.hostname || "matched-filter",
           redirectDataUrl: res.redirect?.dataUrl,
         };
+    if (!outcome.blocked && this.workerRuleCount > 0) {
+      const workerMatch = this.matchWorkerCompiledIndex(cleanReqHost, requestUrl);
+      if (workerMatch) {
+        outcome = { blocked: true, rule: workerMatch };
+      }
+    }
     if (this.recentMatchCache.size > 4096) {
       this.recentMatchCache.clear();
     }
     this.recentMatchCache.set(cacheKey, outcome);
     return outcome;
+  }
+
+  /**
+   * Compiles supplemental ABP/EasyList/hosts filter lists off the Electron main thread
+   * via `adblockWorker` and swaps the normalized O(1) lookup index atomically.
+   */
+  async loadSupplementalFilterLists(rawLists: readonly string[]): Promise<CompiledAdblockRuleIndex> {
+    const compiled = await compileAdblockRulesInWorker(rawLists);
+    this.workerBlockedDomains = new Set(compiled.blockedDomains);
+    this.workerAllowDomains = new Set(compiled.allowDomains);
+    this.workerUrlSubstrings = compiled.urlSubstrings;
+    this.workerRuleCount = compiled.ruleCount;
+    this.recentMatchCache.clear();
+    this.onChanged(this.getStats(null, ""));
+    return compiled;
+  }
+
+  private matchWorkerCompiledIndex(reqHost: string, rawUrl: string): string | null {
+    const hostParts = reqHost.split(".");
+    for (let i = 0; i < hostParts.length - 1; i++) {
+      const suffix = hostParts.slice(i).join(".");
+      if (this.workerAllowDomains.has(suffix)) return null;
+    }
+    for (let i = 0; i < hostParts.length - 1; i++) {
+      const suffix = hostParts.slice(i).join(".");
+      if (this.workerBlockedDomains.has(suffix)) return `worker:||${suffix}^`;
+    }
+    const lowerUrl = rawUrl.toLowerCase();
+    for (const sub of this.workerUrlSubstrings) {
+      if (lowerUrl.includes(sub)) return `worker:${sub}`;
+    }
+    return null;
   }
 
   async updateLists(): Promise<{ success: boolean; message: string; ruleCount: number }> {

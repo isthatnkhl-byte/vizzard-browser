@@ -13,6 +13,7 @@ interface Companion3DProps {
   className?: string;
   interactive?: boolean;
   label?: string;
+  forceLightTheme?: boolean;
   onAvatarClick?: () => void;
 }
 
@@ -52,6 +53,7 @@ export const Companion3D: React.FC<Companion3DProps> = React.memo(
     className = '',
     interactive = true,
     label,
+    forceLightTheme = false,
     onAvatarClick,
   }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -73,11 +75,13 @@ export const Companion3D: React.FC<Companion3DProps> = React.memo(
       const canvas = canvasRef.current;
       if (!canvas) return;
 
+      const resolveIsDark = () => (forceLightTheme ? false : readIsDarkTheme());
+
       const handle = companionRendererPool.register(
         canvas,
         variant,
         pose,
-        readIsDarkTheme(),
+        resolveIsDark(),
         activity
       );
 
@@ -89,7 +93,7 @@ export const Companion3D: React.FC<Companion3DProps> = React.memo(
       handleRef.current = handle;
 
       const observer = new MutationObserver(() => {
-        handle.setTheme(readIsDarkTheme());
+        handle.setTheme(resolveIsDark());
       });
       observer.observe(document.documentElement, {
         attributes: true,
@@ -102,7 +106,7 @@ export const Companion3D: React.FC<Companion3DProps> = React.memo(
         handleRef.current = null;
       };
       // Register once per canvas/pose; variant & activity stream in via zero-alloc setters below
-    }, [pose]);
+    }, [pose, forceLightTheme]);
 
     useEffect(() => {
       handleRef.current?.setVariant(variant);

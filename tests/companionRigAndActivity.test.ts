@@ -178,11 +178,11 @@ describe("Companion Activity Derivation & Rigging", () => {
         expect(rig.keyboardGroup.visible).toBe(false);
 
         applyRigActivityProps(rig, "thinking");
-        expect(rig.sparkleGroup.visible).toBe(true);
+        expect(rig.sparkleGroup.visible).toBe(false);
         expect(rig.bookGroup.visible).toBe(false);
 
         applyRigActivityProps(rig, "celebrate");
-        expect(rig.sparkleGroup.visible).toBe(true);
+        expect(rig.sparkleGroup.visible).toBe(false);
         updateCompanionAnimation(rig, 4.1, 0.016, 0, 0, 0, 0, false, false);
 
         applyRigActivityProps(rig, "waiting");
@@ -249,7 +249,13 @@ describe("Companion Activity Derivation & Rigging", () => {
     if (cBuilt.rig.kind !== "painted_mira") throw new Error("Expected painted Koda rig");
     const cRig = cBuilt.rig;
     step(cRig, 0.25, false);
-    expect(cRig.bones.Hips.position.y).toBeGreaterThan(cRig.hipsBaseY);
+    const cheerHandA = new THREE.Vector3().setFromMatrixPosition(cRig.bones.HandL.matrixWorld);
+    expect(cRig.bones.Hips.position.y).toBeCloseTo(cRig.hipsBaseY, 4);
+    expect(cRig.sparkleGroup.visible).toBe(false);
+    expect(cRig.exprSmoothHappy).toBeGreaterThan(0.5);
+    step(cRig, 0.65, false);
+    const cheerHandB = new THREE.Vector3().setFromMatrixPosition(cRig.bones.HandL.matrixWorld);
+    expect(Math.hypot(cheerHandA.x - cheerHandB.x, cheerHandA.y - cheerHandB.y, cheerHandA.z - cheerHandB.z)).toBeGreaterThan(0.01);
     cBuilt.dispose();
   });
 });

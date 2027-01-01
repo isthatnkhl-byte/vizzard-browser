@@ -41,6 +41,7 @@ import {
   buildCombinedSuggestions,
   type SearchSuggestionItem,
 } from "../shared/searchSuggestions";
+import { computeVizzardThemeTokens } from "../shared/themeTokens";
 import { AiSidebar } from "./components/AiSidebar";
 import { CompanionSlot } from "./components/CompanionSlot";
 import {
@@ -63,6 +64,7 @@ import {
   IconBrain,
   IconChatMessage,
   IconChevronDown,
+  IconClock,
   IconClose,
   IconDownload,
   IconExpand,
@@ -73,6 +75,7 @@ import {
   IconHome,
   IconIncognito,
   IconKey,
+  IconLayers,
   IconLayoutCols,
   IconLayoutFocusLeft,
   IconLayoutFocusRight,
@@ -107,6 +110,8 @@ import {
 } from "./components/Icons";
 import { InternalPages } from "./components/InternalPages";
 import { WorkspaceSetupModal } from "./components/WorkspaceSetupModal";
+import { WelcomeStoryOverlay } from "./components/WelcomeStoryOverlay";
+import { resolveCompanionDisplayName } from "../shared/companionPersonas";
 import kodaBustOpen from "./assets/koda-bust-open.png";
 import kodaBustHalf from "./assets/koda-bust-half.png";
 import kodaBustClosed from "./assets/koda-bust-closed.png";
@@ -127,6 +132,12 @@ const ACCENT_TOKENS: Record<
   indigo: { hex: "#6366f1", rgb: "99, 102, 241", secondary: "#818cf8", secondaryRgb: "129, 140, 248" },
   amber: { hex: "#f59e0b", rgb: "245, 158, 11", secondary: "#fde047", secondaryRgb: "253, 224, 71" },
   rose: { hex: "#ec4899", rgb: "236, 72, 153", secondary: "#fb7185", secondaryRgb: "251, 113, 133" },
+  teal: { hex: "#14b8a6", rgb: "20, 184, 166", secondary: "#2dd4bf", secondaryRgb: "45, 212, 191" },
+  crimson: { hex: "#e11d48", rgb: "225, 29, 72", secondary: "#fb7185", secondaryRgb: "251, 113, 133" },
+  slate: { hex: "#64748b", rgb: "100, 116, 139", secondary: "#94a3b8", secondaryRgb: "148, 163, 184" },
+  sage: { hex: "#65a30d", rgb: "101, 163, 13", secondary: "#a3e635", secondaryRgb: "163, 230, 53" },
+  lavender: { hex: "#a78bfa", rgb: "167, 139, 250", secondary: "#c4b5fd", secondaryRgb: "196, 181, 253" },
+  copper: { hex: "#c2410c", rgb: "194, 65, 12", secondary: "#fb923c", secondaryRgb: "251, 146, 60" },
   aurora: {
     hex: "#6366f1",
     rgb: "99, 102, 241",
@@ -293,6 +304,28 @@ export const App: React.FC = () => {
   const [mcpConnections, setMcpConnections] = useState<
     IPCStateSnapshotMap["mcp.connections"]["connections"]
   >([]);
+  const [memoryCount, setMemoryCount] = useState<number>(0);
+  const [wsContextMenu, setWsContextMenu] = useState<{
+    workspaceId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [wsRenamingId, setWsRenamingId] = useState<string | null>(null);
+  const [wsRenameDraft, setWsRenameDraft] = useState<string>("");
+
+  useEffect(() => {
+    if (!wsContextMenu) return;
+    const closeMenu = () => setWsContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeMenu();
+    };
+    window.addEventListener("pointerdown", closeMenu);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", closeMenu);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [wsContextMenu]);
   const [sessionNameInput, setSessionNameInput] = useState("");
   const [cleanupStatus, setCleanupStatus] = useState("");
   const [completedDownloadToast, setCompletedDownloadToast] = useState<DownloadRecord | null>(null);
@@ -371,6 +404,8 @@ export const App: React.FC = () => {
   const [aiSidebarOpenAnim, setAiSidebarOpenAnim] = useState(true);
   const prevAnimLayoutSigRef = useRef<string>("");
   const [kodaBlinkFrame, setKodaBlinkFrame] = useState<0 | 1 | 2>(0);
+  const [welcomeStoryManualOpen, setWelcomeStoryManualOpen] = useState(false);
+  const [welcomeStoryDismissedWs, setWelcomeStoryDismissedWs] = useState<Record<string, boolean>>({});
   const [showSmtc, setShowSmtc] = useState(false);
   const [smtcState, setSmtcState] = useState<SmtcState>({
     status: "NoSession",
@@ -504,6 +539,14 @@ export const App: React.FC = () => {
       .then((list) => {
         if (Array.isArray(list)) {
           setMcpConnections(list as IPCStateSnapshotMap["mcp.connections"]["connections"]);
+        }
+      })
+      .catch(() => {});
+    void api
+      .invoke("memory:get-state", {})
+      .then((snap) => {
+        if (snap && Array.isArray((snap as { entries?: unknown[] }).entries)) {
+          setMemoryCount((snap as { entries: unknown[] }).entries.length);
         }
       })
       .catch(() => {});
@@ -677,6 +720,11 @@ export const App: React.FC = () => {
           setMcpConnections(d.connections);
         }
       }),
+      api.subscribeState("memory.state", (d) => {
+        if (d && Array.isArray(d.entries)) {
+          setMemoryCount(d.entries.length);
+        }
+      }),
       api.subscribeState("adblock.state", setAdblock),
       api.subscribeState("vpn.state", setVpnState),
       api.subscribeState("find.state", setFindState),
@@ -829,23 +877,40 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(doneTimer);
   }, [bootPhase]);
 
-  // Theme & Accent synchronization
+  // Theme & Accent synchronization (shared mathematical source of truth with main process + <head>)
   useEffect(() => {
     const root = document.documentElement;
-    root.dataset.theme = settings.theme;
-    root.dataset.accent = settings.accentPreset;
-    const tok = ACCENT_TOKENS[settings.accentPreset] || ACCENT_TOKENS.violet;
-    root.style.setProperty("--accent", tok.hex);
+    const tok = computeVizzardThemeTokens({
+      theme: settings.theme,
+      accentPreset: settings.accentPreset,
+      customAccentHex: settings.customAccentHex,
+    });
+    root.dataset.theme = tok.theme;
+    root.dataset.accent = tok.accent;
+    root.style.setProperty("--accent", tok.activeHex);
     root.style.setProperty("--accent-rgb", tok.rgb);
-    root.style.setProperty("--accent-soft", `rgba(${tok.rgb}, 0.18)`);
-    root.style.setProperty("--accent-secondary", tok.secondary);
-    root.style.setProperty("--accent-secondary-rgb", tok.secondaryRgb);
+    root.style.setProperty("--accent-soft", `rgba(${tok.rgb}, 0.16)`);
+    root.style.setProperty("--accent-secondary", tok.secondaryHex);
+    root.style.setProperty("--accent-secondary-rgb", tok.srgb);
     root.style.setProperty(
       "--accent-gradient",
-      tok.gradient ?? `linear-gradient(135deg, ${tok.hex}, ${tok.secondary})`,
+      `linear-gradient(135deg, ${tok.activeHex}, ${tok.secondaryHex})`,
     );
-    root.dataset.accentMode = tok.gradient ? "multi" : "solid";
-  }, [settings.theme, settings.accentPreset]);
+    root.style.setProperty("--bg-sidebar", tok.chromeHex);
+    root.style.setProperty("--bg-canvas", tok.chromeHex);
+    root.style.setProperty("--bg-surface", tok.surfaceHex);
+    root.style.setProperty("--uxp-bg-base", tok.chromeHex);
+    root.style.setProperty("--uxp-bg-top", tok.chromeHex);
+    root.style.setProperty("--uxp-bg-bottom", tok.chromeHex);
+    root.style.setProperty("--border-default", tok.borderDefault);
+    root.style.backgroundColor = tok.chromeHex;
+    root.dataset.accentMode = "solid";
+    try {
+      window.localStorage.setItem("vizzard:theme-bootstrap-v1", JSON.stringify(tok));
+    } catch {
+      // Ignore storage quota / private-context write restrictions
+    }
+  }, [settings.theme, settings.accentPreset, settings.customAccentHex]);
 
   // Sync workspace network draft fields when settings update
   useEffect(() => {
@@ -1072,6 +1137,28 @@ export const App: React.FC = () => {
     return counts;
   }, [tabs]);
 
+  const [omniboxAdaptiveBoosts, setOmniboxAdaptiveBoosts] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    const q = omniboxText.trim();
+    if (!omniboxFocused || !q || q.startsWith("vizzard://")) {
+      setOmniboxAdaptiveBoosts({});
+      return;
+    }
+    let cancelled = false;
+    void api
+      .invoke("omnibox:get-boosts", { query: q, limit: 10 })
+      .then((res) => {
+        if (!cancelled && res && typeof res === "object") {
+          setOmniboxAdaptiveBoosts(res as Record<string, number>);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [omniboxFocused, omniboxText]);
+
   const combinedSuggestions = useMemo(
     () =>
       omniboxFocused
@@ -1082,10 +1169,11 @@ export const App: React.FC = () => {
             history,
             bookmarks,
             remoteSuggestions,
+            adaptiveBoosts: omniboxAdaptiveBoosts,
             limit: 8,
           })
         : [],
-    [omniboxFocused, omniboxText, workspaceTabs, activeTabId, history, bookmarks, remoteSuggestions],
+    [omniboxFocused, omniboxText, workspaceTabs, activeTabId, history, bookmarks, remoteSuggestions, omniboxAdaptiveBoosts],
   );
 
   const isActiveBookmarked = useMemo(
@@ -1161,6 +1249,24 @@ export const App: React.FC = () => {
     };
   }, [showAiSidebar, windowState.isHtmlFullscreen]);
 
+  const isWelcomeStoryVisible =
+    welcomeStoryManualOpen ||
+    (!isIncognitoWorkspace(activeWorkspaceId) &&
+      !pendingWorkspaceSetup &&
+      settings.welcomeStoryCompleted === false &&
+      !welcomeStoryDismissedWs[activeWorkspaceId]);
+
+  useEffect(() => {
+    const onOpenWelcome = () => setWelcomeStoryManualOpen(true);
+    const onOpenSidebar = () => setShowAiSidebar(true);
+    window.addEventListener("vizzard:open-welcome-story", onOpenWelcome);
+    window.addEventListener("vizzard:open-ai-sidebar", onOpenSidebar);
+    return () => {
+      window.removeEventListener("vizzard:open-welcome-story", onOpenWelcome);
+      window.removeEventListener("vizzard:open-ai-sidebar", onOpenSidebar);
+    };
+  }, []);
+
   // Sync exact WebContentsView bounds with layout without overlapping Chrome chrome
   useEffect(() => {
     let rafId = 0;
@@ -1174,7 +1280,7 @@ export const App: React.FC = () => {
       height: Math.round(r.height),
     });
 
-    const hideViewsForBoot = bootPhase !== "done";
+    const hideViewsForBoot = bootPhase !== "done" || isWelcomeStoryVisible;
     const measureViewportRects = () => {
       if (isGrouped) {
         const panes = groupedTabs
@@ -1393,6 +1499,7 @@ export const App: React.FC = () => {
     // Re-push bounds when setup modal closes — ResizeObserver won't fire
     // because viewport div size doesn't change, leaving new tab at 0x0.
     pendingWorkspaceSetup,
+    isWelcomeStoryVisible,
     vaultState.pendingSave?.id,
     profileState.quickLoginPrompt?.tabId,
     profileState.quickLoginPrompt?.origin,
@@ -1919,6 +2026,13 @@ export const App: React.FC = () => {
   };
 
   const handleSelectSuggestion = (item: SearchSuggestionItem) => {
+    const typedQuery = omniboxText.trim();
+    if (typedQuery && item.targetUrl && !item.targetUrl.startsWith("vizzard://")) {
+      void api.invoke("omnibox:record-selection", {
+        query: typedQuery,
+        url: item.targetUrl,
+      }).catch(() => {});
+    }
     setOmniboxFocused(false);
     setRemoteSuggestions([]);
     setSelectedSuggestIdx(-1);
@@ -2743,49 +2857,77 @@ export const App: React.FC = () => {
                   ) : (
                     workspaces.map((ws) => {
                       const isWsActive = ws.id === activeWorkspaceId;
+                      const canDelete = workspaces.length > 1;
+                      const isRenaming = wsRenamingId === ws.id;
+                      const commitRename = () => {
+                        const nextName = wsRenameDraft.trim();
+                        if (nextName && nextName !== ws.name) {
+                          void api.invoke("workspaces:rename", { workspaceId: ws.id, name: nextName });
+                        }
+                        setWsRenamingId(null);
+                        setWsRenameDraft("");
+                      };
                       return (
                         <div
                           key={ws.id}
-                          className={`sb-space-chip ${isWsActive ? "active" : ""}`}
+                          className={`sb-space-chip ${isWsActive ? "active" : ""}${canDelete ? " has-action" : ""}`}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setWsContextMenu({
+                              workspaceId: ws.id,
+                              x: Math.min(window.innerWidth - 210, e.clientX),
+                              y: Math.min(window.innerHeight - 280, e.clientY),
+                            });
+                          }}
                         >
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={isWsActive}
-                            className={`sb-space-tab ${isWsActive ? "active" : ""}`}
-                            onClick={() => void api.invoke("workspaces:select", { workspaceId: ws.id })}
-                            title={`${ws.name}${ws.isolatedSession !== false ? " • Isolated session container" : ""}`}
-                          >
-                            <span
-                              className="sb-space-dot"
-                              style={
-                                ws.id !== "ws-general"
-                                  ? { background: ws.accentHex }
-                                  : undefined
-                              }
-                            />
-                            <span className="sb-space-name">{ws.name}</span>
-                          </button>
-                          {ws.isolatedSession !== false && isWsActive && (
-                            <button
-                              type="button"
-                              className="sb-space-action"
-                              title={`Clear cookies & data for "${ws.name}"`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (confirm(`Clear all cookies and session data for workspace "${ws.name}"?`)) {
-                                  void api.invoke("workspaces:clear-data", { workspaceId: ws.id });
+                          {isRenaming ? (
+                            <input
+                              type="text"
+                              autoFocus
+                              value={wsRenameDraft}
+                              onChange={(e) => setWsRenameDraft(e.target.value)}
+                              onBlur={commitRename}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  commitRename();
+                                } else if (e.key === "Escape") {
+                                  setWsRenamingId(null);
+                                  setWsRenameDraft("");
                                 }
                               }}
+                              aria-label="Rename workspace"
+                              style={{
+                                width: Math.max(70, Math.min(130, wsRenameDraft.length * 8 + 20)),
+                                height: 22,
+                                padding: "0 6px",
+                                borderRadius: 6,
+                                border: "1px solid var(--accent)",
+                                background: "var(--bg-surface)",
+                                color: "var(--text-primary)",
+                                fontSize: 12,
+                                outline: "none",
+                              }}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={isWsActive}
+                              className={`sb-space-tab ${isWsActive ? "active" : ""}`}
+                              onClick={() => void api.invoke("workspaces:select", { workspaceId: ws.id })}
+                              title={`${ws.name}${ws.isolatedSession !== false ? " — Isolated session container" : ""} (Right-click for shortcuts)`}
                             >
-                              <IconClose size={9} />
+                              <span className="sb-space-name">{ws.name}</span>
                             </button>
                           )}
-                          {workspaces.length > 1 && ws.id !== "ws-general" && (
+                          {canDelete && !isRenaming && (
                             <button
                               type="button"
                               className="sb-space-action"
                               title={`Delete workspace "${ws.name}"`}
+                              aria-label={`Delete workspace ${ws.name}`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 const tabCount = tabCountsByWorkspace[ws.id] ?? 0;
@@ -2797,7 +2939,7 @@ export const App: React.FC = () => {
                                 }
                               }}
                             >
-                              <IconClose size={9} />
+                              <IconClose size={10} />
                             </button>
                           )}
                         </div>
@@ -2805,6 +2947,130 @@ export const App: React.FC = () => {
                     })
                   )}
                 </div>
+                {wsContextMenu && (() => {
+                  const targetWs = workspaces.find((w) => w.id === wsContextMenu.workspaceId);
+                  if (!targetWs) return null;
+                  const canDeleteTarget = workspaces.length > 1;
+                  const targetTabCount = tabCountsByWorkspace[targetWs.id] ?? 0;
+                  return (
+                    <div
+                      className="vz-choice-menu"
+                      role="menu"
+                      aria-label={`Workspace shortcuts for ${targetWs.name}`}
+                      style={{
+                        position: "fixed",
+                        left: wsContextMenu.x,
+                        top: wsContextMenu.y,
+                        minWidth: 196,
+                        zIndex: 4000,
+                      }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
+                      <div className="vz-choice-menu-title">{targetWs.name}</div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="vz-choice-item"
+                        onClick={() => {
+                          setWsContextMenu(null);
+                          void api.invoke("workspaces:select", { workspaceId: targetWs.id });
+                          void api.invoke("tabs:create", { url: "vizzard://newtab", workspaceId: targetWs.id });
+                        }}
+                      >
+                        <span className="vz-choice-item-label">New tab in workspace</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="vz-choice-item"
+                        onClick={() => {
+                          setWsContextMenu(null);
+                          setWsRenamingId(targetWs.id);
+                          setWsRenameDraft(targetWs.name);
+                        }}
+                      >
+                        <span className="vz-choice-item-label">Rename</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="vz-choice-item"
+                        onClick={() => {
+                          setWsContextMenu(null);
+                          void api.invoke("workspaces:duplicate", { workspaceId: targetWs.id });
+                        }}
+                      >
+                        <span className="vz-choice-item-label">Duplicate</span>
+                      </button>
+                      <div className="vz-choice-divider" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="vz-choice-item"
+                        onClick={() => {
+                          setWsContextMenu(null);
+                          if (confirm(`Clear all browsing history in "${targetWs.name}"?`)) {
+                            void api.invoke("history:clear", { workspaceId: targetWs.id });
+                          }
+                        }}
+                      >
+                        <span className="vz-choice-item-label">Clear history</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="vz-choice-item"
+                        onClick={() => {
+                          setWsContextMenu(null);
+                          if (confirm(`Clear cookies & session data for "${targetWs.name}"?`)) {
+                            void api.invoke("workspaces:clear-data", { workspaceId: targetWs.id });
+                          }
+                        }}
+                      >
+                        <span className="vz-choice-item-label">Clear session data</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="vz-choice-item"
+                        disabled={targetTabCount === 0}
+                        style={targetTabCount === 0 ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
+                        onClick={() => {
+                          if (targetTabCount === 0) return;
+                          setWsContextMenu(null);
+                          void api.invoke("workspaces:close-tabs", { workspaceId: targetWs.id });
+                        }}
+                      >
+                        <span className="vz-choice-item-label">
+                          Close all tabs{targetTabCount > 0 ? ` (${targetTabCount})` : ""}
+                        </span>
+                      </button>
+                      {canDeleteTarget && (
+                        <>
+                          <div className="vz-choice-divider" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="vz-choice-item"
+                            style={{ color: "#dc2626" }}
+                            onClick={() => {
+                              setWsContextMenu(null);
+                              const msg =
+                                targetTabCount > 0
+                                  ? `Delete workspace "${targetWs.name}"? This will close its ${targetTabCount} open tab${targetTabCount !== 1 ? "s" : ""} and clear all session data.`
+                                  : `Delete workspace "${targetWs.name}"? Its session data will be cleared.`;
+                              if (confirm(msg)) {
+                                void api.invoke("workspaces:delete", { workspaceId: targetWs.id });
+                              }
+                            }}
+                          >
+                            <span className="vz-choice-item-label">Delete workspace</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div className="sb-spaces-tools">
                   {!isIncognito && (
                     <button
@@ -2872,6 +3138,28 @@ export const App: React.FC = () => {
                 </button>
                 <button
                   type="button"
+                  className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://routines") ? "active" : ""}`}
+                  onClick={() => navigateActive("vizzard://routines")}
+                >
+                  <IconClock size={15} />
+                  <span className="sb-nav-label">Routines</span>
+                  {(settings.routines?.length ?? 0) > 0 && (
+                    <span className="sb-nav-meta">{settings.routines?.length}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://artifacts") ? "active" : ""}`}
+                  onClick={() => navigateActive("vizzard://artifacts")}
+                >
+                  <IconLayers size={15} />
+                  <span className="sb-nav-label">Artifacts</span>
+                  {(settings.artifacts?.length ?? 0) > 0 && (
+                    <span className="sb-nav-meta">{settings.artifacts?.length}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
                   className={`sb-nav-row ${activeTab?.url.startsWith("vizzard://downloads") ? "active" : ""}`}
                   onClick={() => navigateActive("vizzard://downloads")}
                 >
@@ -2896,6 +3184,9 @@ export const App: React.FC = () => {
                 >
                   <IconBrain size={15} />
                   <span className="sb-nav-label">Memory</span>
+                  {memoryCount > 0 && (
+                    <span className="sb-nav-meta">{memoryCount}</span>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -3575,13 +3866,13 @@ export const App: React.FC = () => {
                         <button
                           type="button"
                           className="agent-chat-pill nav-agent-chat-pill"
-                          title="Open Agent Chat Sidebar (Ctrl+I)"
-                          aria-label="Open Agent Chat Sidebar"
+                          title={`Open ${resolveCompanionDisplayName(settings.companionName, settings.ownerProfile)} Sidebar (Ctrl+I)`}
+                          aria-label={`Open ${resolveCompanionDisplayName(settings.companionName, settings.ownerProfile)} Sidebar`}
                           onClick={() => setShowAiSidebar(true)}
                         >
                           <img
                             src={[kodaBustOpen, kodaBustHalf, kodaBustClosed][kodaBlinkFrame]}
-                            alt="Koda Chat"
+                            alt={`${resolveCompanionDisplayName(settings.companionName, settings.ownerProfile)} Chat`}
                             className="nav-koda-bust-img"
                             draggable={false}
                           />
@@ -5990,6 +6281,38 @@ export const App: React.FC = () => {
                 workspaceId: targetWs.id,
                 previousWorkspaceId: pendingWorkspaceSetup.previousWorkspaceId,
               });
+            }}
+          />
+        );
+      })()}
+
+      {(() => {
+        const activeWsObj = workspaces.find((w) => w.id === activeWorkspaceId);
+        const shouldAutoOpenWelcome =
+          !isIncognito &&
+          !pendingWorkspaceSetup &&
+          settings.welcomeStoryCompleted === false &&
+          !welcomeStoryDismissedWs[activeWorkspaceId];
+        const welcomeOpen = welcomeStoryManualOpen || shouldAutoOpenWelcome;
+        if (!welcomeOpen) return null;
+        return (
+          <WelcomeStoryOverlay
+            open={welcomeOpen}
+            workspaceName={activeWsObj?.name || "Workspace"}
+            isIsolatedWorkspace={activeWsObj?.sessionMode === "isolated"}
+            initialProfile={settings.ownerProfile ?? null}
+            initialCompanionName={settings.companionName || ""}
+            onComplete={async (profile, skipped) => {
+              await api.invoke("profile:complete-welcome-story", {
+                profile,
+                skipped: Boolean(skipped),
+              });
+              setWelcomeStoryManualOpen(false);
+              setWelcomeStoryDismissedWs((prev) => ({ ...prev, [activeWorkspaceId]: false }));
+            }}
+            onDismiss={() => {
+              setWelcomeStoryManualOpen(false);
+              setWelcomeStoryDismissedWs((prev) => ({ ...prev, [activeWorkspaceId]: true }));
             }}
           />
         );

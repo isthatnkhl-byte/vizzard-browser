@@ -184,7 +184,7 @@ describe("CLI scrolling, findByText, readPage notices, and tab_run ergonomics", 
       tabPool,
       userRequests,
       rateLimiter,
-      getSettings: makeSettings,
+      getSettings: () => ({ ...makeSettings(), ai: { ...makeSettings().ai, permissionMode: "autopilot" } }),
     });
 
     const clickRes = await executor.execute({
@@ -303,7 +303,7 @@ describe("CLI scrolling, findByText, readPage notices, and tab_run ergonomics", 
       tabPool,
       userRequests,
       rateLimiter,
-      getSettings: makeSettings,
+      getSettings: () => ({ ...makeSettings(), ai: { ...makeSettings().ai, permissionMode: "autopilot" } }),
     });
     const res = await executor.execute({
       toolCallId: "tc-settle",
@@ -368,7 +368,7 @@ describe("CLI scrolling, findByText, readPage notices, and tab_run ergonomics", 
       tabPool,
       userRequests,
       rateLimiter,
-      getSettings: makeSettings,
+      getSettings: () => ({ ...makeSettings(), ai: { ...makeSettings().ai, permissionMode: "autopilot" } }),
       dnsResolver: async () => [{ address: "93.184.216.34", family: 4 }],
     });
 
@@ -514,7 +514,7 @@ describe("CLI scrolling, findByText, readPage notices, and tab_run ergonomics", 
       tabPool,
       userRequests,
       rateLimiter,
-      getSettings: makeSettings,
+      getSettings: () => ({ ...makeSettings(), ai: { ...makeSettings().ai, permissionMode: "autopilot" } }),
     });
 
     const slimRes = await executor.execute({

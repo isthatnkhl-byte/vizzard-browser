@@ -187,7 +187,7 @@ describe("Phase 9.1 & 9.2 — Exact LCS Incremental Page Differ & Shrink Guards"
       } as never,
       getSettings: () =>
         ({
-          ai: { rateLimiterEnabled: true },
+          ai: { permissionMode: "autopilot", rateLimiterEnabled: true },
         }) as never,
     });
 

@@ -122,6 +122,7 @@ export class AgyAcpClient {
   private readonly pending = new Map<number, PendingRpc>();
   private initialized = false;
   private activeSessionId: string | null = null;
+  private availableModelIds: string[] = [];
   private activePromptHandlers: {
     onUpdate?: (update: AgyAcpSessionUpdate) => void;
     textAccum: string;
@@ -378,9 +379,19 @@ export class AgyAcpClient {
     return res;
   }
 
-  async startSession(mcpServers: AgyAcpMcpHttpServer[] = []): Promise<string> {
+  isAlive(): boolean {
+    return Boolean(this.child && this.child.exitCode === null && !this.child.killed && this.activeSessionId);
+  }
+
+  async startSession(
+    mcpServers: AgyAcpMcpHttpServer[] = [],
+    opts: { model?: string; effort?: string } = {},
+  ): Promise<string> {
     await this.initialize();
-    const res = await this.request<{ sessionId?: string }>("session/new", {
+    const res = await this.request<{
+      sessionId?: string;
+      models?: { availableModels?: Array<{ modelId?: string }> };
+    }>("session/new", {
       cwd: this.cwd,
       mcpServers: mcpServers.map((s) => ({
         type: "http",
@@ -393,7 +404,45 @@ export class AgyAcpClient {
       throw new Error("agy acp session/new did not return a sessionId.");
     }
     this.activeSessionId = res.sessionId;
+    this.availableModelIds = (res.models?.availableModels ?? [])
+      .map((m) => String(m.modelId || "").trim())
+      .filter(Boolean);
+    if (opts.model) {
+      await this.setModel(opts.model, opts.effort);
+    }
     return res.sessionId;
+  }
+
+  async setModel(modelId: string, effort?: string): Promise<void> {
+    if (!this.activeSessionId || !modelId.trim()) return;
+    const raw = modelId.trim();
+    const eff = effort && effort !== "off" && effort !== "minimal" ? effort : "low";
+    let targetModelId = raw;
+    if (this.availableModelIds.length > 0 && !this.availableModelIds.includes(raw)) {
+      const withEffort = `${raw}-${eff}`;
+      if (this.availableModelIds.includes(withEffort)) {
+        targetModelId = withEffort;
+      } else {
+        const prefixMatch =
+          this.availableModelIds.find((id) => id.startsWith(`${raw}-low`)) ??
+          this.availableModelIds.find((id) => id.startsWith(`${raw}-medium`)) ??
+          this.availableModelIds.find((id) => id.startsWith(`${raw}-`));
+        if (prefixMatch) targetModelId = prefixMatch;
+      }
+    }
+    try {
+      await this.request("session/set_model", {
+        sessionId: this.activeSessionId,
+        modelId: targetModelId,
+      });
+    } catch {
+      const baseModel = raw.replace(/-(?:low|medium|high|xhigh|max)$/i, "");
+      await this.request("session/set_config_option", {
+        sessionId: this.activeSessionId,
+        configId: "model",
+        value: baseModel,
+      }).catch(() => {});
+    }
   }
 
   async prompt(
@@ -439,10 +488,14 @@ export class AgyAcpClient {
           cachedReadTokens?: number;
           totalTokens?: number;
         };
-      }>("session/prompt", {
-        sessionId: this.activeSessionId,
-        prompt: blocks,
-      });
+      }>(
+        "session/prompt",
+        {
+          sessionId: this.activeSessionId,
+          prompt: blocks,
+        },
+        90_000,
+      );
       const finalUsage: ModelStreamUsage | undefined = res?.usage
         ? {
             inputTokens: Number(res.usage.inputTokens ?? 0) || 0,

@@ -1338,14 +1338,20 @@ export class CdpSessionController {
     const { sessionId, frameId, signal } = opts;
     const timeoutMs = opts.timeoutMs ?? 4_000;
     let box: ElementBox | null = null;
+    // Prefer DOM.getContentQuads FIRST because CDP returns viewport-relative CSS coordinates
+    // (whereas DOM.getBoxModel returns document-absolute coordinates that drift when scrolled!).
     try {
-      const modelRes = await this.send<{
-        model?: { content?: number[]; width?: number; height?: number };
-      }>("DOM.getBoxModel", { backendNodeId }, sessionId, timeoutMs, signal);
-      const quad = modelRes?.model?.content;
-      if (Array.isArray(quad) && quad.length >= 8) {
-        const xs = [quad[0], quad[2], quad[4], quad[6]];
-        const ys = [quad[1], quad[3], quad[5], quad[7]];
+      const quadsRes = await this.send<{ quads?: number[][] }>(
+        "DOM.getContentQuads",
+        { backendNodeId },
+        sessionId,
+        Math.min(timeoutMs, 3_000),
+        signal,
+      );
+      const q = quadsRes?.quads?.[0];
+      if (Array.isArray(q) && q.length >= 8) {
+        const xs = [q[0], q[2], q[4], q[6]];
+        const ys = [q[1], q[3], q[5], q[7]];
         const minX = Math.min(...xs);
         const maxX = Math.max(...xs);
         const minY = Math.min(...ys);
@@ -1358,28 +1364,24 @@ export class CdpSessionController {
             y: Math.round(minY),
             width: Math.round(width),
             height: Math.round(height),
-            centerX: Math.round(minX + width / 2),
-            centerY: Math.round(minY + height / 2),
+            centerX: Math.round((minX + maxX) / 2),
+            centerY: Math.round((minY + maxY) / 2),
           };
         }
       }
     } catch {
-      // Fall back to DOM.getContentQuads below
+      // Fall back to DOM.getBoxModel below
     }
 
     if (!box) {
       try {
-        const quadsRes = await this.send<{ quads?: number[][] }>(
-          "DOM.getContentQuads",
-          { backendNodeId },
-          sessionId,
-          Math.min(timeoutMs, 3_000),
-          signal,
-        );
-        const q = quadsRes?.quads?.[0];
-        if (Array.isArray(q) && q.length >= 8) {
-          const xs = [q[0], q[2], q[4], q[6]];
-          const ys = [q[1], q[3], q[5], q[7]];
+        const modelRes = await this.send<{
+          model?: { content?: number[]; width?: number; height?: number };
+        }>("DOM.getBoxModel", { backendNodeId }, sessionId, timeoutMs, signal);
+        const quad = modelRes?.model?.content;
+        if (Array.isArray(quad) && quad.length >= 8) {
+          const xs = [quad[0], quad[2], quad[4], quad[6]];
+          const ys = [quad[1], quad[3], quad[5], quad[7]];
           const minX = Math.min(...xs);
           const maxX = Math.max(...xs);
           const minY = Math.min(...ys);
@@ -1392,13 +1394,13 @@ export class CdpSessionController {
               y: Math.round(minY),
               width: Math.round(width),
               height: Math.round(height),
-              centerX: Math.round((minX + maxX) / 2),
-              centerY: Math.round((minY + maxY) / 2),
+              centerX: Math.round(minX + width / 2),
+              centerY: Math.round(minY + height / 2),
             };
           }
         }
       } catch {
-        // Unavailable quad
+        // Unavailable box model
       }
     }
 
@@ -1433,19 +1435,28 @@ export class CdpSessionController {
 
   async scrollIntoViewAndGetBox(
     backendNodeId: number,
-    opts: { sessionId?: string; frameId?: string; signal?: AbortSignal } = {},
+    opts: {
+      sessionId?: string;
+      frameId?: string;
+      align?: "center" | "start" | "end";
+      signal?: AbortSignal;
+    } = {},
   ): Promise<ElementBox | null> {
-    const { sessionId, frameId, signal } = opts;
+    const { sessionId, frameId, align, signal } = opts;
 
-    await this.send(
-      "DOM.scrollIntoViewIfNeeded",
-      { backendNodeId },
-      sessionId,
-      4_000,
-      signal,
-    ).catch(() => {});
+    if (!align) {
+      await this.send(
+        "DOM.scrollIntoViewIfNeeded",
+        { backendNodeId },
+        sessionId,
+        4_000,
+        signal,
+      ).catch(() => {});
+    }
 
-    // Follow with block:'center' so fixed sticky headers never obscure the top edge of scrolled targets
+    // Reveal target across all nested scroll containers + window (honoring explicit align
+    // "center" | "start" | "end" to slide out from sticky headers/footers), wait 2 rAFs for
+    // compositor paint to settle, and return exact viewport-relative getBoundingClientRect().
     const centered = await this.send<{ object?: { objectId?: string } }>(
       "DOM.resolveNode",
       { backendNodeId },
@@ -1454,27 +1465,433 @@ export class CdpSessionController {
       signal,
     ).catch(() => null);
     if (centered?.object?.objectId) {
-      await this.send(
+      const liveRect = await this.send<{
+        result?: {
+          value?: { x: number; y: number; width: number; height: number; centerX: number; centerY: number } | null;
+        };
+      }>(
         "Runtime.callFunctionOn",
         {
           objectId: centered.object.objectId,
           returnByValue: true,
-          functionDeclaration: `function() {
+          awaitPromise: true,
+          arguments: [{ value: align ?? null }],
+          functionDeclaration: `async function(reqAlign) {
             try {
-              if (this && typeof this.scrollIntoView === 'function') {
-                this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+              const el = this;
+              if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+              const isScrollable = (node) => {
+                if (!node || node.nodeType !== 1 || node === document.body || node === document.documentElement) return false;
+                const st = window.getComputedStyle(node);
+                const ovY = st.overflowY;
+                const ovX = st.overflowX;
+                const canY = (ovY === 'auto' || ovY === 'scroll' || ovY === 'overlay') && node.scrollHeight > node.clientHeight + 1;
+                const canX = (ovX === 'auto' || ovX === 'scroll' || ovX === 'overlay') && node.scrollWidth > node.clientWidth + 1;
+                return canY || canX;
+              };
+              const fitsBox = (r, box) =>
+                r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom;
+              const isFullyVisible = (targetEl) => {
+                const r = targetEl.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const vp = { left: 0, top: 48, right: window.innerWidth, bottom: Math.max(60, window.innerHeight - 24) };
+                if (!fitsBox(r, vp)) return false;
+                let cur = targetEl.parentElement;
+                while (cur && cur !== document.body && cur !== document.documentElement) {
+                  if (isScrollable(cur)) {
+                    const cb = cur.getBoundingClientRect();
+                    if (!fitsBox(r, cb)) return false;
+                  }
+                  cur = cur.parentElement;
+                }
+                return true;
+              };
+              let r = el.getBoundingClientRect();
+              if (reqAlign || !isFullyVisible(el)) {
+                const blockMode = reqAlign || 'center';
+                if (typeof el.scrollIntoView === 'function') {
+                  el.scrollIntoView({ block: blockMode, inline: 'nearest', behavior: 'instant' });
+                }
+                // Also nudge any nested scroll container where the target is still clipped
+                let cur = el.parentElement;
+                while (cur && cur !== document.body && cur !== document.documentElement) {
+                  if (isScrollable(cur)) {
+                    const cb = cur.getBoundingClientRect();
+                    const cr = el.getBoundingClientRect();
+                    if (!fitsBox(cr, cb)) {
+                      const dy = blockMode === 'start'
+                        ? (cr.top - cb.top - 12)
+                        : blockMode === 'end'
+                          ? (cr.bottom - cb.bottom + 12)
+                          : ((cr.top + cr.height / 2) - (cb.top + cb.height / 2));
+                      const dx = (cr.left < cb.left || cr.right > cb.right)
+                        ? ((cr.left + cr.width / 2) - (cb.left + cb.width / 2))
+                        : 0;
+                      cur.scrollTo({ left: cur.scrollLeft + dx, top: cur.scrollTop + dy, behavior: 'instant' });
+                    }
+                  }
+                  cur = cur.parentElement;
+                }
+                await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+                r = el.getBoundingClientRect();
               }
-            } catch {}
-            return true;
+              if (r.width <= 0 || r.height <= 0) return null;
+              return {
+                x: Math.round(r.left),
+                y: Math.round(r.top),
+                width: Math.round(r.width),
+                height: Math.round(r.height),
+                centerX: Math.round(r.left + r.width / 2),
+                centerY: Math.round(r.top + r.height / 2),
+              };
+            } catch {
+              return null;
+            }
           }`,
         },
         sessionId,
-        2_000,
+        3_000,
         signal,
-      ).catch(() => {});
+      ).catch(() => null);
+
+      const rectVal = liveRect?.result?.value;
+      if (rectVal && rectVal.width > 0 && rectVal.height > 0) {
+        if (frameId && (sessionId || frameId !== "main")) {
+          const offset = await this.getAccumulatedFrameOffset(frameId, sessionId, signal).catch(
+            () => ({ x: 0, y: 0 }),
+          );
+          return {
+            x: rectVal.x + offset.x,
+            y: rectVal.y + offset.y,
+            width: rectVal.width,
+            height: rectVal.height,
+            centerX: rectVal.centerX + offset.x,
+            centerY: rectVal.centerY + offset.y,
+          };
+        }
+        return rectVal;
+      }
     }
 
     return this.getBoxForBackendNode(backendNodeId, { sessionId, frameId, signal });
+  }
+
+  /**
+   * Probes up to 9 prioritized points (center, 4 quadrants, 4 inset midpoints) — or a single
+   * explicit pre-dispatch verification point — piercing open shadow DOM roots and resolving
+   * zero-size checkbox/radio inputs to their associated `<label>` proxy.
+   */
+  async findClickablePointForBackendNode(
+    backendNodeId: number,
+    opts: {
+      sessionId?: string;
+      frameId?: string;
+      dispatchPoint?: { x: number; y: number };
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{
+    isClickable: boolean;
+    x: number | null;
+    y: number | null;
+    location: string | null;
+    ignoresPointer?: boolean;
+    disabled?: boolean;
+    fileInput?: boolean;
+    blocker?: string;
+    blockerInteractive?: boolean;
+    isContentEditable?: boolean;
+    label?: string;
+  }> {
+    const resolved = await this.send<{ object?: { objectId?: string } }>(
+      "DOM.resolveNode",
+      { backendNodeId },
+      opts.sessionId,
+      2_000,
+      opts.signal,
+    ).catch(() => null);
+    const objectId = resolved?.object?.objectId;
+    if (!objectId) {
+      return { isClickable: false, x: null, y: null, location: null, blocker: "unavailable" };
+    }
+
+    let offset = { x: 0, y: 0 };
+    if (opts.frameId && (opts.sessionId || opts.frameId !== "main")) {
+      offset = await this.getAccumulatedFrameOffset(opts.frameId, opts.sessionId, opts.signal).catch(
+        () => ({ x: 0, y: 0 }),
+      );
+    }
+
+    const localDispatchPoint = opts.dispatchPoint
+      ? { x: opts.dispatchPoint.x - offset.x, y: opts.dispatchPoint.y - offset.y }
+      : null;
+
+    const res = await this.send<{
+      result?: {
+        value?: {
+          isClickable: boolean;
+          x: number | null;
+          y: number | null;
+          location: string | null;
+          ignoresPointer?: boolean;
+          disabled?: boolean;
+          fileInput?: boolean;
+          blocker?: string;
+          blockerInteractive?: boolean;
+          isContentEditable?: boolean;
+          label?: string;
+        };
+      };
+    }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId,
+        returnByValue: true,
+        arguments: [{ value: localDispatchPoint }],
+        functionDeclaration: `function(pointToCheck) {
+          const el = this;
+          if (!el || el.nodeType !== 1 || !el.isConnected) {
+            return { isClickable: false, x: null, y: null, location: null, blocker: 'detached' };
+          }
+          const tag = el.tagName.toLowerCase();
+          const label = (
+            el.getAttribute('aria-label') ||
+            el.getAttribute('title') ||
+            el.innerText ||
+            el.textContent ||
+            el.getAttribute('placeholder') ||
+            ''
+          ).replace(/\\s+/g, ' ').trim().slice(0, 60);
+          const isContentEditable = el.getAttribute('contenteditable') === 'true' || Boolean(el.isContentEditable);
+
+          if (el.disabled === true && ['button','input','select','textarea','fieldset','option'].includes(tag)) {
+            return { isClickable: false, x: null, y: null, location: null, disabled: true, blocker: 'Target <' + tag + '> is disabled.', label };
+          }
+          if (tag === 'input' && String(el.type || el.getAttribute('type') || '').toLowerCase() === 'file') {
+            return { isClickable: false, x: null, y: null, location: null, fileInput: true, blocker: 'Cannot click <input type="file"> directly; use tab_upload.', label };
+          }
+
+          const st = window.getComputedStyle(el);
+          if (st.pointerEvents === 'none') {
+            return { isClickable: false, x: null, y: null, location: null, ignoresPointer: true, isContentEditable, label };
+          }
+
+          const pierceHit = (px, py) => {
+            const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+            let hit = root && typeof root.elementFromPoint === 'function'
+              ? root.elementFromPoint(px, py)
+              : document.elementFromPoint(px, py);
+            while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+              const inner = hit.shadowRoot.elementFromPoint(px, py);
+              if (!inner || inner === hit) break;
+              hit = inner;
+            }
+            return hit;
+          };
+
+          const isInteractiveNode = (n) => {
+            if (!n || n.nodeType !== 1) return false;
+            const t = n.tagName.toLowerCase();
+            if (t === 'button' || t === 'a' || t === 'input' || t === 'select' || t === 'textarea') return true;
+            const r = (n.getAttribute('role') || '').toLowerCase();
+            return ['button','link','menuitem','tab','option','checkbox','radio','switch'].includes(r);
+          };
+
+          const hitMatchesTarget = (hit, targetEl) => {
+            if (!hit) return false;
+            if (hit === targetEl || (targetEl.contains && targetEl.contains(hit))) return true;
+            // Associated <label> clicking its form control without an intervening interactive element
+            const lbl = hit.closest ? hit.closest('label') : null;
+            if (lbl && lbl.control === targetEl) {
+              let c = hit;
+              while (c && c !== lbl) {
+                if (isInteractiveNode(c) && c !== targetEl) return false;
+                c = c.parentElement;
+              }
+              return true;
+            }
+            return false;
+          };
+
+          let effectiveEl = el;
+          let rect = el.getBoundingClientRect();
+
+          // Zero-size hidden checkbox/radio inputs: resolve associated <label> proxy
+          if ((rect.width <= 0 || rect.height <= 0) && !pointToCheck && tag === 'input') {
+            const inputType = String(el.type || '').toLowerCase();
+            if (inputType === 'checkbox' || inputType === 'radio') {
+              const forId = el.id;
+              const proxy =
+                (el.labels && el.labels[0]) ||
+                (forId ? document.querySelector('label[for="' + (window.CSS && window.CSS.escape ? window.CSS.escape(forId) : forId.replace(/"/g, '\\\\"')) + '"]') : null) ||
+                (el.closest ? el.closest('label') : null);
+              if (proxy) {
+                const pr = proxy.getBoundingClientRect();
+                if (pr.width > 0 && pr.height > 0) {
+                  effectiveEl = proxy;
+                  rect = pr;
+                }
+              }
+            }
+          }
+
+          if (rect.width <= 0 || rect.height <= 0) {
+            return { isClickable: false, x: null, y: null, location: null, blocker: 'zero-size', isContentEditable, label };
+          }
+
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const inset = Math.min(5, Math.floor(Math.min(rect.width, rect.height) / 4));
+          const points = pointToCheck
+            ? [{ x: pointToCheck.x, y: pointToCheck.y, name: 'dispatch-point' }]
+            : [
+                { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, name: 'center' },
+                { x: rect.left + rect.width * 0.25, y: rect.top + rect.height * 0.5, name: 'mid-left' },
+                { x: rect.left + rect.width * 0.75, y: rect.top + rect.height * 0.5, name: 'mid-right' },
+                { x: rect.left + rect.width * 0.5, y: rect.top + rect.height * 0.25, name: 'mid-top' },
+                { x: rect.left + rect.width * 0.5, y: rect.top + rect.height * 0.75, name: 'mid-bottom' },
+                { x: rect.left + inset, y: rect.top + inset, name: 'top-left' },
+                { x: rect.right - inset, y: rect.top + inset, name: 'top-right' },
+                { x: rect.left + inset, y: rect.bottom - inset, name: 'bottom-left' },
+                { x: rect.right - inset, y: rect.bottom - inset, name: 'bottom-right' },
+              ];
+
+          let lastBlocker = '';
+          let lastBlockerInteractive = false;
+          for (const pt of points) {
+            const px = Math.round(pt.x);
+            const py = Math.round(pt.y);
+            if (px < 0 || py < 0 || px >= vw || py >= vh) continue;
+            const hit = pierceHit(px, py);
+            if (hitMatchesTarget(hit, effectiveEl) || hitMatchesTarget(hit, el)) {
+              return {
+                isClickable: true,
+                x: px,
+                y: py,
+                location: effectiveEl !== el ? 'label-' + pt.name : pt.name,
+                isContentEditable,
+                label,
+              };
+            }
+            if (hit) {
+              const hTag = hit.tagName ? hit.tagName.toLowerCase() : 'node';
+              const hLbl = (hit.getAttribute && (hit.getAttribute('aria-label') || hit.getAttribute('title')) || hit.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 48);
+              lastBlocker = '<' + hTag + (hLbl ? ' "' + hLbl + '"' : '') + '>';
+              let anc = hit;
+              lastBlockerInteractive = false;
+              while (anc && anc !== document.body && anc !== document.documentElement) {
+                if (isInteractiveNode(anc)) { lastBlockerInteractive = true; break; }
+                anc = anc.parentElement;
+              }
+            }
+          }
+
+          return {
+            isClickable: false,
+            x: null,
+            y: null,
+            location: null,
+            blocker: lastBlocker || 'obscured',
+            blockerInteractive: lastBlockerInteractive,
+            isContentEditable,
+            label,
+          };
+        }`,
+      },
+      opts.sessionId,
+      2_500,
+      opts.signal,
+    ).catch(() => null);
+
+    const val = res?.result?.value;
+    if (!val || typeof val !== "object" || typeof val.isClickable !== "boolean") {
+      return { isClickable: false, x: null, y: null, location: null, blocker: "unavailable" };
+    }
+    return {
+      ...val,
+      x: val.x !== null ? Math.round(val.x + offset.x) : null,
+      y: val.y !== null ? Math.round(val.y + offset.y) : null,
+    };
+  }
+
+  /**
+   * Guarded DOM click + focus fallback used for `contenteditable` targets or elements
+   * wrapped by non-interactive decorative overlays where raw coordinate clicks miss.
+   */
+  async clickAndFocusBackendNodeFallback(
+    backendNodeId: number,
+    opts: { sessionId?: string; signal?: AbortSignal } = {},
+  ): Promise<{ clicked: boolean; label?: string }> {
+    const resolved = await this.send<{ object?: { objectId?: string } }>(
+      "DOM.resolveNode",
+      { backendNodeId },
+      opts.sessionId,
+      2_000,
+      opts.signal,
+    ).catch(() => null);
+    const objectId = resolved?.object?.objectId;
+    if (!objectId) return { clicked: false };
+    const res = await this.send<{ result?: { value?: { clicked: boolean; label?: string } } }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId,
+        returnByValue: true,
+        functionDeclaration: `function() {
+          const el = this;
+          if (!el || el.nodeType !== 1 || !el.isConnected) return { clicked: false };
+          const label = (el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+          if (typeof el.click === 'function') el.click();
+          if (typeof el.focus === 'function') {
+            try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
+          }
+          return { clicked: true, label };
+        }`,
+      },
+      opts.sessionId,
+      2_000,
+      opts.signal,
+    ).catch(() => null);
+    return res?.result?.value ?? { clicked: false };
+  }
+
+  /**
+   * Ensures a focusable element retains keyboard focus immediately after a click.
+   */
+  async ensureBackendNodeFocused(
+    backendNodeId: number,
+    opts: { sessionId?: string; signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const resolved = await this.send<{ object?: { objectId?: string } }>(
+      "DOM.resolveNode",
+      { backendNodeId },
+      opts.sessionId,
+      1_500,
+      opts.signal,
+    ).catch(() => null);
+    const objectId = resolved?.object?.objectId;
+    if (!objectId) return;
+    await this.send(
+      "Runtime.callFunctionOn",
+      {
+        objectId,
+        returnByValue: true,
+        functionDeclaration: `function() {
+          const el = this;
+          if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+          const tag = el.tagName.toLowerCase();
+          const focusable =
+            tag === 'input' || tag === 'textarea' || tag === 'select' ||
+            el.getAttribute('contenteditable') === 'true' || Boolean(el.isContentEditable) ||
+            el.getAttribute('tabindex') === '0';
+          if (focusable && document.activeElement !== el && typeof el.focus === 'function') {
+            try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
+          }
+          return true;
+        }`,
+      },
+      opts.sessionId,
+      1_500,
+      opts.signal,
+    ).catch(() => {});
   }
 
   /**

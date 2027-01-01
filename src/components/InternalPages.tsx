@@ -52,6 +52,7 @@ import {
   IconHistory,
   IconIncognito,
   IconKey,
+  IconLayers,
   IconMoon,
   IconMusic,
   IconPlus,
@@ -70,6 +71,10 @@ import { DocumentStudio } from "./DocumentStudio";
 import { FileReaderPreviewer } from "./FileReaderPreviewer";
 import { ExternalAppsPage, type McpConnectionSummaryUi } from "./ExternalAppsPage";
 import { MemoryPage } from "./MemoryPage";
+import { RoutinesPage } from "./RoutinesPage";
+import { ArtifactsPage } from "./ArtifactsPage";
+import { resolveCompanionDisplayName } from "../../shared/companionPersonas";
+import { OnboardingChecklistCard } from "./OnboardingChecklistCard";
 import { ParticleWordmark } from "./ParticleWordmark";
 import { SuggestionList } from "./SuggestionList";
 import { playMechanicalKeySound } from "../audio/mechanicalSound";
@@ -146,13 +151,143 @@ const SettingsSwitch: React.FC<{
   </button>
 );
 
-const SettingsPageHead: React.FC<{ title: string; subtitle: string }> = ({
-  title,
-  subtitle,
-}) => (
+const hexToHue = (hex: string): number => {
+  const clean = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : "#8b5cf6";
+  const r = parseInt(clean.slice(1, 3), 16) / 255;
+  const g = parseInt(clean.slice(3, 5), 16) / 255;
+  const b = parseInt(clean.slice(5, 7), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const delta = max - min;
+  if (delta === 0) return 260;
+  let hue = 0;
+  if (max === r) hue = ((g - b) / delta) % 6;
+  else if (max === g) hue = (b - r) / delta + 2;
+  else hue = (r - g) / delta + 4;
+  hue = Math.round(hue * 60);
+  return hue < 0 ? hue + 360 : hue;
+};
+
+const hslToHex = (h: number, s = 72, l = 52): string => {
+  const hue = ((h % 360) + 360) % 360;
+  const sat = s / 100;
+  const lig = l / 100;
+  const c = (1 - Math.abs(2 * lig - 1)) * sat;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = lig - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (hue < 60) [r, g, b] = [c, x, 0];
+  else if (hue < 120) [r, g, b] = [x, c, 0];
+  else if (hue < 180) [r, g, b] = [0, c, x];
+  else if (hue < 240) [r, g, b] = [0, x, c];
+  else if (hue < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  const toHex = (v: number) => Math.round((v + m) * 255).toString(16).padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+};
+
+const CircularThemeColorPicker: React.FC<{
+  valueHex: string;
+  isCustom: boolean;
+  onChangeHex: (hex: string) => void;
+  onReset: () => void;
+}> = ({ valueHex, isCustom, onChangeHex, onReset }) => {
+  const hue = hexToHue(valueHex);
+  const wheelRef = useRef<HTMLDivElement | null>(null);
+  const draggingRef = useRef(false);
+
+  const pickFromClientPoint = (clientX: number, clientY: number) => {
+    const el = wheelRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const rad = Math.atan2(clientY - cy, clientX - cx);
+    const deg = (rad * 180) / Math.PI + 90;
+    onChangeHex(hslToHex(deg, 72, 52));
+  };
+
+  const angleRad = ((hue - 90) * Math.PI) / 180;
+  const knobRadiusPct = 42;
+  const knobX = 50 + Math.cos(angleRad) * knobRadiusPct;
+  const knobY = 50 + Math.sin(angleRad) * knobRadiusPct;
+
+  return (
+    <div className="vz-hue-picker-wrap">
+      <div
+        ref={wheelRef}
+        className="vz-hue-wheel"
+        role="slider"
+        tabIndex={0}
+        aria-label="Custom theme hue wheel"
+        aria-valuemin={0}
+        aria-valuemax={360}
+        aria-valuenow={hue}
+        onPointerDown={(e) => {
+          draggingRef.current = true;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          pickFromClientPoint(e.clientX, e.clientY);
+        }}
+        onPointerMove={(e) => {
+          if (!draggingRef.current) return;
+          pickFromClientPoint(e.clientX, e.clientY);
+        }}
+        onPointerUp={() => {
+          draggingRef.current = false;
+        }}
+        onPointerCancel={() => {
+          draggingRef.current = false;
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+            e.preventDefault();
+            onChangeHex(hslToHex(hue + 8, 72, 52));
+          } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+            e.preventDefault();
+            onChangeHex(hslToHex(hue - 8, 72, 52));
+          }
+        }}
+      >
+        <div className="vz-hue-wheel-hole">
+          <span className="vz-hue-swatch" style={{ background: valueHex }} />
+          <span className="vz-hue-hex">{valueHex.toUpperCase()}</span>
+        </div>
+        <div
+          className="vz-hue-knob"
+          style={{
+            left: `${knobX}%`,
+            top: `${knobY}%`,
+            background: valueHex,
+          }}
+        />
+      </div>
+      <div className="vz-hue-meta">
+        <strong>Color Wheel</strong>
+        <span>Drag the circular slider to tint accents across buttons, focus rings, tabs, and highlights.</span>
+        <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+          <span className="vz-badge">{isCustom ? "Custom Hue" : "Preset Active"}</span>
+          {isCustom && (
+            <button type="button" className="vz-btn" style={{ height: 24, fontSize: 11, padding: "0 10px" }} onClick={onReset}>
+              Reset to preset
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const SettingsPageHead: React.FC<{
+  title: string;
+  subtitle: string;
+  badge?: React.ReactNode;
+}> = ({ title, subtitle, badge }) => (
   <div className="settings-page-head">
-    <h2>{title}</h2>
-    <p>{subtitle}</p>
+    <div className="settings-page-head-copy">
+      <h2>{title}</h2>
+      <p>{subtitle}</p>
+    </div>
+    {badge && <div className="settings-page-head-badge">{badge}</div>}
   </div>
 );
 
@@ -267,6 +402,9 @@ export type SettingsHubSectionId =
   | "profile"
   | "passwords"
   | "ai"
+  | "memory"
+  | "routines"
+  | "artifacts"
   | "external-apps"
   | "appearance"
   | "privacy"
@@ -365,6 +503,12 @@ const ACCENTS: Array<{
   { id: "indigo", label: "Indigo", hex: "#6366f1", secondaryHex: "#a855f7" },
   { id: "amber", label: "Amber", hex: "#f59e0b", secondaryHex: "#fb7185" },
   { id: "rose", label: "Rose", hex: "#ec4899", secondaryHex: "#c084fc" },
+  { id: "teal", label: "Teal", hex: "#14b8a6", secondaryHex: "#2dd4bf" },
+  { id: "crimson", label: "Crimson", hex: "#e11d48", secondaryHex: "#fb7185" },
+  { id: "slate", label: "Slate", hex: "#64748b", secondaryHex: "#94a3b8" },
+  { id: "sage", label: "Sage", hex: "#65a30d", secondaryHex: "#a3e635" },
+  { id: "lavender", label: "Lavender", hex: "#a78bfa", secondaryHex: "#c4b5fd" },
+  { id: "copper", label: "Copper", hex: "#c2410c", secondaryHex: "#fb923c" },
   {
     id: "aurora",
     label: "Aurora",
@@ -596,6 +740,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
   const [browserMcpBusy, setBrowserMcpBusy] = useState<boolean>(false);
   const [browserMcpError, setBrowserMcpError] = useState<string>("");
   const [browserMcpTokenVisible, setBrowserMcpTokenVisible] = useState<boolean>(false);
+  const [apiKeyVisible, setApiKeyVisible] = useState<boolean>(false);
   const [browserMcpCopied, setBrowserMcpCopied] = useState<string>("");
   const [speechStatus, setSpeechStatus] = useState<SpeechStatusResult | null>(null);
   const [mcpConnections, setMcpConnections] = useState<McpConnectionSummaryUi[]>([]);
@@ -627,6 +772,9 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
   >("last-24h");
   const [clearUntilDate, setClearUntilDate] = useState<string>(() => toDatetimeLocalValue(Date.now()));
   const [clearSiteHost, setClearSiteHost] = useState<string>("");
+  const [downloadSearch, setDownloadSearch] = useState<string>("");
+  const [historyDisplayLimit, setHistoryDisplayLimit] = useState<number>(200);
+  const [browseTimeSortMode, setBrowseTimeSortMode] = useState<"today" | "alltime">("today");
   const [storageReport, setStorageReport] = useState<DiskStorageReport | null>(null);
   const [storageLoading, setStorageLoading] = useState<boolean>(false);
   const [freeCachesChecked, setFreeCachesChecked] = useState<boolean>(true);
@@ -886,6 +1034,75 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
       return <MemoryPage isIncognito={isIncognito} onNavigate={onNavigate} />;
     }
 
+    if (targetRoute === "routines") {
+      const companionDisplayName = resolveCompanionDisplayName(
+        settings.companionName,
+        settings.ownerProfile,
+      );
+      return (
+        <RoutinesPage
+          routines={settings.routines ?? []}
+          companionName={companionDisplayName}
+          isIncognito={isIncognito}
+          onSaveRoutine={async (routine) => {
+            await window.vizzardAPI?.invoke("routines:save", { routine });
+          }}
+          onDeleteRoutine={async (id) => {
+            await window.vizzardAPI?.invoke("routines:delete", { id });
+          }}
+          onRunRoutine={async (id) => {
+            window.dispatchEvent(new CustomEvent("vizzard:open-ai-sidebar"));
+            await window.vizzardAPI?.invoke("routines:run", {
+              id,
+              tabId: activeTabId ?? undefined,
+            });
+          }}
+        />
+      );
+    }
+
+    if (targetRoute === "artifacts") {
+      const companionDisplayName = resolveCompanionDisplayName(
+        settings.companionName,
+        settings.ownerProfile,
+      );
+      return (
+        <ArtifactsPage
+          artifacts={settings.artifacts ?? []}
+          companionName={companionDisplayName}
+          isIncognito={isIncognito}
+          onCreateArtifact={async (input) => {
+            await window.vizzardAPI?.invoke("artifacts:create", input);
+          }}
+          onOpenArtifact={async (id, mode) => {
+            await window.vizzardAPI?.invoke("artifacts:open", { id, mode });
+          }}
+          onReadArtifact={async (id) => {
+            const res = await window.vizzardAPI?.invoke("artifacts:read", { id });
+            return (res ?? { ok: false }) as {
+              ok?: boolean;
+              isBinary?: boolean;
+              content?: string;
+              truncated?: boolean;
+              error?: string;
+            };
+          }}
+          onTogglePin={async (id) => {
+            await window.vizzardAPI?.invoke("artifacts:toggle-pin", { id });
+          }}
+          onDeleteArtifact={async (id, deleteFile) => {
+            await window.vizzardAPI?.invoke("artifacts:delete", { id, deleteFile });
+          }}
+          onAskCompanionBuild={(prompt) => {
+            window.dispatchEvent(new CustomEvent("vizzard:open-ai-sidebar"));
+            if (onSendChat) {
+              setTimeout(() => onSendChat(prompt, null), 120);
+            }
+          }}
+        />
+      );
+    }
+
     if (targetRoute === "external-apps") {
       return (
         <ExternalAppsPage
@@ -942,16 +1159,22 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
         <div className="internal-page hub-page-pane">
           <SettingsPageHead
             title="Account & Profile"
-            subtitle="Manage your saved Google accounts, Password Vault access, and automatic sign-in prompts."
+            subtitle="Manage connected Google identities, encrypted Vault access, and automatic sign-in prompts."
+            badge={
+              <span className={`vz-badge ${activeGoogle ? "vz-badge--ok" : ""}`}>
+                <span className="vz-status-dot" />
+                {activeGoogle ? "Google Connected" : "Local Profile"}
+              </span>
+            }
           />
 
-          <div className="hub-card hub-identity-card">
-            <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
+          <div className="vz-profile-hero">
+            <div className="vz-profile-identity">
               <div
-                className="hub-avatar-circle"
+                className="vz-profile-avatar"
                 style={{
-                  background: activeGoogle?.avatarColor ?? "var(--accent-soft)",
-                  color: activeGoogle ? "#fff" : "var(--text-primary)",
+                  background: activeGoogle?.avatarColor ?? "var(--set-recessed)",
+                  color: activeGoogle ? "#ffffff" : "var(--set-text)",
                 }}
               >
                 {activeGoogle ? (
@@ -960,34 +1183,35 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                   <IconUser size={20} />
                 )}
               </div>
-              <div style={{ minWidth: 0 }}>
-                <div className="hub-identity-name">
-                  {activeGoogle?.displayName || "Vizzard Local Profile"}
+              <div className="vz-profile-meta">
+                <div className="vz-profile-name-row">
+                  <span className="vz-profile-name">
+                    {activeGoogle?.displayName || "Vizzard Local Profile"}
+                  </span>
+                  {activeGoogle && <span className="vz-badge vz-badge--ok">Active</span>}
                 </div>
-                <div className="hub-identity-email">
-                  {activeGoogle?.email || "No Google ID selected — add or connect an account below"}
-                </div>
+                <span className="vz-profile-email">
+                  {activeGoogle?.email || "No Google account linked yet — connect an account below"}
+                </span>
               </div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div className="vz-profile-actions">
               {accounts.length > 1 && activeGoogle && (
                 <button
                   type="button"
-                  className="pill-btn"
+                  className="vz-btn vz-btn--secondary"
                   onClick={() => {
                     const idx = accounts.findIndex((a) => a.id === activeGoogle.id);
                     const next = accounts[(idx + 1) % accounts.length];
-                    if (next) {
-                      onSetActiveGoogleAccount?.(next.id);
-                    }
+                    if (next) onSetActiveGoogleAccount?.(next.id);
                   }}
                 >
-                  Switch account
+                  Switch
                 </button>
               )}
               <button
                 type="button"
-                className="pill-btn primary"
+                className="vz-btn vz-btn--primary"
                 onClick={() => {
                   if (onConnectGoogleInteractive) onConnectGoogleInteractive();
                   else if (api) void api.invoke("profile:connect-google-interactive", {});
@@ -998,74 +1222,77 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            className="hub-card hub-banner-link"
-            onClick={() => selectHubSection("passwords")}
-          >
-            <div>
-              <div className="hub-banner-title">Encrypted Password Vault &amp; Quick Sign-In</div>
-              <div className="hub-banner-sub">
-                {vaultEntries.length} saved credential{vaultEntries.length === 1 ? "" : "s"} • Quick
-                Google popup {settings.quickGoogleLoginEnabled !== false ? "enabled" : "paused"}
-              </div>
+          <div className="vz-kpi-strip">
+            <button
+              type="button"
+              className="vz-kpi-card"
+              onClick={() => selectHubSection("passwords")}
+            >
+              <span className="vz-kpi-label">Password Vault</span>
+              <span className="vz-kpi-value">{vaultEntries.length}</span>
+              <span className="vz-kpi-sub">
+                Encrypted credential{vaultEntries.length === 1 ? "" : "s"} stored locally
+              </span>
+            </button>
+            <div className="vz-kpi-card">
+              <span className="vz-kpi-label">Linked Google IDs</span>
+              <span className="vz-kpi-value">{accounts.length}</span>
+              <span className="vz-kpi-sub">
+                Quick popup {settings.quickGoogleLoginEnabled !== false ? "enabled" : "paused"}
+              </span>
             </div>
-            <IconChevronRight size={16} />
-          </button>
-
-          <div className="hub-sublabel-row">
-            <strong>Google sign-in</strong>
-            <span className="hub-sublabel-hint">
-              Saved Google IDs power the automatic &ldquo;Continue with ...&rdquo; popup whenever a
-              site asks you to log in.
-            </span>
           </div>
 
-          <div className="hub-card hub-grouped-list">
+          <SettingsGroup title="Google Accounts">
             {accounts.length === 0 ? (
-              <div className="hub-grouped-row">
-                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <IconGoogle size={18} />
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>No saved Google account yet</div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      Sign in with Google or add a Google email to enable 1-click website login prompts.
+              <div className="vz-account-row">
+                <div className="vz-account-info">
+                  <div className="vz-account-icon">
+                    <IconGoogle size={16} />
+                  </div>
+                  <div className="settings-row-copy">
+                    <div className="settings-row-title">No saved Google account yet</div>
+                    <div className="settings-row-desc">
+                      Connect a Google account or add an email ID to enable 1-click sign-in prompts.
                     </div>
                   </div>
                 </div>
               </div>
             ) : (
               accounts.map((acc) => (
-                <div key={acc.id} className="hub-grouped-row">
-                  <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-                    <IconGoogle size={18} />
-                    <div style={{ minWidth: 0 }}>
-                      <div className="hub-row-title">{acc.email}</div>
-                      <div className="hub-row-sub">
-                        {acc.isActive ? (
-                          <span className="hub-active-dot">Current sign-in</span>
-                        ) : (
-                          <span>{acc.displayName || "Saved Google account"}</span>
-                        )}
+                <div key={acc.id} className="vz-account-row">
+                  <div className="vz-account-info">
+                    <div className="vz-account-icon">
+                      <IconGoogle size={16} />
+                    </div>
+                    <div className="settings-row-copy">
+                      <div className="settings-row-title">{acc.email}</div>
+                      <div className="settings-row-desc">
+                        {acc.displayName || "Saved Google account"}
                       </div>
                     </div>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    {!acc.isActive && (
+                  <div className="settings-row-control">
+                    {acc.isActive ? (
+                      <span className="vz-badge vz-badge--ok">
+                        <span className="vz-status-dot" />
+                        Current
+                      </span>
+                    ) : (
                       <button
                         type="button"
-                        className="pill-btn"
+                        className="vz-btn vz-btn--secondary"
                         onClick={() => {
                           if (onSetActiveGoogleAccount) onSetActiveGoogleAccount(acc.id);
                           else if (api) void api.invoke("profile:set-active", { accountId: acc.id });
                         }}
                       >
-                        Use for sign-in
+                        Set active
                       </button>
                     )}
                     <button
                       type="button"
-                      className="pill-btn danger"
+                      className="vz-btn vz-btn--danger"
                       onClick={() => {
                         if (onRemoveGoogleAccount) onRemoveGoogleAccount(acc.id);
                         else if (api) void api.invoke("profile:remove", { accountId: acc.id });
@@ -1078,41 +1305,43 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
               ))
             )}
 
-            <div className="hub-grouped-row hub-grouped-footer">
-              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                <IconGoogle size={18} />
-                <div>
-                  <div className="hub-row-title">Another Google account</div>
-                  <div className="hub-row-sub">
-                    Add multiple Google IDs and pick whichever one a site needs
+            <div className="vz-account-row">
+              <div className="vz-account-info">
+                <div className="vz-account-icon">
+                  <IconPlus size={14} />
+                </div>
+                <div className="settings-row-copy">
+                  <div className="settings-row-title">Add another Google account</div>
+                  <div className="settings-row-desc">
+                    Keep multiple Google IDs ready and pick whichever one a site requires.
                   </div>
                 </div>
               </div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <div className="settings-row-control">
                 <button
                   type="button"
-                  className="pill-btn"
+                  className="vz-btn vz-btn--secondary"
                   onClick={() => setGoogleAddOpen((v) => !v)}
                 >
                   {googleAddOpen ? "Cancel" : "Add Email ID"}
                 </button>
                 <button
                   type="button"
-                  className="pill-btn"
+                  className="vz-btn vz-btn--primary"
                   onClick={() => {
                     if (onConnectGoogleInteractive) onConnectGoogleInteractive();
                     else if (api) void api.invoke("profile:connect-google-interactive", {});
                   }}
                 >
-                  Connect
+                  Sign In
                 </button>
               </div>
             </div>
 
             {googleAddOpen && (
-              <form className="hub-inline-add-form" onSubmit={submitGoogleAccount}>
+              <form className="vz-inline-form" onSubmit={submitGoogleAccount}>
                 <input
-                  className="field-input"
+                  className="vz-input"
                   type="email"
                   required
                   placeholder="Google email (e.g. alex@gmail.com)"
@@ -1120,34 +1349,34 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                   onChange={(e) => setGoogleEmailDraft(e.target.value)}
                 />
                 <input
-                  className="field-input"
+                  className="vz-input"
                   placeholder="Display name (optional)"
                   value={googleNameDraft}
                   onChange={(e) => setGoogleNameDraft(e.target.value)}
                 />
                 <input
-                  className="field-input"
+                  className="vz-input vz-inline-form-full"
                   type="password"
                   placeholder="Password (optional, stored encrypted in Vault)"
                   value={googlePasswordDraft}
                   onChange={(e) => setGooglePasswordDraft(e.target.value)}
                 />
-                <button type="submit" className="pill-btn primary">
-                  Save Google ID
-                </button>
-                {googleAccountError && (
-                  <div style={{ gridColumn: "1 / -1", color: "var(--danger)", fontSize: 12 }}>
+                <div className="vz-inline-form-actions">
+                  <span style={{ fontSize: 12, color: "var(--set-danger)" }}>
                     {googleAccountError}
-                  </div>
-                )}
+                  </span>
+                  <button type="submit" className="vz-btn vz-btn--primary">
+                    Save Account
+                  </button>
+                </div>
               </form>
             )}
-          </div>
+          </SettingsGroup>
 
           <SettingsGroup title="Website Quick Login">
             <SettingsRow
               title={'Automatic "Continue with Google" Popup'}
-              description="Show a floating quick-login banner whenever a website displays a login page or Google Sign-In button."
+              description="Show a quick-login banner whenever a website displays a login page or Google Sign-In button."
             >
               <SettingsSwitch
                 label="Automatic Continue with Google Popup"
@@ -1164,9 +1393,37 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
       return (
         <div className="internal-page hub-page-pane">
           <SettingsPageHead
-            title="Privacy & Shield"
+            title="Privacy, Shield & VPN"
             subtitle="Per-workspace tracker blocking, transport encryption, anti-fingerprinting, and VPN routing."
+            badge={
+              <span className={`vz-badge ${settings.adblockEnabled ? "vz-badge--ok" : ""}`}>
+                <span className="vz-status-dot" />
+                {settings.adblockEnabled ? "Shield Active" : "Shield Paused"}
+              </span>
+            }
           />
+
+          <div className="vz-kpi-strip">
+            <div className="vz-kpi-card">
+              <span className="vz-kpi-label">Requests Blocked</span>
+              <span className="vz-kpi-value">{adblock.blockedTotal.toLocaleString()}</span>
+              <span className="vz-kpi-sub">{adblock.ruleCount.toLocaleString()} active filter rules</span>
+            </div>
+            <div className="vz-kpi-card">
+              <span className="vz-kpi-label">Transport Security</span>
+              <span className="vz-kpi-value">{settings.httpsOnlyMode !== false ? "HTTPS-Only" : "Standard"}</span>
+              <span className="vz-kpi-sub">Automatic TLS upgrade on navigation</span>
+            </div>
+            <div className="vz-kpi-card">
+              <span className="vz-kpi-label">Private Tunnel</span>
+              <span className="vz-kpi-value">
+                {vpnStatus?.phase === "connected" ? vpnStatus.backend.toUpperCase() : "Direct"}
+              </span>
+              <span className="vz-kpi-sub">
+                {vpnStatus?.phase === "connected" ? "Encrypted workspace tunnel active" : "No VPN or Tor tunnel active"}
+              </span>
+            </div>
+          </div>
 
           <SettingsGroup title="Shield & Transport">
             <SettingsRow
@@ -1199,6 +1456,28 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                 onChange={(next) => onUpdateSettings({ antiFingerprint: next })}
               />
             </SettingsRow>
+            <SettingsRow
+              title="Local Activity Source Cards (Opt-In)"
+              description="Indexes pages you spend 5+ seconds reading into local SQLite FTS5 so your companion can recall what you read earlier. Strictly excluded in Incognito and Keep-Out sites; auto-pruned after 30 days."
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  onClick={() => {
+                    const api = (window as unknown as { vizzardAPI?: { invoke?: (ch: string, p?: unknown) => Promise<unknown> } }).vizzardAPI;
+                    void api?.invoke?.("activity:clear", {});
+                  }}
+                >
+                  Clear cards
+                </button>
+                <SettingsSwitch
+                  label="Local Activity Source Cards"
+                  checked={settings.activityMemoryEnabled === true}
+                  onChange={(next) => onUpdateSettings({ activityMemoryEnabled: next })}
+                />
+              </div>
+            </SettingsRow>
           </SettingsGroup>
 
           <SettingsGroup title="Private Tunnel">
@@ -1214,14 +1493,14 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                 <>
                   <button
                     type="button"
-                    className="secondary-btn"
+                    className="vz-btn vz-btn--secondary"
                     onClick={() => onOpenDrawer("shield")}
                   >
                     Site Shield
                   </button>
                   <button
                     type="button"
-                    className="primary-btn"
+                    className="vz-btn vz-btn--primary"
                     onClick={() => onOpenDrawer("vpn")}
                   >
                     Open VPN
@@ -1365,48 +1644,53 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
           {effectiveSettingsTab === "appearance" && (
             <>
               <SettingsGroup title="Theme & Palette">
-                <SettingsRow title="Surface Theme" description="Choose dark or light interface contrast.">
-                  <div className="settings-segmented" role="group" aria-label="Theme Mode">
-                    <button
-                      type="button"
-                      className={`settings-segmented-btn ${settings.theme === "dark" ? "active" : ""}`}
-                      onClick={() => onUpdateSettings({ theme: "dark" })}
-                    >
-                      Dark
-                    </button>
-                    <button
-                      type="button"
-                      className={`settings-segmented-btn ${settings.theme === "light" ? "active" : ""}`}
-                      onClick={() => onUpdateSettings({ theme: "light" })}
-                    >
-                      Light
-                    </button>
-                  </div>
-                </SettingsRow>
+                <div className="vz-theme-cards" role="group" aria-label="Surface Theme">
+                  {(
+                    [
+                      { id: "dark" as const, label: "Dark", desc: "Obsidian low-glare chrome" },
+                      { id: "light" as const, label: "Light", desc: "Crisp paper-white chrome" },
+                    ] as const
+                  ).map((mode) => {
+                    const isActive = settings.theme === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        className={`vz-theme-card ${isActive ? "active" : ""}`}
+                        onClick={() => onUpdateSettings({ theme: mode.id })}
+                      >
+                        <div className={`vz-theme-preview is-${mode.id}`} aria-hidden="true">
+                          <div className="vz-theme-preview-rail" />
+                          <div className="vz-theme-preview-body">
+                            <div className="vz-theme-preview-bar" />
+                            <div className="vz-theme-preview-line" />
+                            <div className="vz-theme-preview-line" style={{ width: "60%" }} />
+                          </div>
+                        </div>
+                        <div className="vz-theme-card-foot">
+                          <span>{mode.label}</span>
+                          {isActive && <span className="vz-badge vz-badge--ok">Active</span>}
+                        </div>
+                        <span className="vz-field-hint">{mode.desc}</span>
+                      </button>
+                    );
+                  })}
+                </div>
                 <SettingsRow
-                  title="Accent Color"
-                  description="Applied to active highlights, focus rings, sidebar indicators, loading bars, and workspace controls. Includes multicolor gradients."
+                  title="Theme Color"
+                  description="Drag the circular wheel to set the single unified theme color across all of Vizzard."
                   stacked
                 >
-                  <div className="settings-swatch-grid">
-                    {ACCENTS.map((a) => {
-                      const active = settings.accentPreset === a.id;
-                      return (
-                        <button
-                          key={a.id}
-                          type="button"
-                          className={`settings-swatch-item ${a.gradient ? "multi" : ""} ${active ? "active" : ""}`}
-                          onClick={() => onUpdateSettings({ accentPreset: a.id })}
-                        >
-                          <span
-                            className="accent-swatch"
-                            style={{ background: a.gradient ?? a.hex }}
-                          />
-                          <span>{a.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <CircularThemeColorPicker
+                    valueHex={
+                      settings.customAccentHex ||
+                      ACCENTS.find((a) => a.id === settings.accentPreset)?.hex ||
+                      "#8b5cf6"
+                    }
+                    isCustom={Boolean(settings.customAccentHex)}
+                    onChangeHex={(hex) => onUpdateSettings({ customAccentHex: hex })}
+                    onReset={() => onUpdateSettings({ customAccentHex: undefined })}
+                  />
                 </SettingsRow>
               </SettingsGroup>
 
@@ -1799,72 +2083,147 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
             </>
           )}
 
-          {effectiveSettingsTab === "ai" && (
+          {effectiveSettingsTab === "ai" && (() => {
+            const isCliActive = isCliAgentProviderId(settings.ai.provider);
+            const selectProvider = (nextProvider: BrowserSettings["ai"]["provider"]) => {
+              const providerPresets = getModelPresetsForProvider(nextProvider);
+              const keepCurrent = providerPresets.some(
+                (p) => p.id === settings.ai.model.trim(),
+              );
+              const nextModel = keepCurrent
+                ? settings.ai.model
+                : getDefaultModelForProvider(nextProvider);
+              const keepFast =
+                !settings.ai.fastModel?.trim() ||
+                providerPresets.some((p) => p.id === settings.ai.fastModel?.trim());
+              onUpdateSettings({
+                ai: {
+                  ...settings.ai,
+                  provider: nextProvider,
+                  model: nextModel,
+                  ...(keepFast ? {} : { fastModel: "" }),
+                },
+              });
+            };
+            const apiProviders: Array<{
+              id: BrowserSettings["ai"]["provider"];
+              label: string;
+              tag: string;
+              sub: string;
+            }> = [
+              { id: "anthropic", label: "Anthropic", tag: "API", sub: "Claude Messages" },
+              { id: "openai", label: "OpenAI", tag: "API", sub: "Responses & Chat" },
+              { id: "gemini", label: "Google Gemini", tag: "API", sub: "Gemini 2.5 / 3" },
+              { id: "openrouter", label: "OpenRouter", tag: "API", sub: "Multi-provider gateway" },
+              { id: "groq", label: "Groq", tag: "API", sub: "Ultra-low latency" },
+              { id: "ollama", label: "Ollama", tag: "Local", sub: "127.0.0.1:11434" },
+              { id: "compatible", label: "Custom Endpoint", tag: "API", sub: "OpenAI-compatible" },
+            ];
+            return (
             <>
-              <SettingsGroup title="Primary Model & Runtime">
-                <SettingsRow title="Provider" description="Select an API backend or local CLI agent bot.">
-                  <select
-                    className="field-select settings-control-field"
-                    value={settings.ai.provider}
-                    onChange={(e) => {
-                      const nextProvider = e.target.value as BrowserSettings["ai"]["provider"];
-                      const providerPresets = getModelPresetsForProvider(nextProvider);
-                      const keepCurrent = providerPresets.some(
-                        (p) => p.id === settings.ai.model.trim(),
-                      );
-                      const nextModel = keepCurrent
-                        ? settings.ai.model
-                        : getDefaultModelForProvider(nextProvider);
-                      const keepFast =
-                        !settings.ai.fastModel?.trim() ||
-                        providerPresets.some((p) => p.id === settings.ai.fastModel?.trim());
-                      onUpdateSettings({
-                        ai: {
-                          ...settings.ai,
-                          provider: nextProvider,
-                          model: nextModel,
-                          ...(keepFast ? {} : { fastModel: "" }),
-                        },
-                      });
-                    }}
-                  >
-                    <optgroup label="Cloud &amp; Local APIs">
-                      <option value="anthropic">Anthropic Messages</option>
-                      <option value="openai">OpenAI Responses / Chat</option>
-                      <option value="gemini">Google Gemini</option>
-                      <option value="openrouter">OpenRouter</option>
-                      <option value="groq">Groq</option>
-                      <option value="ollama">Ollama Local</option>
-                      <option value="compatible">Custom OpenAI-Compatible</option>
-                    </optgroup>
-                    <optgroup label="Local CLI Agent Bots">
-                      {CLI_AGENT_BOT_PRESETS.map((cli) => (
-                        <option key={cli.id} value={cli.id}>
-                          {cli.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  </select>
-                </SettingsRow>
-                <SettingsRow
-                  title="Model Preset"
-                  description="Choose a preconfigured model or switch to custom model ID."
-                >
-                  <ModelPresetSelect
-                    provider={settings.ai.provider}
-                    value={settings.ai.model}
-                    onChange={(model) =>
-                      onUpdateSettings({ ai: { ...settings.ai, model } })
-                    }
-                    className="field-select settings-control-field"
-                    ariaLabel="Primary model preset"
-                  />
-                </SettingsRow>
-                <SettingsRow
-                  title="Fast Background Model"
-                  description="Optional lightweight model for memory & compaction steps."
-                >
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, flex: 1, minWidth: 0 }}>
+              <SettingsGroup title="Provider & Runtime Mode">
+                <div className="vz-ai-mode-bar">
+                  <div className="settings-segmented" role="tablist" aria-label="AI Runtime Mode">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={!isCliActive}
+                      className={`settings-segmented-btn ${!isCliActive ? "active" : ""}`}
+                      onClick={() => {
+                        if (isCliActive) selectProvider("gemini");
+                      }}
+                    >
+                      Cloud &amp; Local APIs
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={isCliActive}
+                      className={`settings-segmented-btn ${isCliActive ? "active" : ""}`}
+                      onClick={() => {
+                        if (!isCliActive) {
+                          selectProvider(CLI_AGENT_BOT_PRESETS[0]?.id ?? "claude-acp");
+                        }
+                      }}
+                    >
+                      Local CLI Agents
+                    </button>
+                  </div>
+                  <span className={`vz-badge ${isCliActive || settings.ai.apiKey || settings.ai.provider === "ollama" ? "vz-badge--ok" : ""}`}>
+                    <span className="vz-status-dot" />
+                    {isCliActive
+                      ? `${getCliAgentBotMeta(settings.ai.provider)?.shortLabel || "CLI"} Active`
+                      : settings.ai.provider === "ollama"
+                        ? "Local Ollama"
+                        : settings.ai.apiKey
+                          ? "API Key Configured"
+                          : "API Key Needed"}
+                  </span>
+                </div>
+
+                <div className="vz-provider-grid" role="radiogroup" aria-label="AI Provider">
+                  {!isCliActive
+                    ? apiProviders.map((item) => {
+                        const active = settings.ai.provider === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`vz-provider-card ${active ? "active" : ""}`}
+                            onClick={() => selectProvider(item.id)}
+                          >
+                            <div className="vz-provider-card-top">
+                              <span className="vz-provider-card-name">{item.label}</span>
+                              <span className="vz-provider-card-tag">{item.tag}</span>
+                            </div>
+                            <span className="vz-provider-card-sub">{item.sub}</span>
+                          </button>
+                        );
+                      })
+                    : CLI_AGENT_BOT_PRESETS.map((cli) => {
+                        const active = settings.ai.provider === cli.id;
+                        return (
+                          <button
+                            key={cli.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`vz-provider-card ${active ? "active" : ""}`}
+                            onClick={() => selectProvider(cli.id)}
+                          >
+                            <div className="vz-provider-card-top">
+                              <span className="vz-provider-card-name">{cli.shortLabel}</span>
+                              <span className="vz-provider-card-tag">CLI</span>
+                            </div>
+                            <span className="vz-provider-card-sub">{cli.defaultExecutable}</span>
+                          </button>
+                        );
+                      })}
+                </div>
+              </SettingsGroup>
+
+              <SettingsGroup title="Model & Credentials">
+                <div className="vz-form-grid-2">
+                  <div className="vz-field-block">
+                    <label className="vz-field-label">Primary Model</label>
+                    <ModelPresetSelect
+                      provider={settings.ai.provider}
+                      value={settings.ai.model}
+                      onChange={(model) =>
+                        onUpdateSettings({ ai: { ...settings.ai, model } })
+                      }
+                      className="field-select"
+                      ariaLabel="Primary model preset"
+                    />
+                    <span className="vz-field-hint">
+                      Preconfigured model ID or custom model slug.
+                    </span>
+                  </div>
+
+                  <div className="vz-field-block">
+                    <label className="vz-field-label">Fast Background Model</label>
                     <ModelPresetSelect
                       provider={settings.ai.provider}
                       value={settings.ai.fastModel ?? ""}
@@ -1874,7 +2233,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                       includeEmptyOption
                       emptyOptionLabel="Use primary model (default)"
                       extraPresets={
-                        isCliAgentProviderId(settings.ai.provider)
+                        isCliActive
                           ? undefined
                           : [
                               { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite" },
@@ -1882,123 +2241,156 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                               { id: "gpt-4o-mini", label: "GPT-4o Mini" },
                             ]
                       }
-                      className="field-select settings-control-field"
+                      className="field-select"
                       ariaLabel="Fast background model preset"
                     />
-                    {isCliAgentProviderId(settings.ai.provider) &&
-                      settings.ai.fastModel?.trim() &&
-                      !getModelPresetsForProvider(settings.ai.provider).some(
-                        (p) => p.id === settings.ai.fastModel?.trim(),
-                      ) && (
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--warning, #d97706)" }}>
-                          <span>
-                            &quot;{settings.ai.fastModel.trim()}&quot; is not in {getCliAgentBotMeta(settings.ai.provider)?.shortLabel} presets — ignored in favor of primary model.
-                          </span>
+                    {isCliActive &&
+                    settings.ai.fastModel?.trim() &&
+                    !getModelPresetsForProvider(settings.ai.provider).some(
+                      (p) => p.id === settings.ai.fastModel?.trim(),
+                    ) ? (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--set-warn)" }}>
+                        <span>
+                          &quot;{settings.ai.fastModel.trim()}&quot; is not in {getCliAgentBotMeta(settings.ai.provider)?.shortLabel} presets.
+                        </span>
+                        <button
+                          type="button"
+                          className="vz-btn vz-btn--secondary"
+                          style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+                          onClick={() =>
+                            onUpdateSettings({ ai: { ...settings.ai, fastModel: "" } })
+                          }
+                        >
+                          Reset
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="vz-field-hint">
+                        Used for memory curation and history compaction.
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="vz-field-block full">
+                    <label className="vz-field-label">Reasoning Effort</label>
+                    <div className="settings-segmented" role="group" aria-label="Reasoning Effort">
+                      {AI_EFFORT_OPTIONS.map((opt) => {
+                        const active = (settings.ai.effort ?? "medium") === opt.value;
+                        return (
                           <button
+                            key={opt.value}
                             type="button"
-                            className="secondary-btn"
-                            style={{ height: 22, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
+                            className={`settings-segmented-btn ${active ? "active" : ""}`}
                             onClick={() =>
-                              onUpdateSettings({ ai: { ...settings.ai, fastModel: "" } })
+                              onUpdateSettings({
+                                ai: {
+                                  ...settings.ai,
+                                  effort: opt.value as BrowserSettings["ai"]["effort"],
+                                },
+                              })
                             }
                           >
-                            Reset
+                            {opt.label}
                           </button>
-                        </div>
-                      )}
+                        );
+                      })}
+                    </div>
                   </div>
-                </SettingsRow>
-                <SettingsRow
-                  title="Reasoning Effort"
-                  description="Controls live thinking budget and depth."
-                >
-                  <select
-                    className="field-select settings-control-field"
-                    value={settings.ai.effort ?? "medium"}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        ai: {
-                          ...settings.ai,
-                          effort: e.target.value as BrowserSettings["ai"]["effort"],
-                        },
-                      })
-                    }
-                  >
-                    {AI_EFFORT_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </SettingsRow>
-                <SettingsRow title="Custom Base URL (Optional)">
-                  <input
-                    className="field-input settings-control-field"
-                    placeholder={
-                      settings.ai.provider === "ollama"
-                        ? "http://127.0.0.1:11434/v1"
-                        : "Default provider endpoint"
-                    }
-                    value={settings.ai.baseUrl ?? ""}
-                    onChange={(e) =>
-                      onUpdateSettings({ ai: { ...settings.ai, baseUrl: e.target.value } })
-                    }
-                  />
-                </SettingsRow>
-                {isCliAgentProviderId(settings.ai.provider) && (
-                  <SettingsRow
-                    title={`${getCliAgentBotMeta(settings.ai.provider)?.shortLabel} Executable Path`}
-                  >
-                    <input
-                      className="field-input settings-control-field"
-                      placeholder={
-                        getCliAgentBotMeta(settings.ai.provider)?.defaultExecutable ||
-                        "/path/to/cli-agent"
-                      }
-                      value={settings.ai.cliExecutablePath || settings.ai.claudeExecutablePath || ""}
-                      onChange={(e) =>
-                        onUpdateSettings({
-                          ai: {
-                            ...settings.ai,
-                            cliExecutablePath: e.target.value,
-                            ...(settings.ai.provider === "claude-acp"
-                              ? { claudeExecutablePath: e.target.value }
-                              : {}),
-                          },
-                        })
-                      }
-                    />
-                  </SettingsRow>
-                )}
-                <SettingsRow title="API Key (Stored Locally)">
-                  <input
-                    type="password"
-                    className="field-input settings-control-field"
-                    placeholder={
-                      settings.ai.provider === "ollama" || settings.ai.provider === "compatible"
-                        ? "Optional for local server"
-                        : isCliAgentProviderId(settings.ai.provider)
-                          ? "Optional (uses CLI login)"
-                          : "Paste provider API key"
-                    }
-                    value={settings.ai.apiKey}
-                    onChange={(e) =>
-                      onUpdateSettings({ ai: { ...settings.ai, apiKey: e.target.value } })
-                    }
-                  />
-                </SettingsRow>
+
+                  {isCliActive ? (
+                    <div className="vz-field-block">
+                      <label className="vz-field-label">
+                        {getCliAgentBotMeta(settings.ai.provider)?.shortLabel} Executable Path
+                      </label>
+                      <input
+                        className="vz-input vz-input-mono"
+                        placeholder={
+                          getCliAgentBotMeta(settings.ai.provider)?.defaultExecutable ||
+                          "/path/to/cli-agent"
+                        }
+                        value={settings.ai.cliExecutablePath || settings.ai.claudeExecutablePath || ""}
+                        onChange={(e) =>
+                          onUpdateSettings({
+                            ai: {
+                              ...settings.ai,
+                              cliExecutablePath: e.target.value,
+                              ...(settings.ai.provider === "claude-acp"
+                                ? { claudeExecutablePath: e.target.value }
+                                : {}),
+                            },
+                          })
+                        }
+                      />
+                      <span className="vz-field-hint">
+                        Leave blank to resolve from system PATH automatically.
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="vz-field-block">
+                      <label className="vz-field-label">Custom Base URL (Optional)</label>
+                      <input
+                        className="vz-input vz-input-mono"
+                        placeholder={
+                          settings.ai.provider === "ollama"
+                            ? "http://127.0.0.1:11434/v1"
+                            : "Default provider endpoint"
+                        }
+                        value={settings.ai.baseUrl ?? ""}
+                        onChange={(e) =>
+                          onUpdateSettings({ ai: { ...settings.ai, baseUrl: e.target.value } })
+                        }
+                      />
+                      <span className="vz-field-hint">
+                        Override endpoint for proxies or self-hosted gateways.
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="vz-field-block">
+                    <label className="vz-field-label">API Key (Stored Locally)</label>
+                    <div className="vz-input-with-btn">
+                      <input
+                        type={apiKeyVisible ? "text" : "password"}
+                        className="vz-input vz-input-mono"
+                        placeholder={
+                          settings.ai.provider === "ollama" || settings.ai.provider === "compatible"
+                            ? "Optional for local server"
+                            : isCliActive
+                              ? "Optional (uses CLI login)"
+                              : "Paste provider API key"
+                        }
+                        value={settings.ai.apiKey}
+                        onChange={(e) =>
+                          onUpdateSettings({ ai: { ...settings.ai, apiKey: e.target.value } })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="vz-btn vz-btn--secondary"
+                        onClick={() => setApiKeyVisible((v) => !v)}
+                      >
+                        {apiKeyVisible ? "Hide" : "Show"}
+                      </button>
+                    </div>
+                    <span className="vz-field-hint">
+                      Encrypted via OS keychain when available; never sent to third parties.
+                    </span>
+                  </div>
+                </div>
               </SettingsGroup>
 
-              <SettingsGroup title={`Fallback Models (${(settings.ai.backups ?? []).length})`}>
+              <SettingsGroup title={`Fallback Chain (${(settings.ai.backups ?? []).length})`}>
                 <div className="settings-subpad">
                   {(settings.ai.backups ?? []).length > 0 ? (
                     <div className="settings-backup-list">
                       {(settings.ai.backups ?? []).map((backup, idx) => (
-                        <div key={idx} className="settings-backup-item">
-                          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <div key={idx} className="vz-backup-card">
+                          <div className="vz-backup-top">
+                            <span className="vz-backup-idx">
+                              {String(idx + 1).padStart(2, "0")}
+                            </span>
                             <select
-                              className="field-select"
-                              style={{ width: 130 }}
+                              className="vz-select"
                               value={backup.provider}
                               onChange={(e) => {
                                 const nextProvider = e.target.value as BrowserSettings["ai"]["provider"];
@@ -2015,16 +2407,16 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                                 onUpdateSettings({ ai: { ...settings.ai, backups: next } });
                               }}
                             >
-                              <option value="anthropic">anthropic</option>
-                              <option value="openai">openai</option>
-                              <option value="gemini">gemini</option>
-                              <option value="openrouter">openrouter</option>
-                              <option value="groq">groq</option>
-                              <option value="ollama">ollama</option>
-                              <option value="compatible">compatible</option>
+                              <option value="anthropic">Anthropic</option>
+                              <option value="openai">OpenAI</option>
+                              <option value="gemini">Gemini</option>
+                              <option value="openrouter">OpenRouter</option>
+                              <option value="groq">Groq</option>
+                              <option value="ollama">Ollama</option>
+                              <option value="compatible">Custom</option>
                               {CLI_AGENT_BOT_PRESETS.map((cli) => (
                                 <option key={cli.id} value={cli.id}>
-                                  {cli.id}
+                                  {cli.shortLabel}
                                 </option>
                               ))}
                             </select>
@@ -2040,7 +2432,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                             />
                             <button
                               type="button"
-                              className="secondary-btn"
+                              className="vz-btn vz-btn--danger"
                               onClick={() => {
                                 const next = (settings.ai.backups ?? []).filter((_, i) => i !== idx);
                                 onUpdateSettings({ ai: { ...settings.ai, backups: next } });
@@ -2049,11 +2441,10 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                               Remove
                             </button>
                           </div>
-                          <div style={{ display: "flex", gap: 6 }}>
+                          <div className="vz-backup-bottom">
                             <input
                               type="password"
-                              className="field-input"
-                              style={{ flex: 1 }}
+                              className="vz-input vz-input-mono"
                               placeholder="Optional backup API key"
                               value={backup.apiKey ?? ""}
                               onChange={(e) => {
@@ -2063,8 +2454,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                               }}
                             />
                             <input
-                              className="field-input"
-                              style={{ flex: 1 }}
+                              className="vz-input vz-input-mono"
                               placeholder="Optional base URL"
                               value={backup.baseUrl ?? ""}
                               onChange={(e) => {
@@ -2085,7 +2475,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                   <div>
                     <button
                       type="button"
-                      className="secondary-btn"
+                      className="vz-btn vz-btn--secondary"
                       onClick={() => {
                         const next = [
                           ...(settings.ai.backups ?? []),
@@ -2100,7 +2490,34 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                 </div>
               </SettingsGroup>
 
-              <SettingsGroup title="Browser Vision & Limits">
+              <SettingsGroup title="Autonomy, Vision & Limits">
+                <SettingsRow
+                  title="Action Permission Mode"
+                  description="Controls when the agent asks for your approval before committing browser or MCP actions."
+                >
+                  <div className="settings-segmented" role="group" aria-label="Permission Mode">
+                    {(
+                      [
+                        { id: "ask_necessary", label: "Ask Necessary" },
+                        { id: "ask_before_action", label: "Ask Always" },
+                        { id: "autopilot", label: "Autopilot" },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`settings-segmented-btn ${(settings.ai.permissionMode ?? "ask_necessary") === m.id ? "active" : ""}`}
+                        onClick={() =>
+                          onUpdateSettings({
+                            ai: { ...settings.ai, permissionMode: m.id },
+                          })
+                        }
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </SettingsRow>
                 <SettingsRow
                   title="Attach Active-Tab Screenshot"
                   description="Sends current viewport context on browser-targeted steps."
@@ -2443,7 +2860,8 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                 </div>
               </SettingsGroup>
             </>
-          )}
+            );
+          })()}
         </div>
       );
     }
@@ -2452,173 +2870,225 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
     const records = browseTime?.records ?? [];
     const todayTotalMs = browseTime?.todayTotalMs ?? 0;
     const allTimeTotalMs = browseTime?.allTimeTotalMs ?? 0;
-    const todayActive = records.filter((r) => r.todayMs > 0);
-    const topDomainToday = records.length > 0 ? [...records].sort((a, b) => b.todayMs - a.todayMs)[0] : null;
+    const todayActive = records.filter((r) => r.todayMs > 0 || r.todayVisits > 0);
+    const totalVisitsToday = records.reduce((acc, r) => acc + (r.todayVisits || 0), 0);
+    const topDomainToday =
+      todayActive.length > 0
+        ? [...todayActive].sort((a, b) => b.todayMs - a.todayMs || b.todayVisits - a.todayVisits)[0]
+        : null;
 
     const q = timeQuery.trim().toLowerCase();
-    const filteredRecords = records
+    const baseRecords =
+      browseTimeSortMode === "today" ? todayActive : records;
+    const filteredRecords = baseRecords
       .filter((r) => !q || r.domain.toLowerCase().includes(q))
       .sort((a, b) => {
-        if (timeSort === "visits") return b.todayVisits - a.todayVisits || b.totalVisits - a.totalVisits;
-        if (timeSort === "total") return b.totalMs - a.totalMs;
-        return b.todayMs - a.todayMs;
+        if (timeSort === "visits") {
+          return browseTimeSortMode === "today"
+            ? b.todayVisits - a.todayVisits || b.todayMs - a.todayMs
+            : b.totalVisits - a.totalVisits || b.totalMs - a.totalMs;
+        }
+        if (browseTimeSortMode === "alltime" || timeSort === "total") {
+          return b.totalMs - a.totalMs || b.totalVisits - a.totalVisits;
+        }
+        return b.todayMs - a.todayMs || b.todayVisits - a.todayVisits;
       });
 
+    const denominatorMs = browseTimeSortMode === "today" ? todayTotalMs : allTimeTotalMs;
+    const todayDateLabel = new Date().toLocaleDateString(undefined, {
+      weekday: "long",
+      month: "short",
+      day: "numeric",
+    });
+
     return (
-      <div className="internal-page">
-        <div className="row-between" style={{ flexWrap: "wrap", gap: 12 }}>
-          <div>
-            <h2 style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
-              <IconClock size={20} />
-              Browse Time &amp; User Stats
-            </h2>
-            <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
-              Real-time daily screen time and usage analytics per website
+      <div className="vz-page-shell">
+        <div className="vz-dl-topbar">
+          <div className="vz-dl-title-block">
+            <h2>Browse Time</h2>
+            <span className="vz-dl-sub">
+              {todayDateLabel} • Resets automatically at midnight • Active focused tabs only
             </span>
           </div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <div className="history-search">
-              <IconSearch size={13} />
-              <input
-                value={timeQuery}
-                onChange={(e) => setTimeQuery(e.target.value)}
-                placeholder="Filter website..."
-              />
+          <div className="vz-dl-toolbar">
+            <div className="vz-segmented">
+              <button
+                type="button"
+                className={`vz-seg-btn ${browseTimeSortMode === "today" ? "active" : ""}`}
+                onClick={() => {
+                  setBrowseTimeSortMode("today");
+                  if (timeSort === "total") setTimeSort("today");
+                }}
+              >
+                Today ({todayActive.length})
+              </button>
+              <button
+                type="button"
+                className={`vz-seg-btn ${browseTimeSortMode === "alltime" ? "active" : ""}`}
+                onClick={() => setBrowseTimeSortMode("alltime")}
+              >
+                All Time ({records.length})
+              </button>
             </div>
-            <select
-              className="field-select"
-              style={{ width: 155, height: 28, fontSize: 12 }}
-              value={timeSort}
-              onChange={(e) => setTimeSort(e.target.value as "today" | "visits" | "total")}
-            >
-              <option value="today">Sort: Today's Time</option>
-              <option value="visits">Sort: Today's Visits</option>
-              <option value="total">Sort: All-Time Time</option>
-            </select>
             {onResetBrowseTime && (
               <button
-                className="pill-btn"
-                style={{ fontSize: 11.5 }}
+                type="button"
+                className="vz-btn"
+                disabled={records.length === 0}
                 onClick={() => {
-                  if (window.confirm("Reset all recorded browse time statistics?")) {
+                  if (window.confirm("Reset all recorded browse time statistics for this workspace?")) {
                     onResetBrowseTime();
                   }
                 }}
               >
-                Reset Stats
+                Reset stats
               </button>
             )}
           </div>
         </div>
 
-        {/* KPI Summary Cards */}
-        <div className="browsetime-stats-grid">
-          <div className="browsetime-kpi-card">
-            <span className="browsetime-kpi-label">Today's Screen Time</span>
-            <span className="browsetime-kpi-val" style={{ color: "var(--accent)" }}>
-              {formatDuration(todayTotalMs)}
-            </span>
-            <span className="browsetime-kpi-sub">
-              {todayActive.length} active site{todayActive.length === 1 ? "" : "s"} today
+        <div className="vz-kpi-grid">
+          <div className="vz-kpi-card">
+            <span className="vz-kpi-label">Today</span>
+            <span className="vz-kpi-value">{formatDuration(todayTotalMs)}</span>
+            <span className="vz-kpi-sub">
+              {todayActive.length} {todayActive.length === 1 ? "site" : "sites"} • {totalVisitsToday}{" "}
+              {totalVisitsToday === 1 ? "visit" : "visits"}
             </span>
           </div>
-
-          <div className="browsetime-kpi-card">
-            <span className="browsetime-kpi-label">All-Time Screen Time</span>
-            <span className="browsetime-kpi-val">
-              {formatDuration(allTimeTotalMs)}
-            </span>
-            <span className="browsetime-kpi-sub">
-              Across {records.length} tracked site{records.length === 1 ? "" : "s"}
+          <div className="vz-kpi-card">
+            <span className="vz-kpi-label">All Time</span>
+            <span className="vz-kpi-value">{formatDuration(allTimeTotalMs)}</span>
+            <span className="vz-kpi-sub">
+              Across {records.length} tracked {records.length === 1 ? "domain" : "domains"}
             </span>
           </div>
-
-          <div className="browsetime-kpi-card">
-            <span className="browsetime-kpi-label">Top Site Today</span>
-            <span className="browsetime-kpi-val" style={{ fontSize: 18, textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap" }}>
-              {topDomainToday && topDomainToday.todayMs > 0 ? topDomainToday.domain : "None yet"}
+          <div className="vz-kpi-card">
+            <span className="vz-kpi-label">Top Site Today</span>
+            <span
+              className="vz-kpi-value"
+              style={{ fontSize: 16, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              title={topDomainToday?.domain || "None yet"}
+            >
+              {topDomainToday ? topDomainToday.domain : "No activity yet"}
             </span>
-            <span className="browsetime-kpi-sub">
-              {topDomainToday && topDomainToday.todayMs > 0 ? `${formatDuration(topDomainToday.todayMs)} spent today` : "No visits today"}
-            </span>
-          </div>
-
-          <div className="browsetime-kpi-card">
-            <span className="browsetime-kpi-label">Mode &amp; Tracking</span>
-            <span className="browsetime-kpi-val" style={{ fontSize: 18, textTransform: "capitalize" }}>
-              {settings.mobileEmulation === "none" ? "Desktop Mode" : `${settings.mobileEmulation} Mode`}
-            </span>
-            <span className="browsetime-kpi-sub">
-              Auto-tracked per active tab
+            <span className="vz-kpi-sub">
+              {topDomainToday
+                ? `${formatDuration(topDomainToday.todayMs)} • ${topDomainToday.todayVisits} visits`
+                : "Starts automatically as you browse"}
             </span>
           </div>
         </div>
 
-        {/* Website Breakdown */}
-        <div className="card" style={{ padding: "8px 16px" }}>
-          {filteredRecords.length === 0 ? (
-            <div style={{ padding: "32px 16px", textAlign: "center", color: "var(--text-muted)" }}>
-              <div style={{ marginBottom: 8, display: "inline-block" }}>
-                <IconClock size={32} />
-              </div>
-              <div style={{ fontSize: 14, fontWeight: 500, color: "var(--text-primary)" }}>
-                {records.length === 0 ? "No browsing time recorded yet" : "No websites match your filter"}
-              </div>
-              <div style={{ fontSize: 12, marginTop: 4 }}>
-                {records.length === 0
-                  ? "As you browse, Vizzard measures active time on each website so you can monitor your digital wellness."
-                  : "Try clearing your search query to see all tracked websites."}
-              </div>
-            </div>
-          ) : (
-            filteredRecords.map((item) => {
-              const percent = todayTotalMs > 0 ? Math.min(100, Math.round((item.todayMs / todayTotalMs) * 100)) : 0;
+        <div className="vz-dl-toolbar" style={{ justifyContent: "space-between" }}>
+          <div className="vz-search-field" style={{ flex: 1 }}>
+            <IconSearch size={14} />
+            <input
+              value={timeQuery}
+              onChange={(e) => setTimeQuery(e.target.value)}
+              placeholder="Filter domains..."
+              aria-label="Filter browse time domains"
+            />
+            {timeQuery && (
+              <button
+                type="button"
+                className="vz-search-clear"
+                onClick={() => setTimeQuery("")}
+                title="Clear filter"
+              >
+                ×
+              </button>
+            )}
+          </div>
+          <div className="vz-segmented">
+            <button
+              type="button"
+              className={`vz-seg-btn ${timeSort !== "visits" ? "active" : ""}`}
+              onClick={() => setTimeSort(browseTimeSortMode === "today" ? "today" : "total")}
+            >
+              By Time
+            </button>
+            <button
+              type="button"
+              className={`vz-seg-btn ${timeSort === "visits" ? "active" : ""}`}
+              onClick={() => setTimeSort("visits")}
+            >
+              By Visits
+            </button>
+          </div>
+        </div>
+
+        {filteredRecords.length === 0 ? (
+          <div className="vz-empty-card">
+            <IconClock size={28} />
+            <strong>
+              {browseTimeSortMode === "today" && records.length > 0 && !q
+                ? "No sites visited today yet"
+                : records.length === 0
+                  ? "No browsing time recorded yet"
+                  : "No matching domains"}
+            </strong>
+            <span>
+              {browseTimeSortMode === "today" && records.length > 0 && !q
+                ? "Today's counters reset at midnight. Switch to All Time to view previous days."
+                : "Active time on focused websites is tracked locally per workspace and pauses when Vizzard is minimized."}
+            </span>
+          </div>
+        ) : (
+          <div className="vz-bt-list">
+            {filteredRecords.map((item, idx) => {
+              const primaryMs = browseTimeSortMode === "today" ? item.todayMs : item.totalMs;
+              const primaryVisits = browseTimeSortMode === "today" ? item.todayVisits : item.totalVisits;
+              const percent =
+                denominatorMs > 0 ? Math.min(100, Math.round((primaryMs / denominatorMs) * 100)) : 0;
               return (
-                <div key={item.domain} className="history-row" style={{ padding: "12px 8px" }}>
-                  <button
-                    className="history-btn"
-                    style={{ flex: 1 }}
-                    onClick={() => onNavigate(`https://${item.domain}`)}
-                    title={`Open https://${item.domain}`}
-                  >
-                    <span className="history-badge">
-                      <SiteLogo pageUrl={`https://${item.domain}`} size={16} />
-                    </span>
-                    <div className="history-text" style={{ flex: 1, minWidth: 0 }}>
-                      <div className="row-between" style={{ marginBottom: 2 }}>
-                        <span className="history-title" style={{ fontWeight: 600 }}>{item.domain}</span>
-                        <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-                          <span className="browsetime-badge-today">
-                            Today: {formatDuration(item.todayMs)}
+                <div key={item.domain} className="vz-bt-row">
+                  <span className="vz-bt-rank">{idx + 1}</span>
+                  <span className="vz-bt-icon">
+                    <SiteLogo pageUrl={`https://${item.domain}`} size={16} />
+                  </span>
+                  <div className="vz-bt-body">
+                    <div className="vz-bt-head">
+                      <button
+                        type="button"
+                        className="vz-bt-domain-btn"
+                        onClick={() => onNavigate(`https://${item.domain}`)}
+                        title={`Open https://${item.domain}`}
+                      >
+                        {item.domain}
+                      </button>
+                      <div className="vz-bt-metrics">
+                        <strong>{formatDuration(primaryMs)}</strong>
+                        <span>{percent}%</span>
+                        <span>
+                          {primaryVisits} {primaryVisits === 1 ? "visit" : "visits"}
+                        </span>
+                        {browseTimeSortMode === "today" && item.totalMs > item.todayMs && (
+                          <span style={{ color: "var(--set-text-muted)" }}>
+                            Total {formatDuration(item.totalMs)}
                           </span>
-                          <span className="browsetime-badge-muted">
-                            Total: {formatDuration(item.totalMs)}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="browsetime-bar-wrap">
-                        <div
-                          className="browsetime-bar-fill"
-                          style={{ width: `${Math.max(item.todayMs > 0 ? 3 : 0, percent)}%` }}
-                        />
-                      </div>
-                      <div className="row-between" style={{ marginTop: 4, fontSize: 11, color: "var(--text-muted)" }}>
-                        <span>{item.todayVisits} visit{item.todayVisits === 1 ? "" : "s"} today ({item.totalVisits} all-time)</span>
-                        <span>{percent}% of today's screen time</span>
+                        )}
                       </div>
                     </div>
-                  </button>
+                    <div className="vz-bt-bar">
+                      <div
+                        className="vz-bt-bar-fill"
+                        style={{ width: `${Math.max(primaryMs > 0 ? 2 : 0, percent)}%` }}
+                      />
+                    </div>
+                  </div>
                 </div>
               );
-            })
-          )}
-        </div>
+            })}
+          </div>
+        )}
       </div>
     );
   }
 
   if (targetRoute === "history") {
-    const cleanHistory = deduplicateDisplayHistory(history);
+    const sortedHistory = [...history].sort((a, b) => (b.visitedAt || 0) - (a.visitedAt || 0));
+    const cleanHistory = deduplicateDisplayHistory(sortedHistory);
     const q = historyQuery.trim().toLowerCase();
     const filteredHistory = q
       ? cleanHistory.filter(
@@ -2675,8 +3145,10 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
       setClearModalOpen(true);
     };
 
+    const visibleHistorySlice = filteredHistory.slice(0, historyDisplayLimit);
+    const hasMoreHistory = filteredHistory.length > visibleHistorySlice.length;
     const grouped = new Map<string, HistoryRecord[]>();
-    for (const item of filteredHistory.slice(0, 200)) {
+    for (const item of visibleHistorySlice) {
       const label = getDayGroupLabel(item.visitedAt);
       const list = grouped.get(label) ?? [];
       list.push(item);
@@ -2684,75 +3156,104 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
     }
 
     return (
-      <div className="internal-page">
-        <div className="history-toolbar">
-          <div className="history-header-top">
-            <h2 style={{ margin: 0 }}>History &amp; Data Usage</h2>
-            <div className="settings-tabs" style={{ padding: 3 }} role="tablist">
-              <button
-                role="tab"
-                aria-selected={historyDataTab === "history"}
-                className={`pill-btn ${historyDataTab === "history" ? "primary" : ""}`}
-                onClick={() => setHistoryDataTab("history")}
-              >
-                History ({filteredHistory.length})
-              </button>
-              <button
-                role="tab"
-                aria-selected={historyDataTab === "data"}
-                className={`pill-btn ${historyDataTab === "data" ? "primary" : ""}`}
-                onClick={() => setHistoryDataTab("data")}
-              >
-                Data Usage
-              </button>
-            </div>
+      <div className="vz-page-shell">
+        <div className="vz-dl-topbar">
+          <div className="vz-dl-title-block">
+            <h2>History &amp; Data Usage</h2>
+            <span className="vz-dl-sub">
+              {filteredHistory.length} {filteredHistory.length === 1 ? "visit" : "visits"}
+              {q ? ` matching "${historyQuery.trim()}"` : " in this workspace"}
+            </span>
           </div>
+          <div className="vz-segmented" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={historyDataTab === "history"}
+              className={`vz-seg-btn ${historyDataTab === "history" ? "active" : ""}`}
+              onClick={() => setHistoryDataTab("history")}
+            >
+              History ({filteredHistory.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={historyDataTab === "data"}
+              className={`vz-seg-btn ${historyDataTab === "data" ? "active" : ""}`}
+              onClick={() => setHistoryDataTab("data")}
+            >
+              Data Usage
+            </button>
+          </div>
+        </div>
 
-          <div className="history-controls-row">
-            {historyDataTab === "history" ? (
-              <>
-                <label className="history-search">
-                  <IconSearch size={13} />
-                  <input
-                    value={historyQuery}
-                    onChange={(e) => setHistoryQuery(e.target.value)}
-                    placeholder="Filter by title or URL..."
-                  />
-                </label>
-                <div className="history-actions">
+        <div className="vz-dl-toolbar" style={{ justifyContent: "space-between" }}>
+          {historyDataTab === "history" ? (
+            <>
+              <div className="vz-search-field" style={{ flex: 1 }}>
+                <IconSearch size={14} />
+                <input
+                  value={historyQuery}
+                  onChange={(e) => {
+                    setHistoryQuery(e.target.value);
+                    setHistoryDisplayLimit(200);
+                  }}
+                  placeholder="Search history by title or URL..."
+                  aria-label="Search history"
+                />
+                {historyQuery && (
                   <button
-                    className={`pill-btn ${historyViewMode === "cards" ? "primary" : ""}`}
-                    onClick={() => setHistoryViewMode("cards")}
+                    type="button"
+                    className="vz-search-clear"
+                    onClick={() => {
+                      setHistoryQuery("");
+                      setHistoryDisplayLimit(200);
+                    }}
+                    title="Clear search"
                   >
-                    Visual Cards
+                    ×
                   </button>
+                )}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <div className="vz-segmented">
                   <button
-                    className={`pill-btn ${historyViewMode === "timeline" ? "primary" : ""}`}
+                    type="button"
+                    className={`vz-seg-btn ${historyViewMode === "timeline" ? "active" : ""}`}
                     onClick={() => setHistoryViewMode("timeline")}
                   >
-                    List Timeline
+                    Timeline
                   </button>
                   <button
-                    className="pill-btn"
-                    onClick={() => openClearDialog("")}
-                    disabled={history.length === 0}
+                    type="button"
+                    className={`vz-seg-btn ${historyViewMode === "cards" ? "active" : ""}`}
+                    onClick={() => setHistoryViewMode("cards")}
                   >
-                    Clear History...
+                    By Site
                   </button>
                 </div>
-              </>
-            ) : (
-              <div className="history-actions" style={{ marginLeft: "auto" }}>
                 <button
-                  className="pill-btn"
-                  onClick={refreshDiskReport}
-                  disabled={storageLoading}
+                  type="button"
+                  className="vz-btn"
+                  onClick={() => openClearDialog("")}
+                  disabled={history.length === 0}
                 >
-                  {storageLoading ? "Scanning Disk..." : "Refresh Scan"}
+                  Clear browsing data...
                 </button>
               </div>
-            )}
-          </div>
+            </>
+          ) : (
+            <div style={{ marginLeft: "auto" }}>
+              <button
+                type="button"
+                className="vz-btn"
+                onClick={refreshDiskReport}
+                disabled={storageLoading}
+              >
+                {storageLoading ? "Scanning Disk..." : "Refresh Scan"}
+              </button>
+            </div>
+          )}
         </div>
 
         {clearModalOpen && (
@@ -3065,7 +3566,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                         </div>
                       </div>
                       <div className="history-domain-card-links">
-                        {items.slice(0, 4).map((it) => (
+                        {items.slice(0, 6).map((it) => (
                           <button
                             key={it.id}
                             className="history-card-link"
@@ -3083,6 +3584,19 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                             </span>
                           </button>
                         ))}
+                        {items.length > 6 && (
+                          <button
+                            type="button"
+                            className="history-card-link"
+                            style={{ color: "var(--set-text-muted)", fontWeight: 500 }}
+                            onClick={() => {
+                              setHistoryQuery(host);
+                              setHistoryViewMode("timeline");
+                            }}
+                          >
+                            <span>View all {items.length} visits on {host}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -3129,6 +3643,20 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
               </div>
             </div>
           ))
+        )}
+        {historyDataTab === "history" && hasMoreHistory && (
+          <div className="vz-hist-load-more">
+            <span style={{ fontSize: 12, color: "var(--set-text-muted)" }}>
+              Showing {visibleHistorySlice.length} of {filteredHistory.length} visits
+            </span>
+            <button
+              type="button"
+              className="vz-btn"
+              onClick={() => setHistoryDisplayLimit((prev) => prev + 250)}
+            >
+              Load older history
+            </button>
+          </div>
         )}
       </div>
     );
@@ -3295,82 +3823,258 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
       if (sec < 60) return `${sec}s left`;
       return `${Math.floor(sec / 60)}m ${sec % 60}s left`;
     };
+    const getFileTypeBadge = (filename: string): { ext: string; tone: string } => {
+      const idx = filename.lastIndexOf(".");
+      const raw = idx > 0 ? filename.slice(idx + 1).toLowerCase().slice(0, 5) : "file";
+      if (["zip", "rar", "7z", "tar", "gz"].includes(raw)) return { ext: raw.toUpperCase(), tone: "archive" };
+      if (["pdf", "doc", "docx", "txt", "md", "csv", "xls", "xlsx", "ppt", "pptx"].includes(raw)) return { ext: raw.toUpperCase(), tone: "doc" };
+      if (["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"].includes(raw)) return { ext: raw.toUpperCase(), tone: "media" };
+      if (["mp4", "mkv", "webm", "mov", "mp3", "wav", "flac", "ogg"].includes(raw)) return { ext: raw.toUpperCase(), tone: "media" };
+      if (["exe", "msi", "dmg", "pkg", "deb", "appimage", "apk"].includes(raw)) return { ext: raw.toUpperCase(), tone: "app" };
+      if (["js", "ts", "tsx", "json", "py", "html", "css", "sh", "ps1"].includes(raw)) return { ext: raw.toUpperCase(), tone: "code" };
+      return { ext: raw.toUpperCase() || "FILE", tone: "default" };
+    };
+
+    const dlQuery = downloadSearch.trim().toLowerCase();
+    const filteredDownloads = dlQuery
+      ? downloads.filter((d) => {
+          const host = formatUrlParts(d.url || "").host.toLowerCase();
+          return (
+            d.filename.toLowerCase().includes(dlQuery) ||
+            host.includes(dlQuery) ||
+            (d.url || "").toLowerCase().includes(dlQuery)
+          );
+        })
+      : downloads;
+
+    const groupedDownloads = new Map<string, DownloadRecord[]>();
+    for (const item of filteredDownloads) {
+      const label = getDayGroupLabel(item.startedAt || Date.now());
+      const bucket = groupedDownloads.get(label) ?? [];
+      bucket.push(item);
+      groupedDownloads.set(label, bucket);
+    }
+
+    const activeCount = downloads.filter((d) => d.state === "progressing").length;
+    const completedCount = downloads.filter((d) => d.state === "completed").length;
+
     return (
-      <div className="internal-page">
-        <div className="row-between">
-          <h2>Downloads</h2>
-          <button className="pill-btn" onClick={onClearDownloads}>
-            Clear Completed
-          </button>
+      <div className="vz-page-shell">
+        <div className="vz-dl-topbar">
+          <div className="vz-dl-title-block">
+            <h2>Downloads</h2>
+            <span className="vz-dl-sub">
+              {downloads.length} {downloads.length === 1 ? "file" : "files"}
+              {activeCount > 0 ? ` • ${activeCount} in progress` : ""}
+            </span>
+          </div>
+          <div className="vz-dl-toolbar">
+            <div className="vz-search-field">
+              <IconSearch size={14} />
+              <input
+                type="text"
+                value={downloadSearch}
+                onChange={(e) => setDownloadSearch(e.target.value)}
+                placeholder="Search downloads by file name or site..."
+                aria-label="Search downloads"
+              />
+              {downloadSearch && (
+                <button
+                  type="button"
+                  className="vz-search-clear"
+                  onClick={() => setDownloadSearch("")}
+                  title="Clear search"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              className="vz-btn"
+              disabled={completedCount === 0 && downloads.every((d) => d.state === "progressing")}
+              onClick={onClearDownloads}
+            >
+              Clear all
+            </button>
+          </div>
         </div>
-        <div className="card">
-          {downloads.length === 0 ? (
-            <span style={{ color: "var(--text-muted)" }}>No file downloads yet.</span>
-          ) : (
-            downloads.map((d) => {
-              const pct =
-                d.totalBytes > 0
-                  ? Math.min(100, Math.round((d.receivedBytes / d.totalBytes) * 100))
-                  : 0;
-              const spd = formatBytesPerSec(d.speedBytesPerSec);
-              const eta = formatEta(d.etaSeconds);
-              return (
-                <div key={d.id} className="download-drawer-item" style={{ padding: "8px 0" }}>
-                  <div className="row-between">
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <strong>{d.filename}</strong>
-                      <div style={{ color: "var(--text-muted)", fontSize: 11 }}>
-                        {d.state === "progressing" && d.isPaused ? "Paused" : d.state}
-                        {" • "}
-                        {(d.receivedBytes / 1024).toFixed(1)} KB
-                        {d.totalBytes > 0 ? ` / ${(d.totalBytes / 1024).toFixed(1)} KB (${pct}%)` : ""}
-                        {d.state === "progressing" && !d.isPaused && spd ? ` • ${spd}` : ""}
-                        {d.state === "progressing" && !d.isPaused && eta ? ` • ${eta}` : ""}
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                      {d.state === "progressing" &&
-                        (d.isPaused
-                          ? onResumeDownload && (
-                              <button className="pill-btn primary" onClick={() => onResumeDownload(d.id)}>
-                                Resume
-                              </button>
-                            )
-                          : onPauseDownload && (
-                              <button className="pill-btn" onClick={() => onPauseDownload(d.id)}>
-                                Pause
-                              </button>
-                            ))}
-                      {d.state === "progressing" && onCancelDownload && (
-                        <button className="pill-btn danger" onClick={() => onCancelDownload(d.id)}>
-                          Cancel
-                        </button>
-                      )}
-                      {d.savePath && d.state === "completed" && onOpenDownloadFile && (
-                        <button className="pill-btn primary" onClick={() => onOpenDownloadFile(d.savePath)}>
-                          Open
-                        </button>
-                      )}
-                      {d.savePath && (
-                        <button className="pill-btn" onClick={() => onOpenDownloadFolder(d.savePath)}>
-                          Show in Folder
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {d.state === "progressing" && (
-                    <div className="download-progress-track">
-                      <div
-                        className={`download-progress-bar ${d.isPaused ? "paused" : ""}`}
-                        style={{ width: `${Math.max(4, pct)}%` }}
-                      />
-                    </div>
-                  )}
+
+        {filteredDownloads.length === 0 ? (
+          <div className="vz-empty-card">
+            <IconDownload size={28} />
+            <strong>{downloads.length === 0 ? "No downloads yet" : "No matching downloads"}</strong>
+            <span>
+              {downloads.length === 0
+                ? "Files you download in Vizzard will appear here, grouped by date."
+                : "Try searching with a different file name or website domain."}
+            </span>
+          </div>
+        ) : (
+          <div className="vz-dl-groups">
+            {[...groupedDownloads.entries()].map(([dayLabel, items]) => (
+              <section key={dayLabel} className="vz-dl-group">
+                <div className="vz-dl-group-hdr">
+                  <span>{dayLabel}</span>
+                  <span>
+                    {items.length} {items.length === 1 ? "item" : "items"}
+                  </span>
                 </div>
-              );
-            })
-          )}
-        </div>
+                <div className="vz-dl-card-list">
+                  {items.map((d) => {
+                    const pct =
+                      d.totalBytes > 0
+                        ? Math.min(100, Math.round((d.receivedBytes / d.totalBytes) * 100))
+                        : 0;
+                    const spd = formatBytesPerSec(d.speedBytesPerSec);
+                    const eta = formatEta(d.etaSeconds);
+                    const badge = getFileTypeBadge(d.filename);
+                    const sourceParts = formatUrlParts(d.url || "");
+                    const isCancelledOrFailed = d.state === "cancelled" || d.state === "interrupted";
+                    const canOpen = Boolean(d.savePath && d.state === "completed" && onOpenDownloadFile);
+                    const timeStr = d.startedAt
+                      ? new Date(d.startedAt).toLocaleTimeString([], {
+                          hour: "numeric",
+                          minute: "2-digit",
+                        })
+                      : "";
+
+                    return (
+                      <div
+                        key={d.id}
+                        className={`vz-dl-row ${isCancelledOrFailed ? "muted" : ""}`}
+                      >
+                        <div className={`vz-dl-file-badge tone-${badge.tone}`}>
+                          <span>{badge.ext}</span>
+                        </div>
+                        <div className="vz-dl-main">
+                          <div className="vz-dl-name-row">
+                            {canOpen ? (
+                              <button
+                                type="button"
+                                className="vz-dl-filename-btn"
+                                onClick={() => onOpenDownloadFile?.(d.savePath)}
+                                title={d.savePath}
+                              >
+                                {d.filename}
+                              </button>
+                            ) : (
+                              <span
+                                className={`vz-dl-filename ${isCancelledOrFailed ? "cancelled" : ""}`}
+                                title={d.savePath || d.filename}
+                              >
+                                {d.filename}
+                              </span>
+                            )}
+                            {timeStr && <span className="vz-dl-time">{timeStr}</span>}
+                          </div>
+
+                          <div className="vz-dl-source" title={d.url || d.savePath}>
+                            {sourceParts.host ? (
+                              <>
+                                <SiteLogo pageUrl={d.url} size={13} />
+                                <span>{sourceParts.host}</span>
+                                {sourceParts.path && (
+                                  <span className="vz-dl-source-path">{sourceParts.path}</span>
+                                )}
+                              </>
+                            ) : (
+                              <span>{d.savePath || "Local download"}</span>
+                            )}
+                          </div>
+
+                          <div className="vz-dl-meta">
+                            {d.state === "progressing" ? (
+                              <>
+                                <span className={`vz-dl-status ${d.isPaused ? "paused" : "active"}`}>
+                                  {d.isPaused ? "Paused" : `${pct}%`}
+                                </span>
+                                <span>
+                                  {formatBytes(d.receivedBytes)}
+                                  {d.totalBytes > 0 ? ` of ${formatBytes(d.totalBytes)}` : ""}
+                                </span>
+                                {!d.isPaused && spd && <span>{spd}</span>}
+                                {!d.isPaused && eta && <span>{eta}</span>}
+                              </>
+                            ) : d.state === "completed" ? (
+                              <>
+                                <span className="vz-dl-status done">Completed</span>
+                                <span>{formatBytes(d.totalBytes || d.receivedBytes)}</span>
+                              </>
+                            ) : (
+                              <span className="vz-dl-status failed">
+                                {d.state === "cancelled" ? "Cancelled" : "Interrupted"}
+                              </span>
+                            )}
+                          </div>
+
+                          {d.state === "progressing" && (
+                            <div className="vz-dl-progress-track">
+                              <div
+                                className={`vz-dl-progress-fill ${d.isPaused ? "paused" : ""}`}
+                                style={{ width: `${Math.max(4, pct)}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="vz-dl-actions">
+                          {d.state === "progressing" &&
+                            (d.isPaused
+                              ? onResumeDownload && (
+                                  <button
+                                    type="button"
+                                    className="vz-btn primary"
+                                    onClick={() => onResumeDownload(d.id)}
+                                  >
+                                    Resume
+                                  </button>
+                                )
+                              : onPauseDownload && (
+                                  <button
+                                    type="button"
+                                    className="vz-btn"
+                                    onClick={() => onPauseDownload(d.id)}
+                                  >
+                                    Pause
+                                  </button>
+                                ))}
+                          {d.state === "progressing" && onCancelDownload && (
+                            <button
+                              type="button"
+                              className="vz-btn danger"
+                              onClick={() => onCancelDownload(d.id)}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                          {canOpen && (
+                            <button
+                              type="button"
+                              className="vz-btn primary"
+                              onClick={() => onOpenDownloadFile?.(d.savePath)}
+                            >
+                              Open
+                            </button>
+                          )}
+                          {d.savePath && d.state === "completed" && (
+                            <button
+                              type="button"
+                              className="vz-btn"
+                              onClick={() => onOpenDownloadFolder(d.savePath)}
+                            >
+                              Show in folder
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
+          </div>
+        )}
       </div>
     );
   }
@@ -4392,13 +5096,28 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
         <main className="uxp-main">
           {(() => {
             const activeAccentMeta = ACCENTS.find((a) => a.id === settings.accentPreset) ?? ACCENTS[2]!;
+            const resolvedPrimaryHex =
+              typeof settings.customAccentHex === "string" &&
+              /^#[0-9a-fA-F]{6}$/.test(settings.customAccentHex)
+                ? settings.customAccentHex.toLowerCase()
+                : activeAccentMeta.hex;
+            const resolvedSecondaryHex = (() => {
+              if (!settings.customAccentHex || !/^#[0-9a-fA-F]{6}$/.test(settings.customAccentHex)) {
+                return activeAccentMeta.secondaryHex;
+              }
+              const r = parseInt(resolvedPrimaryHex.slice(1, 3), 16);
+              const g = parseInt(resolvedPrimaryHex.slice(3, 5), 16);
+              const b = parseInt(resolvedPrimaryHex.slice(5, 7), 16);
+              const mix = (v: number) => Math.min(255, Math.round(v + (255 - v) * 0.28)).toString(16).padStart(2, "0");
+              return `#${mix(r)}${mix(g)}${mix(b)}`;
+            })();
             return (
               <div ref={heroLockupRef} className="uxp-hero-lockup">
                 <ParticleWordmark
                   src={vizzardWordmark}
                   alt="Vizzard"
-                  accentHex={activeAccentMeta.hex}
-                  secondaryHex={activeAccentMeta.secondaryHex}
+                  accentHex={resolvedPrimaryHex}
+                  secondaryHex={resolvedSecondaryHex}
                   theme={settings.theme}
                   wrapTargetRef={searchWrapRef}
                 />
@@ -4576,6 +5295,11 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
             </section>
           )}
 
+          <OnboardingChecklistCard
+            onNavigate={onNavigate}
+            onRunPrompt={(prompt) => onSendChat?.(prompt)}
+          />
+
           {newtabWidgets.jumpBackIn && (
             <section className="uxp-section">
               <div className="uxp-section-hdr">
@@ -4684,13 +5408,31 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
         ],
       },
       {
-        group: "AI & Automation",
+        group: "Intelligence",
         items: [
           {
             id: "ai",
-            label: "AI Engine & CLI Bots",
-            keywords: "openai anthropic gemini ollama groq antigravity claude codex model effort",
+            label: "AI Engine & CLI",
+            keywords: "openai anthropic gemini ollama groq antigravity claude codex model effort api cli",
             icon: <IconBot size={15} />,
+          },
+          {
+            id: "memory",
+            label: "Owner Memory",
+            keywords: "memory facts preferences recall fts5 reflect curator markdown",
+            icon: <IconFileText size={15} />,
+          },
+          {
+            id: "routines",
+            label: "Routines",
+            keywords: "routine routines schedule daily briefing automation slash",
+            icon: <IconClock size={15} />,
+          },
+          {
+            id: "artifacts",
+            label: "Artifacts",
+            keywords: "artifact artifacts files websites html docs sheets decks created",
+            icon: <IconLayers size={15} />,
           },
           {
             id: "external-apps",
@@ -4809,7 +5551,14 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
       <div className={`settings-hub-shell ${hubSidebarCollapsed ? "nav-collapsed" : ""}`}>
         <aside className="settings-hub-nav" aria-label="Settings and Features Navigation">
           <div className="settings-hub-nav-head">
-            {!hubSidebarCollapsed && <span className="settings-hub-title">Settings</span>}
+            {!hubSidebarCollapsed && (
+              <div className="settings-hub-title-wrap">
+                <span className="settings-hub-title">Settings</span>
+                {updateState?.currentVersion && (
+                  <span className="settings-hub-version-tag">v{updateState.currentVersion}</span>
+                )}
+              </div>
+            )}
             <button
               type="button"
               className="icon-btn"
@@ -4826,7 +5575,7 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
               <input
                 type="text"
                 value={hubSearch}
-                placeholder="Search settings"
+                placeholder="Search settings..."
                 onChange={(e) => {
                   const val = e.target.value;
                   setHubSearch(val);
@@ -4843,6 +5592,16 @@ export const InternalPages: React.FC<InternalPagesProps> = ({
                   }
                 }}
               />
+              {hubSearch && (
+                <button
+                  type="button"
+                  className="settings-hub-search-clear"
+                  aria-label="Clear search"
+                  onClick={() => setHubSearch("")}
+                >
+                  ×
+                </button>
+              )}
             </div>
           )}
 

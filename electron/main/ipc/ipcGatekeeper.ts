@@ -429,7 +429,115 @@ export function validateIpcPayload(
     case "memory:export-markdown":
     case "memory:import-markdown":
     case "memory:reflect-now":
+    case "memory:list-learned-skills":
+    case "onboarding:get-state":
+    case "onboarding:dismiss":
+    case "onboarding:reset":
+    case "overlay:tooltip-hide":
+    case "overlay:peek-close":
+    case "activity:clear":
+    case "mcp:pkce-status":
       return;
+    case "activity:search": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.query, { fieldName: "query", maxLength: 500, allowEmpty: true });
+      if (obj.workspaceId !== undefined) {
+        validateRequestText(obj.workspaceId, { fieldName: "workspaceId", maxLength: 64, allowEmpty: true });
+      }
+      return;
+    }
+    case "omnibox:record-selection": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.query, { fieldName: "query", maxLength: 128 });
+      validateRequestText(obj.url, { fieldName: "url", maxLength: 4_096 });
+      return;
+    }
+    case "omnibox:get-boosts": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.query, { fieldName: "query", maxLength: 128, allowEmpty: true });
+      return;
+    }
+    case "mcp:pkce-connect": {
+      const obj = assertPlainRecord(payload, channel);
+      const allowed = new Set(["gmail", "google_calendar", "google_drive", "slack"]);
+      if (typeof obj.connectorId !== "string" || !allowed.has(obj.connectorId)) {
+        throw new Error("mcp:pkce-connect requires a valid connectorId.");
+      }
+      if (obj.clientId !== undefined) {
+        validateRequestText(obj.clientId, { fieldName: "clientId", maxLength: 256, allowEmpty: true });
+      }
+      if (obj.clientSecret !== undefined) {
+        validateRequestText(obj.clientSecret, { fieldName: "clientSecret", maxLength: 256, allowEmpty: true });
+      }
+      return;
+    }
+    case "mcp:pkce-disconnect": {
+      const obj = assertPlainRecord(payload, channel);
+      const allowed = new Set(["gmail", "google_calendar", "google_drive", "slack"]);
+      if (typeof obj.connectorId !== "string" || !allowed.has(obj.connectorId)) {
+        throw new Error("mcp:pkce-disconnect requires a valid connectorId.");
+      }
+      return;
+    }
+    case "overlay:tooltip-show": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.text, { fieldName: "text", maxLength: 200 });
+      if (obj.subtitle !== undefined) {
+        validateRequestText(obj.subtitle, { fieldName: "subtitle", maxLength: 200, allowEmpty: true });
+      }
+      if (typeof obj.screenX !== "number" || typeof obj.screenY !== "number") {
+        throw new Error("overlay:tooltip-show requires numeric screenX and screenY.");
+      }
+      return;
+    }
+    case "overlay:peek-open": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.url, { fieldName: "url", maxLength: 4_096 });
+      return;
+    }
+    case "preview:request-lease":
+    case "preview:renew-lease":
+    case "preview:revoke-lease": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.tabId, { fieldName: "tabId", maxLength: 128 });
+      return;
+    }
+    case "onboarding:complete-item": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.id, { fieldName: "id", maxLength: 64 });
+      return;
+    }
+    case "onboarding:snooze": {
+      const obj = assertPlainRecord(payload, channel);
+      if (obj.hours !== undefined && (typeof obj.hours !== "number" || !Number.isFinite(obj.hours) || obj.hours <= 0 || obj.hours > 336)) {
+        throw new Error("onboarding:snooze hours must be between 1 and 336.");
+      }
+      return;
+    }
+    case "memory:delete-learned-skill": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.name, { fieldName: "name", maxLength: 64 });
+      return;
+    }
+    case "memory:edit-learned-skill": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.name, { fieldName: "name", maxLength: 64 });
+      if (obj.description !== undefined) {
+        validateRequestText(obj.description, { fieldName: "description", maxLength: 200 });
+      }
+      if (obj.body !== undefined) {
+        validateRequestText(obj.body, { fieldName: "body", maxLength: 8_000 });
+      }
+      return;
+    }
+    case "memory:rollback-learned-skill": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.name, { fieldName: "name", maxLength: 64 });
+      if (typeof obj.version !== "number" || !Number.isInteger(obj.version) || obj.version < 1) {
+        throw new Error("memory:rollback-learned-skill requires a positive integer version.");
+      }
+      return;
+    }
     case "favicons:resolve": {
       const obj = assertPlainRecord(payload, channel);
       if (obj.url !== undefined) validateRequestText(obj.url, { fieldName: "url", maxLength: 4_096, allowEmpty: true });
@@ -889,6 +997,44 @@ export function validateIpcPayload(
       if (obj.fileName !== undefined) {
         validateRequestText(obj.fileName, { fieldName: "fileName", maxLength: 256, allowEmpty: true });
       }
+      return;
+    }
+    case "routines:save": {
+      const obj = assertPlainRecord(payload, channel);
+      const routine = assertPlainRecord(obj.routine, `${channel}.routine`);
+      validateRequestText(routine.name, { fieldName: "routine.name", maxLength: 120 });
+      validateRequestText(routine.prompt, { fieldName: "routine.prompt", maxLength: 12_000 });
+      return;
+    }
+    case "routines:delete":
+    case "routines:run": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.id, { fieldName: "id", maxLength: 128 });
+      return;
+    }
+    case "profile:complete-welcome-story": {
+      const obj = assertPlainRecord(payload, channel);
+      const profile = assertPlainRecord(obj.profile, `${channel}.profile`);
+      for (const k of Object.keys(profile)) {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") {
+          throw new Error(`Forbidden key "${k}" in profile.`);
+        }
+      }
+      return;
+    }
+    case "artifacts:create": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.title, { fieldName: "title", maxLength: 140 });
+      validateRequestText(obj.fileName, { fieldName: "fileName", maxLength: 180 });
+      validateRequestText(obj.content, { fieldName: "content", maxLength: 2_000_000, allowEmpty: true });
+      return;
+    }
+    case "artifacts:read":
+    case "artifacts:open":
+    case "artifacts:toggle-pin":
+    case "artifacts:delete": {
+      const obj = assertPlainRecord(payload, channel);
+      validateRequestText(obj.id, { fieldName: "id", maxLength: 128 });
       return;
     }
     case "speech:synthesize": {

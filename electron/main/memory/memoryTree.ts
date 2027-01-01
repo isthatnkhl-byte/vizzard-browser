@@ -305,7 +305,8 @@ function rowToEntry(row: MemoryRow): MemoryTreeEntry | null {
     }
   }
 
-  const slug = toSlug(row.slug, "note");
+  const rawSlug = row.archived_at ? row.slug.replace(/-arch-[a-z0-9-]+$/i, "") : row.slug;
+  const slug = toSlug(rawSlug, "note");
   return {
     id: row.id,
     area: areaParsed.data,
@@ -371,16 +372,20 @@ export function persistMemoryTreeToDb(
       }
     }
     // Keep UNIQUE(owner_id, area, slug) conflict-free when an entry is archived and replaced.
-    const usedSlugs = new Set<string>();
+    // Write archived rows FIRST (disambiguating any slug claimed by a live entry) so inserting
+    // a replacement live entry with the same (owner_id, area, slug) never hits UNIQUE constraint.
+    const liveSlugKeys = new Set<string>();
     for (const entry of tree.entries) {
-      usedSlugs.add(`${entry.area}:${entry.slug}`);
+      liveSlugKeys.add(`${entry.area}:${entry.slug}`);
     }
+    const usedArchiveSlugs = new Set<string>();
     const writeRow = (entry: MemoryTreeEntry, isArchived: boolean) => {
       let dbSlug = entry.slug;
-      if (isArchived && usedSlugs.has(`${entry.area}:${dbSlug}`)) {
-        dbSlug = `${entry.slug.slice(0, 38)}-${entry.id.slice(0, 8)}`;
+      const key = `${entry.area}:${dbSlug}`;
+      if (isArchived && (liveSlugKeys.has(key) || usedArchiveSlugs.has(key))) {
+        dbSlug = `${entry.slug.slice(0, 34)}-arch-${entry.id.slice(0, 8)}`;
       }
-      usedSlugs.add(`${entry.area}:${dbSlug}`);
+      if (isArchived) usedArchiveSlugs.add(`${entry.area}:${dbSlug}`);
       tx.run(
         `INSERT INTO memory_entries(
            id, owner_id, area, slug, title, abstract, text, confidence, origin,
@@ -432,8 +437,8 @@ export function persistMemoryTreeToDb(
       );
     };
 
-    for (const entry of tree.entries) writeRow(entry, false);
     for (const entry of tree.archive) writeRow(entry, true);
+    for (const entry of tree.entries) writeRow(entry, false);
   }, "immediate");
 }
 

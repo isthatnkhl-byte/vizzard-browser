@@ -4,7 +4,7 @@ import {
   getExternalAppFaviconUrl,
   matchCatalogAppForConnection,
 } from "../../shared/externalApps";
-import { IconExternalLink, IconPuzzle } from "./Icons";
+import { IconExternalLink, IconPuzzle, useResolvedFavicon } from "./Icons";
 
 export interface ConnectedAppSummary {
   id: string;
@@ -102,7 +102,18 @@ export const AppLogoAvatar: React.FC<{
   size = 38,
 }) => {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const src = faviconUrl ?? (domain ? getExternalAppFaviconUrl(domain, 64) : undefined);
+  const explicitFavicon = faviconUrl && faviconUrl.trim() ? faviconUrl.trim() : undefined;
+  const fallbackExternal = domain ? getExternalAppFaviconUrl(domain, 64) : undefined;
+  const pageUrl = domain
+    ? /^https?:\/\//i.test(domain)
+      ? domain
+      : `https://${domain.replace(/^\/+/, "")}`
+    : undefined;
+  const resolvedFavicon = useResolvedFavicon(
+    explicitFavicon || (fallbackExternal && fallbackExternal.trim() ? fallbackExternal : undefined),
+    pageUrl,
+  );
+  const src = resolvedFavicon;
 
   if (!src || failedSrc === src) {
     return (
@@ -129,8 +140,8 @@ export const AppLogoAvatar: React.FC<{
       <img
         src={src}
         alt=""
-        width={Math.round(size * 0.62)}
-        height={Math.round(size * 0.62)}
+        width={Math.round(size * 0.64)}
+        height={Math.round(size * 0.64)}
         className="extapps-favicon-img"
         decoding="async"
         referrerPolicy="no-referrer"

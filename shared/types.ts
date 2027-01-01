@@ -1,7 +1,15 @@
 import type { BrowserHandoffInput, ChallengeDetectionResult, HandoffFramePacket } from "./browserHandoff";
 import type { SearchSuggestionItem } from "./searchSuggestions";
+import type { RoutineRecord } from "./routines";
+import type { UserArtifactRecord } from "./artifacts";
 
-export type { BrowserHandoffInput, ChallengeDetectionResult, HandoffFramePacket };
+export type {
+  BrowserHandoffInput,
+  ChallengeDetectionResult,
+  HandoffFramePacket,
+  RoutineRecord,
+  UserArtifactRecord,
+};
 
 export type PageControl =
   | { kind: "available" }
@@ -766,6 +774,10 @@ export interface AiProviderConfig {
   includeActiveTabScreenshot: boolean;
   rateLimiterEnabled: boolean;
   permissionMode?: AgentPermissionMode;
+  /** Active functional companion persona ID (e.g. 'koda-general', 'koda-research', 'koda-dev') */
+  activePersonaId?: string;
+  /** Optional per-persona owner customization notes appended to the persona system prompt */
+  customPersonaInstructions?: Record<string, string>;
 }
 
 export interface ToolCallLog {
@@ -838,12 +850,34 @@ export interface CreatedFileAttachment {
   sheetCount?: number;
 }
 
+export type JournalStepStatus =
+  | "pending"
+  | "running"
+  | "done"
+  | "failed"
+  | "unfinished"
+  | "blocked";
+
+export interface JournalStepView {
+  runId: string;
+  stepId: string;
+  seq: number;
+  totalSteps: number;
+  title: string;
+  status: JournalStepStatus;
+  attempts: number;
+  maxRetries: number;
+  summary?: string;
+  lastError?: string;
+}
+
 export interface ChatMessageView {
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
   thinkingText?: string;
   isAck?: boolean;
+  journalStep?: JournalStepView;
   reaction?: "thumbs_up" | "salute";
   modelUsed?: string;
   streaming?: boolean;
@@ -964,6 +998,31 @@ export interface SpeechSynthesizeResult {
   engine: string;
 }
 
+export interface OwnerCompanionProfile {
+  /** Preferred name the companion uses to address the owner formally. */
+  ownerName: string;
+  /** User-assigned name for the companion (e.g. "Nova", "Atlas", "Aria"). */
+  companionName: string;
+  /** What the owner does (role, profession, or primary craft). */
+  roleOrWork: string;
+  /** Top goals or projects in this workspace. */
+  primaryGoals: string;
+  /** Preferred tone and level of detail in responses. */
+  communicationStyle: string;
+  /** Peak focus hours or typical schedule rhythm. */
+  workingHours: string;
+  /** Daily tools, apps, and platforms the owner relies on. */
+  preferredTools: string;
+  /** Topics, markets, or domains to track closely. */
+  favoriteTopics: string;
+  /** Preferred autonomy level for routine actions. */
+  autonomyPreference: string;
+  /** Personal rules, boundaries, or things to always respect. */
+  boundaries: string;
+  /** Timestamp when the welcome onboarding story was completed. */
+  completedAt?: number;
+}
+
 export interface BrowserSettings {
   theme: "dark" | "light";
   accentPreset:
@@ -973,10 +1032,18 @@ export interface BrowserSettings {
     | "indigo"
     | "amber"
     | "rose"
+    | "teal"
+    | "crimson"
+    | "slate"
+    | "sage"
+    | "lavender"
+    | "copper"
     | "aurora"
     | "sunset"
     | "ocean"
     | "prism";
+  /** Optional custom accent color hex picked via the circular theme color wheel. */
+  customAccentHex?: string;
   searchEngine: "google" | "duckduckgo" | "bing";
   showBookmarksBar: boolean;
   adblockEnabled: boolean;
@@ -1000,6 +1067,8 @@ export interface BrowserSettings {
   antiFingerprint?: boolean;
   /** Upgrade plain http:// navigations to https:// with a downgrade warning gate */
   httpsOnlyMode?: boolean;
+  /** Opt-in local SQLite FTS5 activity source cards (excluded in Incognito & Keep-Out) */
+  activityMemoryEnabled?: boolean;
   /** Automatically navigate to Onion-Location .onion mirrors when Tor is active */
   autoOnionRedirect?: boolean;
   /** Automatically pop out playing video tabs into floating PiP when switching tabs */
@@ -1012,6 +1081,16 @@ export interface BrowserSettings {
   quickGoogleLoginEnabled?: boolean;
   /** Voice Mode (push-to-talk transcription + spoken companion replies) */
   voice?: VoiceModeConfig;
+  /** User-assigned companion display name for this workspace */
+  companionName?: string;
+  /** Personalized 10-question owner & companion onboarding profile */
+  ownerProfile?: OwnerCompanionProfile;
+  /** Whether the full-screen Welcome Story onboarding has been completed or dismissed in this workspace */
+  welcomeStoryCompleted?: boolean;
+  /** Workspace-scoped saved /routine automations */
+  routines?: RoutineRecord[];
+  /** Workspace-scoped saved /artifact user-created files, websites, and documents */
+  artifacts?: UserArtifactRecord[];
   ai: AiProviderConfig;
 }
 
@@ -1335,6 +1414,38 @@ export interface DendriteInvokeMap {
   "vault:copy-totp": { entryId: string };
   "vault:export-encrypted": { passphrase: string };
   "vault:import-encrypted": { passphrase: string };
+  "onboarding:get-state": Record<string, never>;
+  "onboarding:complete-item": { id: string };
+  "onboarding:snooze": { hours?: number };
+  "onboarding:dismiss": Record<string, never>;
+  "onboarding:reset": Record<string, never>;
+  "overlay:tooltip-show": {
+    text: string;
+    subtitle?: string;
+    screenX: number;
+    screenY: number;
+    theme?: "dark" | "light";
+    delayMs?: number;
+  };
+  "overlay:tooltip-hide": Record<string, never>;
+  "overlay:peek-open": { url: string };
+  "overlay:peek-close": Record<string, never>;
+  "preview:request-lease": { tabId: string };
+  "preview:renew-lease": { tabId: string };
+  "preview:revoke-lease": { tabId: string };
+  "activity:search": { query: string; workspaceId?: string; limit?: number };
+  "activity:clear": Record<string, never>;
+  "omnibox:record-selection": { query: string; url: string };
+  "omnibox:get-boosts": { query: string; limit?: number };
+  "mcp:pkce-connect": {
+    connectorId: "gmail" | "google_calendar" | "google_drive" | "slack";
+    clientId?: string;
+    clientSecret?: string;
+  };
+  "mcp:pkce-status": Record<string, never>;
+  "mcp:pkce-disconnect": {
+    connectorId: "gmail" | "google_calendar" | "google_drive" | "slack";
+  };
   "memory:get-state": Record<string, never>;
   "memory:add": {
     area: MemoryAreaView;
@@ -1361,6 +1472,19 @@ export interface DendriteInvokeMap {
   "memory:export-markdown": Record<string, never>;
   "memory:import-markdown": Record<string, never>;
   "memory:reflect-now": Record<string, never>;
+  "memory:list-learned-skills": Record<string, never>;
+  "memory:edit-learned-skill": {
+    name: string;
+    description?: string;
+    body?: string;
+  };
+  "memory:rollback-learned-skill": {
+    name: string;
+    version: number;
+  };
+  "memory:delete-learned-skill": {
+    name: string;
+  };
   "os:get-default-status": Record<string, never>;
   "os:set-default-browser": Record<string, never>;
   "os:open-default-apps": Record<string, never>;
@@ -1374,7 +1498,32 @@ export interface DendriteInvokeMap {
   };
   "workspaces:cancel-setup": { workspaceId: string; previousWorkspaceId: string };
   "workspaces:clear-data": { workspaceId: string };
+  "workspaces:rename": { workspaceId: string; name: string };
+  "workspaces:duplicate": { workspaceId: string };
+  "workspaces:close-tabs": { workspaceId: string };
   "workspaces:delete": { workspaceId: string };
+  "routines:list": Record<string, never>;
+  "routines:save": {
+    routine: Partial<RoutineRecord> & { name: string; prompt: string };
+  };
+  "routines:delete": { id: string };
+  "routines:run": { id: string; tabId?: string };
+  "profile:complete-welcome-story": {
+    profile: OwnerCompanionProfile;
+    skipped?: boolean;
+  };
+  "artifacts:list": Record<string, never>;
+  "artifacts:create": {
+    title: string;
+    fileName: string;
+    content: string;
+    description?: string;
+    openPreview?: boolean;
+  };
+  "artifacts:read": { id: string };
+  "artifacts:open": { id: string; mode?: "tab" | "reader" | "folder" };
+  "artifacts:toggle-pin": { id: string };
+  "artifacts:delete": { id: string; deleteFile?: boolean };
   "incognito:open": Record<string, never>;
   "incognito:close": Record<string, never>;
   "search:suggest": { query: string; engine: BrowserSettings["searchEngine"] };
@@ -1408,7 +1557,7 @@ export interface DendriteInvokeMap {
   };
   "omnibox:suggest-hide": Record<string, never>;
   "vault:generate-password": Record<string, never>;
-  "history:clear": ClearHistoryOptions;
+  "history:clear": ClearHistoryOptions & { workspaceId?: string };
   "storage:inspect": Record<string, never>;
   "storage:free": FreeDiskStorageOptions;
   "downloads:clear": Record<string, never>;
@@ -1696,6 +1845,29 @@ export interface MemoryLintReportView {
   archivedIds: string[];
 }
 
+export interface LearnedSkillHistoryView {
+  version: number;
+  description: string;
+  body: string;
+  updatedAt: string;
+}
+
+export interface LearnedSkillView {
+  id: string;
+  name: string;
+  description: string;
+  body: string;
+  overlayFor?: string;
+  failures: number;
+  stale: boolean;
+  edited?: string;
+  learned: string;
+  used: string;
+  updated: string;
+  version: number;
+  history: LearnedSkillHistoryView[];
+}
+
 export interface MemoryStateSnapshot {
   entries: MemoryEntryView[];
   archive: MemoryEntryView[];
@@ -1709,4 +1881,5 @@ export interface MemoryStateSnapshot {
     description: string;
     source: "builtin" | "workflow";
   }>;
+  learnedSkills?: LearnedSkillView[];
 }

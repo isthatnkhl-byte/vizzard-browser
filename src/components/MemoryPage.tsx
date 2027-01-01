@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
-import type { MemoryAreaView, MemoryEntryView, MemoryStateSnapshot } from "../../shared/types";
+import type { LearnedSkillView, MemoryAreaView, MemoryEntryView, MemoryStateSnapshot } from "../../shared/types";
 import { IconArchive, IconBrain, IconCheck, IconDownload, IconPlus, IconSearch, IconShield } from "./Icons";
 
-type MemoryTab = "tentative" | "observed" | "stated" | "archive" | "skills";
+type MemoryTab = "all" | "stated" | "observed" | "tentative" | "archive" | "skills";
 
 const AREAS: MemoryAreaView[] = ["about", "preferences", "people", "routines", "lessons"];
 
@@ -24,7 +24,7 @@ const EMPTY_STATE: MemoryStateSnapshot = {
 export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) => {
   const api = window.vizzardAPI;
   const [state, setState] = useState<MemoryStateSnapshot>(EMPTY_STATE);
-  const [tab, setTab] = useState<MemoryTab>("stated");
+  const [tab, setTab] = useState<MemoryTab>("all");
   const [query, setQuery] = useState("");
   const [statusMsg, setStatusMsg] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
@@ -33,7 +33,21 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) =
   const [textDraft, setTextDraft] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
+  const [editingSkillName, setEditingSkillName] = useState<string | null>(null);
+  const [skillDescDraft, setSkillDescDraft] = useState("");
+  const [skillBodyDraft, setSkillBodyDraft] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const refreshLiveState = () => {
+    if (!api || isIncognito) return;
+    void api
+      .invoke("memory:get-state", {})
+      .then((raw) => {
+        const snap = raw as MemoryStateSnapshot | undefined;
+        if (snap && Array.isArray(snap.entries)) setState(snap);
+      })
+      .catch(() => {});
+  };
 
   useEffect(() => {
     if (!api || isIncognito) return;
@@ -63,6 +77,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) =
 
   const counts = useMemo(
     () => ({
+      all: state.entries.length,
       tentative: state.entries.filter((e) => e.status === "tentative").length,
       observed: state.entries.filter((e) => e.status === "observed").length,
       stated: state.entries.filter((e) => e.status === "stated").length,
@@ -75,11 +90,13 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) =
   const visibleEntries = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list =
-      tab === "archive"
-        ? state.archive
-        : tab === "skills"
-          ? []
-          : state.entries.filter((e) => e.status === tab);
+      tab === "all"
+        ? state.entries
+        : tab === "archive"
+          ? state.archive
+          : tab === "skills"
+            ? []
+            : state.entries.filter((e) => e.status === tab);
     if (!q) return list;
     return list.filter(
       (e) =>
@@ -145,6 +162,26 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) =
     });
   };
 
+  const startEditSkill = (sk: LearnedSkillView) => {
+    setEditingSkillName(sk.name);
+    setSkillDescDraft(sk.description);
+    setSkillBodyDraft(sk.body);
+    setErrorMsg("");
+  };
+
+  const saveEditSkill = async (skillName: string) => {
+    if (!api) return;
+    await runAction("Update skill", async () => {
+      const res = (await api.invoke("memory:edit-learned-skill", {
+        name: skillName,
+        description: skillDescDraft.trim(),
+        body: skillBodyDraft.trim(),
+      })) as { ok?: boolean; error?: string };
+      if (res?.ok !== false) setEditingSkillName(null);
+      return res;
+    });
+  };
+
   const usagePct = Math.min(100, Math.round((state.byteSize / Math.max(1, state.maxBytes)) * 100));
 
   if (isIncognito) {
@@ -162,7 +199,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) =
   }
 
   return (
-    <div className="internal-page" style={{ padding: 28, maxWidth: 980, margin: "0 auto" }}>
+    <div className="vz-page-shell" style={{ maxWidth: 980 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 16, flexWrap: "wrap", marginBottom: 18 }}>
         <div>
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
@@ -227,10 +264,39 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) =
         </div>
       </div>
 
+      <div className="vz-kpi-grid" style={{ marginBottom: 16 }}>
+        <div className="vz-kpi-card">
+          <span className="vz-kpi-label">Active Memory</span>
+          <span className="vz-kpi-value">{counts.all}</span>
+          <span className="vz-kpi-sub">
+            {counts.stated} stated • {counts.observed} observed • {counts.tentative} tentative
+          </span>
+        </div>
+        <div className="vz-kpi-card">
+          <span className="vz-kpi-label">Agent Skills</span>
+          <span className="vz-kpi-value">{counts.skills}</span>
+          <span className="vz-kpi-sub">Live built-in &amp; learned workflows</span>
+        </div>
+        <div className="vz-kpi-card">
+          <span className="vz-kpi-label">Auto-Learning</span>
+          <span className="vz-kpi-value" style={{ fontSize: 16 }}>
+            {state.curatorConfigured ? "Active" : "Manual"}
+          </span>
+          <span className="vz-kpi-sub">
+            {counts.archive} archived • {usagePct}% budget used
+          </span>
+        </div>
+      </div>
+
       <div style={{ marginBottom: 18 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, opacity: 0.78, marginBottom: 6 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, opacity: 0.78, marginBottom: 6 }}>
           <span>Tree budget: {(state.byteSize / 1024).toFixed(1)} KiB / {(state.maxBytes / 1024).toFixed(0)} KiB ({usagePct}%)</span>
-          <span>Live: {(state.liveByteSize / 1024).toFixed(1)} KiB</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span>Live: {(state.liveByteSize / 1024).toFixed(1)} KiB</span>
+            <button type="button" className="vz-btn" style={{ height: 24, fontSize: 11, padding: "0 10px" }} onClick={refreshLiveState}>
+              Refresh
+            </button>
+          </div>
         </div>
         <div style={{ height: 6, borderRadius: 999, background: "rgba(128,128,128,0.2)", overflow: "hidden" }}>
           <div style={{ height: "100%", width: `${usagePct}%`, background: usagePct > 85 ? "#ef4444" : "var(--accent, #6366f1)", transition: "width 180ms ease" }} />
@@ -271,12 +337,14 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) =
       </form>
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 14 }}>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          {(["tentative", "observed", "stated", "archive", "skills"] as MemoryTab[]).map((t) => (
+        <div className="vz-segmented" role="tablist">
+          {(["all", "stated", "observed", "tentative", "archive", "skills"] as MemoryTab[]).map((t) => (
             <button
               key={t}
               type="button"
-              className={`pill-btn${tab === t ? " primary" : ""}`}
+              role="tab"
+              aria-selected={tab === t}
+              className={`vz-seg-btn ${tab === t ? "active" : ""}`}
               onClick={() => setTab(t)}
             >
               {t === "archive" && <IconArchive size={12} />}
@@ -284,24 +352,133 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) =
             </button>
           ))}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 10px", borderRadius: 8, border: "1px solid rgba(128,128,128,0.28)" }}>
+        <div className="vz-search-field" style={{ minWidth: 220 }}>
           <IconSearch size={13} />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter memory..."
-            style={{ background: "transparent", border: "none", outline: "none", color: "inherit", fontSize: 13 }}
           />
         </div>
       </div>
 
       {tab === "skills" ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {state.skills.length === 0 ? (
-            <div style={{ opacity: 0.7, padding: 20 }}>No learned or built-in skills available.</div>
-          ) : (
-            state.skills.map((sk) => (
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {(state.learnedSkills?.length ?? 0) > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, opacity: 0.72, letterSpacing: "0.02em", textTransform: "uppercase" }}>
+                Learned Procedural Skills ({state.learnedSkills!.length})
+              </div>
+              {state.learnedSkills!.map((sk) => (
+                <div key={`learned:${sk.name}`} style={{ padding: 14, borderRadius: 12, border: "1px solid rgba(128,128,128,0.24)" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: 13.5 }}>/{sk.name}</strong>
+                      <span style={{ fontSize: 11, opacity: 0.68 }}>v{sk.version}</span>
+                      {sk.overlayFor && (
+                        <span style={{ fontSize: 11, padding: "2px 7px", borderRadius: 999, background: "rgba(128,128,128,0.16)" }}>
+                          refines /{sk.overlayFor}
+                        </span>
+                      )}
+                      {sk.edited && (
+                        <span style={{ fontSize: 11, padding: "2px 7px", borderRadius: 999, background: "rgba(16,185,129,0.16)" }}>
+                          Owner-locked
+                        </span>
+                      )}
+                      {sk.stale && (
+                        <span style={{ fontSize: 11, padding: "2px 7px", borderRadius: 999, background: "rgba(239,68,68,0.16)" }}>
+                          Stale ({sk.failures} failures)
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {editingSkillName !== sk.name && (
+                        <button type="button" className="pill-btn" disabled={busy} onClick={() => startEditSkill(sk)}>
+                          Edit
+                        </button>
+                      )}
+                      {sk.history.length > 0 && (
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          disabled={busy || !api}
+                          onClick={() => {
+                            const prevSnap = sk.history[sk.history.length - 1]!;
+                            void runAction(`Rollback /${sk.name} to v${prevSnap.version}`, async () => {
+                              return (await api!.invoke("memory:rollback-learned-skill", {
+                                name: sk.name,
+                                version: prevSnap.version,
+                              })) as { ok?: boolean; error?: string };
+                            });
+                          }}
+                        >
+                          Rollback to v{sk.history[sk.history.length - 1]!.version}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        disabled={busy || !api}
+                        onClick={() =>
+                          void runAction(`Delete /${sk.name}`, async () => {
+                            return (await api!.invoke("memory:delete-learned-skill", { name: sk.name })) as { ok?: boolean; error?: string };
+                          })
+                        }
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                  {editingSkillName === sk.name ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+                      <input
+                        type="text"
+                        value={skillDescDraft}
+                        onChange={(e) => setSkillDescDraft(e.target.value)}
+                        placeholder="Single-line description (max 200 chars)"
+                        style={{ padding: "6px 10px", borderRadius: 8, background: "transparent", color: "inherit", border: "1px solid rgba(128,128,128,0.35)" }}
+                      />
+                      <textarea
+                        rows={4}
+                        value={skillBodyDraft}
+                        onChange={(e) => setSkillBodyDraft(e.target.value)}
+                        placeholder="Reusable procedure instructions"
+                        style={{ padding: "8px 10px", borderRadius: 8, background: "transparent", color: "inherit", border: "1px solid rgba(128,128,128,0.35)", fontFamily: "inherit", fontSize: 12.5 }}
+                      />
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button type="button" className="pill-btn primary" disabled={busy} onClick={() => void saveEditSkill(sk.name)}>
+                          Save & Lock
+                        </button>
+                        <button type="button" className="pill-btn" onClick={() => setEditingSkillName(null)}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div style={{ fontSize: 12.5, opacity: 0.84, marginTop: 6 }}>{sk.description}</div>
+                      <pre style={{ fontSize: 11.5, opacity: 0.72, marginTop: 6, whiteSpace: "pre-wrap", fontFamily: "inherit", marginBottom: 0 }}>
+                        {sk.body.slice(0, 420)}{sk.body.length > 420 ? "..." : ""}
+                      </pre>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {(() => {
+            const learnedNameSet = new Set(
+              (state.learnedSkills ?? []).map((ls) => ls.name.toLowerCase()),
+            );
+            const otherSkills = state.skills.filter(
+              (sk) => !learnedNameSet.has(sk.name.toLowerCase()),
+            );
+            if (otherSkills.length === 0 && (state.learnedSkills?.length ?? 0) === 0) {
+              return <div style={{ opacity: 0.7, padding: 20 }}>No learned or built-in skills available.</div>;
+            }
+            return otherSkills.map((sk) => (
               <div key={`${sk.source}:${sk.name}`} style={{ padding: 12, borderRadius: 10, border: "1px solid rgba(128,128,128,0.2)" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 600, fontSize: 13.5 }}>
                   <span>/{sk.name}</span>
@@ -309,8 +486,8 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ isIncognito = false }) =
                 </div>
                 <div style={{ fontSize: 12.5, opacity: 0.8, marginTop: 4 }}>{sk.description}</div>
               </div>
-            ))
-          )}
+            ));
+          })()}
         </div>
       ) : visibleEntries.length === 0 ? (
         <div style={{ opacity: 0.7, padding: 24, textAlign: "center", borderRadius: 12, border: "1px dashed rgba(128,128,128,0.28)" }}>

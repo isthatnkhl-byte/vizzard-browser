@@ -1,5 +1,10 @@
 import type { ChatLoopState, SubagentRunView, ToolCallLog } from '../../shared/types';
-import { normalizeCompanionVariant, type CompanionActivity, type CompanionVariant } from './companionModels';
+import {
+  COMPANION_ANIMATION_SETS,
+  normalizeCompanionVariant,
+  type CompanionActivity,
+  type CompanionVariant,
+} from './companionModels';
 import { companionRendererPool } from './companionRendererPool';
 
 const SEARCH_TOOLS = new Set([
@@ -182,8 +187,11 @@ export function formatCompanionActivityLabel(activity: CompanionActivity): strin
     case 'celebrate':
       return 'Celebrating';
     case 'idle':
-    default:
       return 'Standby';
+    default: {
+      const found = COMPANION_ANIMATION_SETS.find((a) => a.id === activity);
+      return found ? found.label : 'Standby';
+    }
   }
 }
 

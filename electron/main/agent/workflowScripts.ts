@@ -48,6 +48,24 @@ interface StoredTriggerPayload {
 }
 
 export const MAX_SAVED_SCRIPT_FAILURES = 2;
+const WF_SLUG_PREFIX = "wf:";
+const PROMPT_SLUG_PREFIX = "prompt:";
+
+function toWorkflowDbSlug(slug: string): string {
+  return slug.startsWith(WF_SLUG_PREFIX) ? slug : `${WF_SLUG_PREFIX}${slug}`;
+}
+
+function fromWorkflowDbSlug(dbSlug: string): string {
+  return dbSlug.startsWith(WF_SLUG_PREFIX) ? dbSlug.slice(WF_SLUG_PREFIX.length) : dbSlug;
+}
+
+function toPromptDbSlug(slug: string): string {
+  return slug.startsWith(PROMPT_SLUG_PREFIX) ? slug : `${PROMPT_SLUG_PREFIX}${slug}`;
+}
+
+function fromPromptDbSlug(dbSlug: string): string {
+  return dbSlug.startsWith(PROMPT_SLUG_PREFIX) ? dbSlug.slice(PROMPT_SLUG_PREFIX.length) : dbSlug;
+}
 
 export function normalizeWorkflowSlug(raw: string): string {
   return raw
@@ -77,7 +95,7 @@ export class WorkflowScriptsStore {
 
   constructor(opts: { database?: VizzardDatabasePort; ownerId?: string } = {}) {
     this.database = opts.database;
-    this.ownerId = opts.ownerId ?? "owner-default";
+    this.ownerId = opts.ownerId ?? "owner-local";
   }
 
   private hasDb(): boolean {
@@ -121,7 +139,9 @@ export class WorkflowScriptsStore {
       return next;
     }
 
+    const dbSlug = toWorkflowDbSlug(slug);
     const triggersJson = JSON.stringify({
+      kind: "script",
       domain,
       code,
       runCount: 0,
@@ -129,15 +149,18 @@ export class WorkflowScriptsStore {
 
     const existing = this.database!.primary.get<{
       id: string;
+      slug: string;
       version: number;
       triggers_json: string;
       last_used_at: string | null;
     }>(
-      `SELECT id, version, triggers_json, last_used_at
+      `SELECT id, slug, version, triggers_json, last_used_at
          FROM learned_skills
-        WHERE owner_id = ? AND slug = ?
+        WHERE owner_id = ? AND (slug = ? OR slug = ?)
+          AND COALESCE(json_extract(triggers_json, '$.kind'), 'script') = 'script'
         LIMIT 1`,
       this.ownerId,
+      dbSlug,
       slug,
     );
 
@@ -150,6 +173,7 @@ export class WorkflowScriptsStore {
       }
       const nextVersion = existing.version + 1;
       const mergedTriggers = JSON.stringify({
+        kind: "script",
         domain,
         code,
         runCount: prevRunCount,
@@ -157,7 +181,8 @@ export class WorkflowScriptsStore {
       this.database!.transactionSync((tx) => {
         tx.run(
           `UPDATE learned_skills
-              SET title = ?,
+              SET slug = ?,
+                  title = ?,
                   instructions = ?,
                   triggers_json = ?,
                   version = ?,
@@ -165,6 +190,7 @@ export class WorkflowScriptsStore {
                   consecutive_failures = 0,
                   updated_at = ?
             WHERE id = ?`,
+          dbSlug,
           name,
           description,
           mergedTriggers,
@@ -196,7 +222,7 @@ export class WorkflowScriptsStore {
          VALUES (?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)`,
         id,
         this.ownerId,
-        slug,
+        dbSlug,
         name,
         description,
         triggersJson,
@@ -250,10 +276,10 @@ export class WorkflowScriptsStore {
         } catch {
           meta = {};
         }
-        if (!meta.code) continue;
+        if (!meta.code || (meta.kind && meta.kind !== "script")) continue;
         items.push({
           id: row.id,
-          slug: row.slug,
+          slug: fromWorkflowDbSlug(row.slug),
           name: row.title,
           domain: normalizeDomainPattern(meta.domain),
           description: row.instructions,
@@ -348,6 +374,7 @@ export class WorkflowScriptsStore {
     }
 
     const mergedTriggers = JSON.stringify({
+      kind: "script",
       domain: script.domain,
       code: script.code,
       runCount: nextRuns,
@@ -431,6 +458,7 @@ export class WorkflowScriptsStore {
       return next;
     }
 
+    const dbSlug = toPromptDbSlug(slug);
     const existing = this.database!.primary.get<{
       id: string;
       version: number;
@@ -438,9 +466,11 @@ export class WorkflowScriptsStore {
     }>(
       `SELECT id, version, triggers_json
          FROM learned_skills
-        WHERE owner_id = ? AND slug = ?
+        WHERE owner_id = ? AND (slug = ? OR slug = ?)
+          AND json_extract(triggers_json, '$.kind') = 'prompt_skill'
         LIMIT 1`,
       this.ownerId,
+      dbSlug,
       slug,
     );
 
@@ -463,7 +493,8 @@ export class WorkflowScriptsStore {
       this.database!.transactionSync((tx) => {
         tx.run(
           `UPDATE learned_skills
-              SET title = ?,
+              SET slug = ?,
+                  title = ?,
                   instructions = ?,
                   triggers_json = ?,
                   version = ?,
@@ -471,6 +502,7 @@ export class WorkflowScriptsStore {
                   consecutive_failures = 0,
                   updated_at = ?
             WHERE id = ?`,
+          dbSlug,
           name,
           description,
           triggersJson,
@@ -511,7 +543,7 @@ export class WorkflowScriptsStore {
          VALUES (?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)`,
         id,
         this.ownerId,
-        slug,
+        dbSlug,
         name,
         description,
         triggersJson,
@@ -565,7 +597,7 @@ export class WorkflowScriptsStore {
         if (meta.kind !== "prompt_skill" || !meta.promptTemplate || !meta.command) continue;
         items.push({
           id: row.id,
-          slug: row.slug,
+          slug: fromPromptDbSlug(row.slug),
           command: meta.command,
           name: row.title,
           description: row.instructions,
@@ -626,17 +658,24 @@ export class WorkflowScriptsStore {
       }
       return removed;
     }
+    const norm = normalizeWorkflowSlug(clean);
+    const skillSlug = `skill_${norm}`;
     this.database!.transactionSync((tx) => {
       const res = tx.run(
         `UPDATE learned_skills
             SET status = 'disabled',
                 updated_at = ?
-          WHERE owner_id = ? AND (id = ? OR slug = ? OR slug = ?)`,
+          WHERE owner_id = ?
+            AND COALESCE(json_extract(triggers_json, '$.kind'), 'script') IN ('script', 'prompt_skill')
+            AND (id = ? OR slug = ? OR slug = ? OR slug = ? OR slug = ? OR slug = ?)`,
         new Date().toISOString(),
         this.ownerId,
         clean,
         clean,
-        `skill_${normalizeWorkflowSlug(clean)}`,
+        toWorkflowDbSlug(norm),
+        toPromptDbSlug(skillSlug),
+        toPromptDbSlug(clean),
+        skillSlug,
       );
       removed = res.changes > 0;
     });

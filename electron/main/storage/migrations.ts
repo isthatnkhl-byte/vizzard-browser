@@ -1114,6 +1114,146 @@ const MIGRATIONS: readonly DatabaseMigration[] = [
         ON memory_entries(owner_id, archived_at, updated_at DESC);
     `,
   },
+  {
+    version: 11,
+    name: "task_journal_dag",
+    sql: `
+      CREATE TABLE IF NOT EXISTS journal_runs (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','done','partial','cancelled')),
+        active_step_id TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE INDEX IF NOT EXISTS journal_runs_session_idx
+        ON journal_runs(owner_id, session_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS journal_steps (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES journal_runs(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed','unfinished','blocked')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_retries INTEGER NOT NULL DEFAULT 3,
+        folded_summary TEXT,
+        last_error TEXT,
+        artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+        started_at TEXT,
+        completed_at TEXT,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE INDEX IF NOT EXISTS journal_steps_run_seq_idx
+        ON journal_steps(run_id, seq ASC);
+    `,
+  },
+  {
+    version: 12,
+    name: "memory_vectors_rag",
+    sql: `
+      CREATE TABLE IF NOT EXISTS memory_vectors (
+        entry_id TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        dims INTEGER NOT NULL,
+        scale REAL NOT NULL,
+        vec_blob BLOB NOT NULL,
+        content_hash TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        PRIMARY KEY (owner_id, entry_id)
+      );
+      CREATE INDEX IF NOT EXISTS memory_vectors_owner_idx
+        ON memory_vectors(owner_id, updated_at DESC);
+    `,
+  },
+  {
+    version: 13,
+    name: "temporal_knowledge_graph",
+    sql: `
+      CREATE TABLE IF NOT EXISTS kg_entities (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        canonical_key TEXT NOT NULL,
+        type TEXT NOT NULL DEFAULT 'concept',
+        name TEXT NOT NULL,
+        summary TEXT,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        UNIQUE(owner_id, canonical_key)
+      );
+      CREATE INDEX IF NOT EXISTS kg_entities_owner_idx
+        ON kg_entities(owner_id, canonical_key);
+
+      CREATE TABLE IF NOT EXISTS kg_edges (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        src_id TEXT NOT NULL REFERENCES kg_entities(id) ON DELETE CASCADE,
+        rel TEXT NOT NULL,
+        dst_id TEXT NOT NULL REFERENCES kg_entities(id) ON DELETE CASCADE,
+        confidence REAL NOT NULL DEFAULT 0.9,
+        valid_from TEXT NOT NULL,
+        valid_to TEXT,
+        source_entry_id TEXT,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE INDEX IF NOT EXISTS kg_edges_owner_src_idx
+        ON kg_edges(owner_id, src_id, valid_to);
+      CREATE INDEX IF NOT EXISTS kg_edges_owner_dst_idx
+        ON kg_edges(owner_id, dst_id, valid_to);
+      CREATE INDEX IF NOT EXISTS kg_edges_source_entry_idx
+        ON kg_edges(owner_id, source_entry_id);
+    `,
+  },
+  {
+    version: 14,
+    name: "unify_owner_id_and_kg_provenance",
+    sql: `
+      ALTER TABLE kg_edges ADD COLUMN source_entry_ids_json TEXT NOT NULL DEFAULT '[]';
+      UPDATE kg_edges
+        SET source_entry_ids_json = CASE
+          WHEN source_entry_id IS NOT NULL AND source_entry_id != '' THEN json_array(source_entry_id)
+          ELSE '[]'
+        END
+        WHERE source_entry_ids_json = '[]';
+      UPDATE OR IGNORE memory_vectors SET owner_id = 'owner-local' WHERE owner_id = 'local-owner';
+      UPDATE OR IGNORE kg_entities SET owner_id = 'owner-local' WHERE owner_id = 'local-owner';
+      UPDATE OR IGNORE kg_edges SET owner_id = 'owner-local' WHERE owner_id = 'local-owner';
+    `,
+  },
+  {
+    version: 15,
+    name: "namespace_learned_skills_slugs",
+    sql: `
+      UPDATE OR IGNORE learned_skills
+        SET slug = 'proc:' || slug
+        WHERE json_extract(triggers_json, '$.kind') = 'procedure'
+          AND slug NOT LIKE 'proc:%';
+      UPDATE OR IGNORE learned_skills
+        SET slug = 'recipe:' || slug
+        WHERE json_extract(triggers_json, '$.kind') = 'semantic_recipe'
+          AND slug NOT LIKE 'recipe:%';
+      UPDATE OR IGNORE learned_skills
+        SET slug = 'prompt:' || slug
+        WHERE json_extract(triggers_json, '$.kind') = 'prompt_skill'
+          AND slug NOT LIKE 'prompt:%';
+      UPDATE OR IGNORE learned_skills
+        SET slug = 'wf:' || slug
+        WHERE COALESCE(json_extract(triggers_json, '$.kind'), 'script') = 'script'
+          AND slug NOT LIKE 'wf:%'
+          AND slug NOT LIKE 'proc:%'
+          AND slug NOT LIKE 'recipe:%'
+          AND slug NOT LIKE 'prompt:%';
+      UPDATE OR IGNORE learned_skills
+        SET owner_id = 'owner-local'
+        WHERE owner_id IN ('local-owner', 'owner-default');
+      DELETE FROM learned_skills
+        WHERE owner_id IN ('local-owner', 'owner-default');
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

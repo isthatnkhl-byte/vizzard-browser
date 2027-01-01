@@ -181,26 +181,31 @@ afterEach(() => {
   }
 });
 
-describe("Workspace Persistence, Un-deletable General & Favorites", () => {
-  it("never allows deleting ws-general and restores it if missing on disk", () => {
+describe("Workspace Persistence, General Deletion & Favorites", () => {
+  it("allows deleting ws-general when another workspace exists, prevents deleting the last workspace, and restores if empty on disk", () => {
     const dir = makeTempDir();
     const store1 = new AppStore(dir);
 
-    expect(store1.deleteWorkspace("ws-general")).toEqual({ ok: false, newActiveId: null });
-    expect(store1.getWorkspaces().workspaces.some((w) => w.id === "ws-general")).toBe(true);
+    // Deleting ws-general succeeds when another workspace exists
+    const delRes = store1.deleteWorkspace("ws-general");
+    expect(delRes.ok).toBe(true);
+    expect(delRes.newActiveId).toBeTruthy();
+    expect(store1.getWorkspaces().workspaces.some((w) => w.id === "ws-general")).toBe(false);
 
-    // Simulate persisted DB state where ws-general was removed
+    // Deleting down to 1 workspace leaves the last workspace undeletable
+    while (store1.getWorkspaces().workspaces.length > 1) {
+      const target = store1.getWorkspaces().workspaces[0].id;
+      expect(store1.deleteWorkspace(target).ok).toBe(true);
+    }
+    const lastWs = store1.getWorkspaces().workspaces[0].id;
+    expect(store1.deleteWorkspace(lastWs)).toEqual({ ok: false, newActiveId: null });
+
+    // Simulate persisted DB state where workspaces array is completely empty
     store1.flushSync();
     const db = openVizzardDatabase({ dataDir: dir });
-    const row = db.primary.get<{ payload_json: string }>(
-      "SELECT payload_json FROM browser_store_domains WHERE domain_key = 'workspaces'",
-    );
-    const filtered = (JSON.parse(row!.payload_json) as Array<{ id: string }>).filter(
-      (w) => w.id !== "ws-general",
-    );
     db.primary.run(
       "UPDATE browser_store_domains SET payload_json = ? WHERE domain_key = 'workspaces'",
-      JSON.stringify(filtered),
+      JSON.stringify([]),
     );
     db.close();
 

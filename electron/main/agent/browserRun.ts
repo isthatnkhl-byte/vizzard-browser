@@ -1,4 +1,8 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { BrowserTargetChangedError } from "../browser/cdpSession";
 
@@ -144,6 +148,7 @@ export interface BrowserRunOptions {
   maxSteps?: number;
   timeoutMs?: number;
   maxOutputChars?: number;
+  runner?: "auto" | "electron-renderer" | "node-child";
 }
 
 export interface BrowserRunPauseReport {
@@ -751,6 +756,213 @@ function formatActionCount(count: number): string {
   return `${count} ${count === 1 ? "action" : "actions"}`;
 }
 
+const localRequire = typeof require === "function" ? require : createRequire(__filename);
+const configuredSandboxSessions = new WeakSet<object>();
+const allowedSandboxMainFrameUrls = new Set<string>();
+
+export function resolveTabRunSandboxPreloadPath(): string {
+  const candidates = [
+    path.join(__dirname, "../../preload/tabRunSandboxPreload.js"),
+    path.resolve(__dirname, "../../../dist-electron/electron/preload/tabRunSandboxPreload.js"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0]!;
+}
+
+interface ElectronSandboxRuntime {
+  app: { isReady?: () => boolean };
+  BrowserWindow: new (opts: Record<string, unknown>) => {
+    isDestroyed: () => boolean;
+    destroy: () => void;
+    loadURL: (url: string) => Promise<void>;
+    webContents: {
+      id: number;
+      isDestroyed: () => boolean;
+      setAudioMuted?: (muted: boolean) => void;
+      setWindowOpenHandler?: (handler: () => { action: "deny" }) => void;
+      on: (event: string, listener: (...args: unknown[]) => void) => void;
+      executeJavaScript: (code: string, userGesture?: boolean) => Promise<unknown>;
+      forcefullyCrashRenderer?: () => void;
+      ipc: {
+        handle: (
+          channel: string,
+          listener: (
+            event: { sender: { id: number } },
+            payload: unknown,
+          ) => Promise<unknown> | unknown,
+        ) => void;
+        removeHandler: (channel: string) => void;
+        on: (
+          channel: string,
+          listener: (event: { sender: { id: number } }, payload: unknown) => void,
+        ) => void;
+        removeAllListeners: (channel: string) => void;
+      };
+    };
+  };
+  session: {
+    fromPartition: (partition: string) => {
+      webRequest: {
+        onBeforeRequest: (
+          listener: (
+            details: { url: string; resourceType: string },
+            callback: (resp: { cancel: boolean }) => void,
+          ) => void,
+        ) => void;
+      };
+      setPermissionRequestHandler: (
+        handler: (wc: unknown, permission: string, callback: (allow: boolean) => void) => void,
+      ) => void;
+      setPermissionCheckHandler: (handler: () => boolean) => void;
+    };
+  };
+}
+
+function tryLoadElectronSandboxRuntime(): ElectronSandboxRuntime | null {
+  if (!process.versions.electron) return null;
+  try {
+    const mod = localRequire("electron") as Partial<ElectronSandboxRuntime> | string;
+    if (
+      !mod ||
+      typeof mod !== "object" ||
+      typeof mod.BrowserWindow !== "function" ||
+      typeof mod.session?.fromPartition !== "function" ||
+      mod.app?.isReady?.() !== true
+    ) {
+      return null;
+    }
+    return mod as ElectronSandboxRuntime;
+  } catch {
+    return null;
+  }
+}
+
+export function buildRendererSandboxRunnerSource(code: string, claimToken: string): string {
+  return `(async function() {
+  const claimFn = globalThis.__vizzardTabRunClaim;
+  if (typeof claimFn !== "function") {
+    return { type: "error", message: "tab_run sandbox preload bridge is unavailable." };
+  }
+  const rpc = claimFn(${JSON.stringify(claimToken)});
+  try {
+    Object.defineProperty(globalThis, "fetch", { value: undefined, writable: false, configurable: false });
+  } catch {}
+  try {
+    Object.defineProperty(globalThis, "WebSocket", { value: undefined, writable: false, configurable: false });
+  } catch {}
+  function safeString(value) {
+    if (value === undefined) return "";
+    if (typeof value === "string") return value;
+    try {
+      const json = JSON.stringify(value, null, 2);
+      if (typeof json === "string") return json;
+    } catch {}
+    try {
+      return String(value);
+    } catch {
+      return "[unserializable]";
+    }
+  }
+  function makeArgs() {
+    var out = [];
+    for (var i = 0; i < arguments.length; i++) out.push(arguments[i]);
+    return out;
+  }
+  function formatLog() {
+    var parts = [];
+    for (var i = 0; i < arguments.length; i++) parts.push(safeString(arguments[i]));
+    return parts.join(" ").slice(0, 4000);
+  }
+  async function callMethod(method, args) {
+    let serializedArgs;
+    let finalArgs = args;
+    if (method === "evaluate" && typeof args[0] === "function") {
+      const fnSrc = Function.prototype.toString.call(args[0]);
+      const callArgs = [];
+      for (let i = 1; i < args.length; i++) {
+        callArgs.push(args[i] === undefined ? "undefined" : JSON.stringify(args[i]));
+      }
+      finalArgs = ["(" + fnSrc + ")(" + callArgs.join(", ") + ")"];
+    }
+    serializedArgs = JSON.stringify(finalArgs);
+    const resp = await rpc.invoke(String(method), serializedArgs);
+    if (!resp || !resp.ok) {
+      throw new Error(resp && typeof resp.error === "string" ? resp.error : "Browser action failed.");
+    }
+    return resp.raw === undefined ? undefined : JSON.parse(String(resp.raw));
+  }
+  const methods = ${JSON.stringify(BROWSER_RUN_PAGE_METHODS)};
+  const page = Object.create(null);
+  for (let i = 0; i < methods.length; i++) {
+    const name = methods[i];
+    page[name] = function() {
+      return callMethod(name, makeArgs.apply(null, arguments));
+    };
+  }
+  Object.freeze(page);
+  const consoleObj = Object.freeze({
+    log: function() { rpc.log(formatLog.apply(null, arguments)); },
+    warn: function() { rpc.log(formatLog.apply(null, arguments)); },
+    error: function() { rpc.log(formatLog.apply(null, arguments)); },
+  });
+  const blockedGlobals = new Set([
+    "document",
+    "window",
+    "self",
+    "frames",
+    "parent",
+    "top",
+    "navigator",
+    "location",
+    "history",
+    "localStorage",
+    "sessionStorage",
+    "indexedDB",
+    "caches",
+    "XMLHttpRequest",
+    "EventSource",
+    "Worker",
+    "SharedWorker",
+    "BroadcastChannel",
+    "__vizzardTabRunClaim"
+  ]);
+  const scope = new Proxy(Object.create(null), {
+    has(_target, prop) {
+      if (prop === Symbol.unscopables) return false;
+      return prop === "page" || prop === "console" || blockedGlobals.has(prop);
+    },
+    get(_target, prop) {
+      if (prop === Symbol.unscopables) return undefined;
+      if (prop === "page") return page;
+      if (prop === "console") return consoleObj;
+      if (typeof prop === "string" && blockedGlobals.has(prop)) {
+        throw new ReferenceError(prop + " is not defined");
+      }
+      return undefined;
+    },
+    set(_target, prop) {
+      throw new TypeError("Cannot assign to sandbox global " + String(prop));
+    }
+  });
+  try {
+    let value;
+    with (scope) {
+      value = await (async () => {
+${code}
+      })();
+    }
+    const hasResult = value !== undefined;
+    const result = hasResult ? safeString(value) : "";
+    return { type: "done", result, hasResult };
+  } catch (error) {
+    const message = error && typeof error.message === "string" ? error.message : safeString(error);
+    return { type: "error", message };
+  }
+})()`;
+}
+
 /**
  * Executes an agent multi-step JS snippet inside an isolated child Node/Electron process
  * with `--permission`, `--disallow-code-generation-from-strings`, disabled sockets/fetch,
@@ -951,11 +1163,18 @@ export async function runBrowserScript(
     return result;
   };
 
+  const electronRuntime =
+    options.runner === "node-child" ? null : tryLoadElectronSandboxRuntime();
+  if (options.runner === "electron-renderer" && !electronRuntime) {
+    throw new Error("Electron renderer sandbox requested, but Electron runtime is not ready.");
+  }
+
   let logs: string[] = [];
   let stderrSnippet = "";
   let serialized = "";
   let hasResult = false;
   let child: ChildProcessByStdio<Writable, Readable, Readable> | undefined;
+  let terminateSandbox = () => {};
   let timer: ReturnType<typeof setTimeout> | undefined;
   let runFailure:
     | { kind: "timeout" }
@@ -966,6 +1185,7 @@ export async function runBrowserScript(
     | undefined;
 
   const terminateChild = () => {
+    terminateSandbox();
     const current = child;
     child = undefined;
     if (!current) return;
@@ -978,163 +1198,364 @@ export async function runBrowserScript(
   };
 
   try {
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        controller.signal.removeEventListener("abort", onAbort);
-        resolve();
-      };
+    if (electronRuntime) {
+      const preloadPath = resolveTabRunSandboxPreloadPath();
+      if (!fs.existsSync(preloadPath)) {
+        throw new Error(`tab_run sandbox preload is missing at ${preloadPath}.`);
+      }
+      const ses = electronRuntime.session.fromPartition("vizzard-tab-run-sandbox");
+      if (!configuredSandboxSessions.has(ses)) {
+        configuredSandboxSessions.add(ses);
+        ses.webRequest.onBeforeRequest((details, callback) => {
+          if (
+            details.resourceType === "mainFrame" &&
+            allowedSandboxMainFrameUrls.has(details.url)
+          ) {
+            callback({ cancel: false });
+            return;
+          }
+          callback({ cancel: true });
+        });
+        ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+        ses.setPermissionCheckHandler(() => false);
+      }
 
-      const onAbort = () => {
-        terminateChild();
-        if (!paused) {
-          if (timedOut) runFailure ??= { kind: "timeout" };
-          else runFailure ??= { kind: "abort", reason: controller.signal.reason };
-        }
-        finish();
-      };
+      const nonce = crypto.randomBytes(16).toString("hex");
+      const claimToken = crypto.randomBytes(32).toString("hex");
+      const sandboxHtmlUrl =
+        "data:text/html;charset=utf-8," +
+        encodeURIComponent(
+          `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none';"><!--${nonce}-->`,
+        );
+      allowedSandboxMainFrameUrls.add(sandboxHtmlUrl);
 
-      controller.signal.addEventListener("abort", onAbort, { once: true });
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let sandboxWin: InstanceType<ElectronSandboxRuntime["BrowserWindow"]> | undefined;
 
-      timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort(new Error(`tab_run timed out after ${scriptTimeoutMs / 1000}s.`));
-      }, scriptTimeoutMs);
-
-      child = spawn(
-        process.execPath,
-        [
-          "--permission",
-          "--disallow-code-generation-from-strings",
-          "--max-old-space-size=64",
-          "-e",
-          SANDBOX_WORKER_SOURCE,
-        ],
-        { env, stdio: ["pipe", "pipe", "pipe"] },
-      );
-
-      child.stderr.setEncoding("utf8");
-      child.stderr.on("data", (chunk: string) => {
-        if (stderrSnippet.length < 2_000) {
-          stderrSnippet = (stderrSnippet + chunk).slice(0, 2_000);
-        }
-      });
-
-      const sendToChild = (msg: Record<string, unknown>) => {
-        if (settled || !child || child.stdin.destroyed) return;
-        try {
-          child.stdin.write(`${JSON.stringify(msg)}\n`);
-        } catch {
-          // Child closed stdin
-        }
-      };
-
-      const stdoutLines: string[] = [];
-      let stdoutBuffer = "";
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", (chunk: string) => {
-        stdoutBuffer += chunk;
-        for (let end = stdoutBuffer.indexOf("\n"); end >= 0; end = stdoutBuffer.indexOf("\n")) {
-          const line = stdoutBuffer.slice(0, end);
-          stdoutBuffer = stdoutBuffer.slice(end + 1);
-          if (line) stdoutLines.push(line);
-        }
-        const pendingCalls: WorkerRequest[] = [];
-        let terminal: WorkerDone | WorkerError | undefined;
-        for (const line of stdoutLines.splice(0)) {
-          let msg: WorkerMessage;
+        const cleanupWin = (forceCrash = false) => {
+          allowedSandboxMainFrameUrls.delete(sandboxHtmlUrl);
+          const win = sandboxWin;
+          sandboxWin = undefined;
+          if (!win) return;
           try {
-            msg = JSON.parse(line) as WorkerMessage;
+            if (!win.isDestroyed()) {
+              if (!win.webContents.isDestroyed()) {
+                win.webContents.ipc.removeHandler("vizzard:tab-run-call");
+                win.webContents.ipc.removeAllListeners("vizzard:tab-run-log");
+                if (forceCrash) {
+                  win.webContents.forcefullyCrashRenderer?.();
+                }
+              }
+              win.destroy();
+            }
           } catch {
-            continue;
+            // Ignore cleanup errors on destroyed sandbox window
           }
-          if (msg.type === "done" || msg.type === "error") {
-            terminal = msg;
-            break;
+        };
+
+        terminateSandbox = () => cleanupWin(true);
+
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          controller.signal.removeEventListener("abort", onAbort);
+          cleanupWin(Boolean(timedOut || controller.signal.aborted));
+          resolve();
+        };
+
+        const onAbort = () => {
+          if (!paused) {
+            if (timedOut) runFailure ??= { kind: "timeout" };
+            else runFailure ??= { kind: "abort", reason: controller.signal.reason };
           }
-          if (msg.type === "call") pendingCalls.push(msg);
-        }
-        if (terminal) {
-          if (terminal.type === "done") {
+          finish();
+        };
+
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort(new Error(`tab_run timed out after ${scriptTimeoutMs / 1000}s.`));
+        }, scriptTimeoutMs);
+
+        void (async () => {
+          try {
+            sandboxWin = new electronRuntime.BrowserWindow({
+              show: false,
+              width: 320,
+              height: 240,
+              webPreferences: {
+                sandbox: true,
+                contextIsolation: true,
+                nodeIntegration: false,
+                webSecurity: true,
+                backgroundThrottling: false,
+                session: ses,
+                preload: preloadPath,
+              },
+            });
+            const wc = sandboxWin.webContents;
+            const ownerWcId = wc.id;
+            wc.setAudioMuted?.(true);
+            wc.setWindowOpenHandler?.(() => ({ action: "deny" }));
+            wc.on("will-navigate", (ev: unknown) => {
+              (ev as { preventDefault?: () => void })?.preventDefault?.();
+            });
+            wc.on("render-process-gone", (_ev: unknown, details: unknown) => {
+              if (settled) return;
+              const reason =
+                (details as { reason?: string } | null)?.reason ?? "renderer-gone";
+              if (!paused) {
+                if (timedOut) runFailure ??= { kind: "timeout" };
+                else runFailure ??= { kind: "worker", error: new Error(`tab_run sandbox exited (${reason}).`) };
+              }
+              finish();
+            });
+
+            wc.ipc.on("vizzard:tab-run-log", (event: { sender: { id: number } }, rawPayload: unknown) => {
+              if (settled || event.sender.id !== ownerWcId) return;
+              const payload = rawPayload as { token?: string; line?: string } | null;
+              if (!payload || payload.token !== claimToken) return;
+              if (logs.length < BROWSER_RUN_MAX_CONSOLE_LOGS && typeof payload.line === "string") {
+                logs.push(payload.line.slice(0, 4000));
+              }
+            });
+
+            wc.ipc.handle("vizzard:tab-run-call", async (event: { sender: { id: number } }, rawPayload: unknown) => {
+              if (settled || event.sender.id !== ownerWcId) {
+                return { ok: false, error: "Sandbox session closed." };
+              }
+              const payload = rawPayload as {
+                token?: string;
+                method?: string;
+                argsJson?: string;
+              } | null;
+              if (!payload || payload.token !== claimToken) {
+                return { ok: false, error: "Invalid tab_run capability token." };
+              }
+              let args: unknown[] = [];
+              try {
+                const parsed = JSON.parse(
+                  typeof payload.argsJson === "string" ? payload.argsJson : "[]",
+                );
+                if (Array.isArray(parsed)) args = parsed;
+              } catch {
+                args = [];
+              }
+              try {
+                const value = await executeMethod(
+                  typeof payload.method === "string" ? payload.method : "",
+                  args,
+                );
+                return {
+                  ok: true,
+                  raw: value === undefined ? undefined : JSON.stringify(value),
+                };
+              } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                return { ok: false, error: message };
+              }
+            });
+
+            await sandboxWin.loadURL(sandboxHtmlUrl);
+            if (settled) return;
+
+            const runnerSource = buildRendererSandboxRunnerSource(code, claimToken);
+            const outcome = (await wc.executeJavaScript(runnerSource, false)) as
+              | { type: "done"; result: string; hasResult: boolean }
+              | { type: "error"; message: string }
+              | undefined;
+            if (settled) return;
+
+            if (outcome?.type === "done") {
+              serialized = outcome.result;
+              hasResult = outcome.hasResult;
+              finish();
+              return;
+            }
+            const errMessage =
+              outcome?.type === "error"
+                ? outcome.message
+                : "tab_run sandbox failed without returning a result.";
+            if (!paused) {
+              runFailure ??= { kind: "script", message: errMessage };
+              if (!controller.signal.aborted) controller.abort(new Error(errMessage));
+            }
+            finish();
+          } catch (err) {
+            if (!settled && !paused) {
+              if (timedOut) runFailure ??= { kind: "timeout" };
+              else if (controller.signal.aborted) {
+                runFailure ??= { kind: "abort", reason: controller.signal.reason };
+              } else {
+                runFailure ??= { kind: "worker", error: err };
+                controller.abort(err);
+              }
+            }
+            finish();
+          }
+        })();
+      });
+    } else {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          controller.signal.removeEventListener("abort", onAbort);
+          resolve();
+        };
+
+        const onAbort = () => {
+          terminateChild();
+          if (!paused) {
+            if (timedOut) runFailure ??= { kind: "timeout" };
+            else runFailure ??= { kind: "abort", reason: controller.signal.reason };
+          }
+          finish();
+        };
+
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort(new Error(`tab_run timed out after ${scriptTimeoutMs / 1000}s.`));
+        }, scriptTimeoutMs);
+
+        child = spawn(
+          process.execPath,
+          [
+            "--permission",
+            "--disallow-code-generation-from-strings",
+            "--max-old-space-size=64",
+            "-e",
+            SANDBOX_WORKER_SOURCE,
+          ],
+          { env, stdio: ["pipe", "pipe", "pipe"] },
+        );
+
+        child.stderr.setEncoding("utf8");
+        child.stderr.on("data", (chunk: string) => {
+          if (stderrSnippet.length < 2_000) {
+            stderrSnippet = (stderrSnippet + chunk).slice(0, 2_000);
+          }
+        });
+
+        const sendToChild = (msg: Record<string, unknown>) => {
+          if (settled || !child || child.stdin.destroyed) return;
+          try {
+            child.stdin.write(`${JSON.stringify(msg)}\n`);
+          } catch {
+            // Child closed stdin
+          }
+        };
+
+        const stdoutLines: string[] = [];
+        let stdoutBuffer = "";
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          stdoutBuffer += chunk;
+          for (let end = stdoutBuffer.indexOf("\n"); end >= 0; end = stdoutBuffer.indexOf("\n")) {
+            const line = stdoutBuffer.slice(0, end);
+            stdoutBuffer = stdoutBuffer.slice(end + 1);
+            if (line) stdoutLines.push(line);
+          }
+          const pendingCalls: WorkerRequest[] = [];
+          let terminal: WorkerDone | WorkerError | undefined;
+          for (const line of stdoutLines.splice(0)) {
+            let msg: WorkerMessage;
+            try {
+              msg = JSON.parse(line) as WorkerMessage;
+            } catch {
+              continue;
+            }
+            if (msg.type === "done" || msg.type === "error") {
+              terminal = msg;
+              break;
+            }
+            if (msg.type === "call") pendingCalls.push(msg);
+          }
+          if (terminal) {
+            if (terminal.type === "done") {
+              logs = terminal.logs;
+              serialized = terminal.result;
+              hasResult = terminal.hasResult;
+              finish();
+              return;
+            }
             logs = terminal.logs;
-            serialized = terminal.result;
-            hasResult = terminal.hasResult;
+            runFailure ??= { kind: "script", message: terminal.message };
+            if (!controller.signal.aborted) controller.abort(new Error(terminal.message));
             finish();
             return;
           }
-          logs = terminal.logs;
-          runFailure ??= { kind: "script", message: terminal.message };
-          if (!controller.signal.aborted) controller.abort(new Error(terminal.message));
+          for (const msg of pendingCalls) {
+            void executeMethod(msg.method, msg.args).then(
+              (value) => {
+                sendToChild({ id: msg.id, ok: true, value });
+              },
+              (error: unknown) => {
+                const message = error instanceof Error ? error.message : String(error);
+                sendToChild({ id: msg.id, ok: false, error: message });
+              },
+            );
+          }
+        });
+
+        child.stdin.on("error", () => {});
+
+        child.on("error", (error) => {
+          runFailure ??= { kind: "worker", error };
+          if (!controller.signal.aborted) controller.abort(error);
           finish();
-          return;
-        }
-        for (const msg of pendingCalls) {
-          void executeMethod(msg.method, msg.args).then(
-            (value) => {
-              sendToChild({ id: msg.id, ok: true, value });
-            },
-            (error: unknown) => {
-              const message = error instanceof Error ? error.message : String(error);
-              sendToChild({ id: msg.id, ok: false, error: message });
-            },
-          );
-        }
-      });
+        });
 
-      child.stdin.on("error", () => {});
-
-      child.on("error", (error) => {
-        runFailure ??= { kind: "worker", error };
-        if (!controller.signal.aborted) controller.abort(error);
-        finish();
-      });
-
-      child.on("close", (exitCode, exitSignal) => {
-        if (settled) return;
-        const tailLine = stdoutBuffer.trim();
-        stdoutBuffer = "";
-        if (tailLine) {
-          try {
-            const tailMsg = JSON.parse(tailLine) as WorkerMessage;
-            if (tailMsg.type === "done") {
-              logs = tailMsg.logs;
-              serialized = tailMsg.result;
-              hasResult = tailMsg.hasResult;
-              finish();
-              return;
+        child.on("close", (exitCode, exitSignal) => {
+          if (settled) return;
+          const tailLine = stdoutBuffer.trim();
+          stdoutBuffer = "";
+          if (tailLine) {
+            try {
+              const tailMsg = JSON.parse(tailLine) as WorkerMessage;
+              if (tailMsg.type === "done") {
+                logs = tailMsg.logs;
+                serialized = tailMsg.result;
+                hasResult = tailMsg.hasResult;
+                finish();
+                return;
+              }
+              if (tailMsg.type === "error") {
+                logs = tailMsg.logs;
+                runFailure ??= { kind: "script", message: tailMsg.message };
+                if (!controller.signal.aborted) controller.abort(new Error(tailMsg.message));
+                finish();
+                return;
+              }
+            } catch {
+              // Ignore non-JSON trailing output
             }
-            if (tailMsg.type === "error") {
-              logs = tailMsg.logs;
-              runFailure ??= { kind: "script", message: tailMsg.message };
-              if (!controller.signal.aborted) controller.abort(new Error(tailMsg.message));
-              finish();
-              return;
+          }
+          if (!paused) {
+            if (timedOut) runFailure ??= { kind: "timeout" };
+            else runFailure ??= { kind: "exit", exitCode, signal: exitSignal };
+            const detail = exitSignal
+              ? `signal ${exitSignal}`
+              : `exit code ${exitCode ?? "unknown"}`;
+            const errDetail = stderrSnippet.trim()
+              ? ` (${stderrSnippet.trim().slice(0, 400)})`
+              : "";
+            if (!controller.signal.aborted) {
+              controller.abort(new Error(`tab_run exited unexpectedly (${detail})${errDetail}.`));
             }
-          } catch {
-            // Ignore non-JSON trailing output
           }
-        }
-        if (!paused) {
-          if (timedOut) runFailure ??= { kind: "timeout" };
-          else runFailure ??= { kind: "exit", exitCode, signal: exitSignal };
-          const detail = exitSignal
-            ? `signal ${exitSignal}`
-            : `exit code ${exitCode ?? "unknown"}`;
-          const errDetail = stderrSnippet.trim()
-            ? ` (${stderrSnippet.trim().slice(0, 400)})`
-            : "";
-          if (!controller.signal.aborted) {
-            controller.abort(new Error(`tab_run exited unexpectedly (${detail})${errDetail}.`));
-          }
-        }
-        finish();
-      });
+          finish();
+        });
 
-      sendToChild({ type: "start", code });
-    });
+        sendToChild({ type: "start", code });
+      });
+    }
   } finally {
     if (timer) clearTimeout(timer);
     handlers.signal.removeEventListener("abort", onOuterAbort);

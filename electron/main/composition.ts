@@ -5,9 +5,10 @@ import type {
   ChatLoopState,
   UserRequestView,
 } from "../../shared/types";
-import { AiAgentLoop } from "./agent/aiLoop";
+import { AiAgentLoop, resolveAdaptiveWorkerConfig } from "./agent/aiLoop";
+import { isCliAgentProvider } from "./agent/claudeAcpHost";
 import { fetchProviderCatalog, resolveModelSpec, toModelChoice } from "./agent/modelCatalog";
-import { streamProviderTurn, type ConversationTurn } from "./agent/models";
+import { collectStreamedTurn, streamProviderTurn, type ConversationTurn } from "./agent/models";
 import { AgentRateLimiter } from "./agent/rateLimiter";
 import { TaskCoordinator } from "./agent/tasks";
 import { ThreadQueue } from "./agent/threadQueue";
@@ -67,6 +68,16 @@ import { createSqliteModelTraces } from "./storage/traces";
 import { VaultStore } from "./storage/vaultStore";
 import { createKeepOutStore, type KeepOutStore } from "./security/keepOutStore";
 import { MemoryService } from "./memory/memoryService";
+import { createMemoryRecall } from "./memory/memoryRecall";
+import { LearnedSkillsService } from "./memory/learnedSkills";
+import { createProcedureCurator, type ProcedureCurator } from "./memory/procedureCurator";
+import { SemanticRecipesStore } from "./agent/semanticRecipes";
+import { TaskJournalService } from "./agent/taskJournal";
+import { SessionRagStore } from "./agent/sessionRag";
+import { MemoryVectorStore, createAdaptiveEmbeddingProvider } from "./memory/vectorStore";
+import { TemporalKnowledgeGraph } from "./memory/knowledgeGraph";
+import { ActivityMemoryStore } from "./memory/activityMemory";
+import { BUILTIN_AGENT_SKILLS } from "../../shared/agentSkills";
 import { createApprovals, createFailClosedBaselineReview, createTrustGate } from "./trust/trust";
 
 export type ApplicationLifecycleState =
@@ -269,8 +280,16 @@ export interface VizzardApplication<
   readonly trustGate?: TrustGatePort;
   readonly approvals?: ApprovalPort;
   readonly memoryCurator?: MemoryCuratorPort;
-  readonly memoryRecall?: MemoryRecallPort;
+  readonly memoryRecall: MemoryRecallPort;
   readonly memoryService: MemoryService;
+  readonly learnedSkills: LearnedSkillsService;
+  readonly procedureCurator: ProcedureCurator;
+  readonly semanticRecipes: SemanticRecipesStore;
+  readonly taskJournal: TaskJournalService;
+  readonly memoryVectorStore: MemoryVectorStore;
+  readonly knowledgeGraph: TemporalKnowledgeGraph;
+  readonly activityMemory?: ActivityMemoryStore;
+  readonly sessionRag: SessionRagStore;
   readonly artifacts?: ArtifactStorePort;
   readonly objectStore?: PrivateObjectStore;
   readonly localFiles?: LocalFilesPort;
@@ -427,11 +446,147 @@ export function createVizzardApplication<
         })
       : undefined);
   const keepOutStore = overrides.keepOutStore ?? createKeepOutStore({ database });
+  const store = (overrides.store ??
+    new AppStore(options.dataDir, {
+      ephemeral: options.ephemeral,
+      initialSettings: options.initialSettings,
+      database,
+    })) as TStore;
+
+  const hasUsableCuratorAiConfig = (ai: BrowserSettings["ai"] | undefined): boolean => {
+    if (!ai) return false;
+    if (isCliAgentProvider(ai.provider)) return true;
+    if (ai.provider === "ollama") return true;
+    if (ai.provider === "compatible" && Boolean(ai.baseUrl?.trim())) return true;
+    if (Boolean(ai.apiKey?.trim())) return true;
+    if (
+      Array.isArray(ai.backups) &&
+      ai.backups.some(
+        (b) =>
+          isCliAgentProvider(b.provider) ||
+          b.provider === "ollama" ||
+          Boolean(b.apiKey?.trim()) ||
+          (b.provider === "compatible" && Boolean(b.baseUrl?.trim())),
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const defaultMemoryCurator: MemoryCuratorPort = {
+    id: "vizzard-default-curator",
+    get configured(): boolean {
+      if (options.ephemeral || !database) return false;
+      return hasUsableCuratorAiConfig(store.getSettings()?.ai);
+    },
+    async curate(req, signal) {
+      const baseAi = store.getSettings()?.ai;
+      if (!hasUsableCuratorAiConfig(baseAi)) {
+        throw new Error("Memory curator has no configured AI provider.");
+      }
+      const workerAi = resolveAdaptiveWorkerConfig(baseAi, "background");
+      const spec = resolveModelSpec(workerAi);
+      const timeoutSignal = AbortSignal.timeout(20_000);
+      const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+      const reply = await collectStreamedTurn(
+        streamProviderTurn({
+          ai: workerAi,
+          spec,
+          systemText: `${req.instructions}\nRespond strictly with a single valid JSON object and no extra prose.`,
+          turns: [{ role: "user", text: JSON.stringify(req.input) }],
+          tools: [],
+          signal: combinedSignal,
+        }),
+      );
+      const raw = reply.text.trim();
+      const unfenced = raw
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+      const jsonStart = unfenced.indexOf("{");
+      const jsonEnd = unfenced.lastIndexOf("}");
+      const candidate =
+        jsonStart >= 0 && jsonEnd > jsonStart ? unfenced.slice(jsonStart, jsonEnd + 1) : unfenced;
+      return JSON.parse(candidate);
+    },
+  };
+
+  const resolvedCurator =
+    overrides.memoryCurator ?? (options.ephemeral ? undefined : defaultMemoryCurator);
   const memoryService = new MemoryService({
     dataDir: options.dataDir,
     database,
     ephemeral: options.ephemeral,
-    curator: overrides.memoryCurator,
+    curator: resolvedCurator,
+  });
+  const memoryVectorStore = new MemoryVectorStore({
+    database,
+    ownerId: "owner-local",
+    ephemeral: options.ephemeral,
+    embedder: createAdaptiveEmbeddingProvider({
+      getSettings: () => store.getSettings(),
+      enableRemote: false, // Zero-latency local hybrid embeddings by default; remote optional
+    }),
+  });
+  const knowledgeGraph = new TemporalKnowledgeGraph({
+    database,
+    ownerId: "owner-local",
+    ephemeral: options.ephemeral,
+  });
+  if (!options.ephemeral) {
+    memoryService.subscribe((state) => {
+      void memoryVectorStore.syncEntries(state.entries).catch(() => {});
+      try {
+        knowledgeGraph.syncFromMemoryEntries(state.entries);
+      } catch {
+        // Non-fatal graph sync error
+      }
+    });
+  }
+  const sessionRag = new SessionRagStore({
+    getSecrets: () => collectSettingsSecrets(() => store.getSettings()),
+  });
+  const activityMemory = database
+    ? new ActivityMemoryStore(database.primary, {
+        enabled: store.getSettings().activityMemoryEnabled === true,
+      })
+    : undefined;
+  const memoryRecall: MemoryRecallPort =
+    overrides.memoryRecall ??
+    createMemoryRecall({
+      database,
+      memoryService,
+      curator: resolvedCurator,
+      vectorStore: memoryVectorStore,
+      knowledgeGraph,
+      activityMemory,
+      ownerId: "owner-local",
+    });
+  const builtInSkillNames = BUILTIN_AGENT_SKILLS.map((s) => s.command);
+  const learnedSkills = new LearnedSkillsService({
+    database,
+    ownerId: "owner-local",
+    curator: resolvedCurator,
+    ephemeral: options.ephemeral,
+    builtInNames: builtInSkillNames,
+  });
+  const procedureCurator = createProcedureCurator({
+    database,
+    ownerId: "owner-local",
+    learnedSkills,
+    curator: resolvedCurator,
+    builtInNames: builtInSkillNames,
+  });
+  const semanticRecipes = new SemanticRecipesStore({
+    database,
+    ownerId: "owner-local",
+    ephemeral: options.ephemeral,
+  });
+  const taskJournal = new TaskJournalService({
+    database,
+    ownerId: "owner-local",
+    ephemeral: options.ephemeral,
   });
   const tasks =
     overrides.tasks ??
@@ -441,15 +596,11 @@ export function createVizzardApplication<
           taskFilesRoot: options.dataDir,
           keepOutStore,
           workAdmission,
+          onTaskDone: (taskId) => {
+            procedureCurator.enqueue(taskId);
+          },
         })
       : undefined);
-
-  const store = (overrides.store ??
-    new AppStore(options.dataDir, {
-      ephemeral: options.ephemeral,
-      initialSettings: options.initialSettings,
-      database,
-    })) as TStore;
 
   const vault = (overrides.vault ??
     new VaultStore(options.dataDir, { database })) as TVault;
@@ -498,6 +649,12 @@ export function createVizzardApplication<
         keepOutStore: deps.keepOutStore ?? keepOutStore,
         isVpnActive: deps.isVpnActive ?? overrides.isVpnActive,
         getSecrets: () => collectSettingsSecrets(deps.getSettings),
+        memoryService,
+        learnedSkills,
+        semanticRecipes,
+        taskJournal,
+        sessionRag,
+        database,
         downloadsDir: path.join(options.dataDir, "downloads"),
       }));
 
@@ -581,15 +738,28 @@ export function createVizzardApplication<
         threadQueue,
         traces,
         tasks,
+        taskJournal,
+        sessionRag,
+        learnedSkills,
+        semanticRecipes,
         integrations: deps.integrations ?? overrides.integrations,
         keepOutStore: deps.keepOutStore ?? keepOutStore,
         database,
         dataDir: options.dataDir,
         getSecrets: () => collectSettingsSecrets(deps.getSettings),
-        recallMemory: overrides.memoryRecall
-          ? async (query, _sessionId, signal) =>
-              (await overrides.memoryRecall!.recall({ prompt: query }, signal)) ?? null
-          : async (query) => memoryService.recallSimple(query),
+        recallMemory: async (query, _sessionId, signal, extra) =>
+          (await memoryRecall.recall(
+            {
+              prompt: query,
+              currentMessageId: extra?.currentMessageId,
+              recentHistory: extra?.recentHistory,
+              timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            },
+            signal,
+          )) ?? null,
+        getMemoryIndex: () => memoryService.formatOwnerContextIndex(),
+        rememberOwnerMessage: (messageId, messageText, signal) =>
+          memoryService.rememberFromOwnerMessage(messageId, messageText, signal),
       }));
 
   let lifecycle: ApplicationLifecycleState = "created";
@@ -638,6 +808,10 @@ export function createVizzardApplication<
       name: "memory.lintOnBoot",
       hook: () => {
         memoryService.runLint();
+        memoryService.startReflectSchedule();
+        const liveEntries = memoryService.getTree().entries;
+        void memoryVectorStore.syncEntries(liveEntries).catch(() => {});
+        knowledgeGraph.syncFromMemoryEntries(liveEntries);
       },
       after: [],
       critical: false,
@@ -850,6 +1024,9 @@ export function createVizzardApplication<
       }
 
       const adapterClosers: Array<{ name: string; run: () => Promise<void> | void }> = [
+        { name: "memory.stopSchedule", run: () => memoryService.stopReflectSchedule() },
+        { name: "procedureCurator.stop", run: () => procedureCurator.stop() },
+        { name: "sessionRag.clearAll", run: () => sessionRag.clearAll() },
         ...(overrides.schedules ? [{ name: "schedules.close", run: () => overrides.schedules!.close() }] : []),
         ...(overrides.integrations
           ? [{ name: "integrations.close", run: () => overrides.integrations!.close() }]
@@ -978,9 +1155,17 @@ export function createVizzardApplication<
     modelBackend: overrides.modelBackend ?? defaultModelBackend,
     trustGate,
     approvals,
-    memoryCurator: overrides.memoryCurator,
-    memoryRecall: overrides.memoryRecall,
+    memoryCurator: resolvedCurator,
+    memoryRecall,
     memoryService,
+    learnedSkills,
+    procedureCurator,
+    semanticRecipes,
+    taskJournal,
+    memoryVectorStore,
+    knowledgeGraph,
+    activityMemory,
+    sessionRag,
     artifacts,
     objectStore: overrides.objectStore,
     localFiles: overrides.localFiles,

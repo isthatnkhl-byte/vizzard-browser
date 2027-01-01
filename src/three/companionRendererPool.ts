@@ -68,7 +68,6 @@ class SharedCompanionRendererPool {
   private nextId = 1;
   private rafId: number | null = null;
   private timeoutId: number | null = null;
-  private idleDisposeTimer: ReturnType<typeof setTimeout> | null = null;
   private lastTime = 0;
   private lastPointerMoveAt = 0;
   private pointerX = 0;
@@ -127,7 +126,7 @@ class SharedCompanionRendererPool {
       this.renderer = new THREE.WebGLRenderer({
         alpha: true,
         antialias: !this.isSoftwareGl,
-        powerPreference: 'default',
+        powerPreference: 'high-performance',
         preserveDrawingBuffer: false,
       });
       this.renderer.setClearColor(0x000000, 0);
@@ -388,7 +387,7 @@ class SharedCompanionRendererPool {
       'typing',
       'celebrate',
     ];
-    const loopPeriods: Record<CompanionActivity, number> = {
+    const loopPeriods: Partial<Record<CompanionActivity, number>> = {
       idle: (2 * Math.PI) / 1.4,
       waiting: (2 * Math.PI) / 2.0,
       greet: (2 * Math.PI) / 2.2,
@@ -438,10 +437,6 @@ class SharedCompanionRendererPool {
     isDark: boolean,
     activity: CompanionActivity = 'idle'
   ): CompanionViewportHandle | null {
-    if (this.idleDisposeTimer) {
-      clearTimeout(this.idleDisposeTimer);
-      this.idleDisposeTimer = null;
-    }
     if (!this.initRenderer() || !this.renderer) return null;
 
     const ctx2d = canvas.getContext('2d', { alpha: true });
@@ -566,30 +561,9 @@ class SharedCompanionRendererPool {
         this.viewports.delete(id);
         if (this.viewports.size === 0) {
           this.stopLoop();
-          if (this.idleDisposeTimer) clearTimeout(this.idleDisposeTimer);
-          this.idleDisposeTimer = setTimeout(() => {
-            this.idleDisposeTimer = null;
-            if (this.viewports.size === 0) {
-              this.disposeIdleRenderer();
-            }
-          }, 15_000);
         }
       },
     };
-  }
-
-  private disposeIdleRenderer(): void {
-    if (!this.renderer) return;
-    try {
-      this.renderer.dispose();
-      this.renderer.forceContextLoss?.();
-    } catch {
-      // Ignore WebGL context teardown errors
-    }
-    this.renderer = null;
-    this.currentBufferW = 0;
-    this.currentBufferH = 0;
-    this.contextLost = false;
   }
 
   private hasAnyVisibleViewport(): boolean {

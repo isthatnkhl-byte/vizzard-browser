@@ -1079,6 +1079,11 @@ export async function startExtensionDaemon(
     mcpServer: activeMcpServer,
     isExtensionConnected: () => bridgeTransport.isConnected(),
     close: async () => {
+      try {
+        aiLoop.stop({ all: true });
+      } catch {
+        // Ignore
+      }
       for (const client of [...stateClients]) {
         try {
           client.close();

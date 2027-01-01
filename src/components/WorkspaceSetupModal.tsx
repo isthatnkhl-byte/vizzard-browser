@@ -109,7 +109,7 @@ export const WorkspaceSetupModal: React.FC<WorkspaceSetupModalProps> = ({
                 <strong>Sync settings &amp; data from an existing workspace</strong>
               </div>
               <span className="ws-setup-option-desc">
-                Choose from your existing workspaces to copy settings, cookies, logins, bookmarks, and history.
+                Copy companion profile, name, routines, settings, cookies, logins, bookmarks, and history from another workspace.
               </span>
             </button>
 
@@ -126,7 +126,7 @@ export const WorkspaceSetupModal: React.FC<WorkspaceSetupModalProps> = ({
                 <strong>Start isolated instead</strong>
               </div>
               <span className="ws-setup-option-desc">
-                Start fresh with separate cookies, accounts, history, bookmarks, and workspace-specific settings.
+                Start fresh with a new companion welcome story, separate cookies, accounts, routines, and workspace settings.
               </span>
             </button>
           </div>

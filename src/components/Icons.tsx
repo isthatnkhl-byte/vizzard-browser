@@ -155,12 +155,10 @@ function getFaviconCacheKey(faviconUrl?: string, pageUrl?: string): string | nul
   return null;
 }
 
-export const SiteLogo: React.FC<{
-  faviconUrl?: string;
-  pageUrl?: string;
-  size?: number;
-}> = ({ faviconUrl, pageUrl, size = 15 }) => {
-  const [failedSrc, setFailedSrc] = React.useState<string | null>(null);
+export function useResolvedFavicon(
+  faviconUrl?: string,
+  pageUrl?: string,
+): string | undefined {
   const directDataSrc =
     faviconUrl && faviconUrl.startsWith("data:image/") ? faviconUrl : undefined;
   const cacheKey = React.useMemo(
@@ -201,7 +199,7 @@ export const SiteLogo: React.FC<{
           if (out) {
             if (faviconResolveCache.has(cacheKey)) {
               faviconResolveCache.delete(cacheKey);
-            } else if (faviconResolveCache.size >= 128) {
+            } else if (faviconResolveCache.size >= 192) {
               const oldestKey = faviconResolveCache.keys().next().value;
               if (oldestKey !== undefined) faviconResolveCache.delete(oldestKey);
             }
@@ -225,7 +223,16 @@ export const SiteLogo: React.FC<{
     };
   }, [directDataSrc, cacheKey, faviconUrl, pageUrl]);
 
-  const candidateSrc = directDataSrc ?? resolvedSrc;
+  return directDataSrc ?? resolvedSrc;
+}
+
+export const SiteLogo: React.FC<{
+  faviconUrl?: string;
+  pageUrl?: string;
+  size?: number;
+}> = ({ faviconUrl, pageUrl, size = 15 }) => {
+  const [failedSrc, setFailedSrc] = React.useState<string | null>(null);
+  const candidateSrc = useResolvedFavicon(faviconUrl, pageUrl);
 
   if (!candidateSrc || failedSrc === candidateSrc) {
     return (
@@ -787,5 +794,25 @@ export const IconPlug: React.FC<IconProps> = ({ size = 15, className }) => (
     <path d="M9 8V2" />
     <path d="M15 8V2" />
     <path d="M18 8v5a6 6 0 0 1-12 0V8Z" />
+  </svg>
+);
+
+export const IconSparkles: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+    <path d="M19 3v3" />
+    <path d="M20.5 4.5h-3" />
+    <path d="M5 17v3" />
+    <path d="M6.5 18.5h-3" />
+  </svg>
+);
+
+export const IconTrash: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M3 6h18" />
+    <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+    <path d="M10 11v6" />
+    <path d="M14 11v6" />
   </svg>
 );
